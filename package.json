@@ -1,0 +1,99 @@
+{
+  "name": "ather3d",
+  "version": "0.1.0",
+  "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "keywords": [
+    "3d",
+    "webgpu",
+    "webgl2",
+    "webgl",
+    "engine",
+    "renderer",
+    "pbr",
+    "bvh",
+    "raycast",
+    "gltf",
+    "typescript",
+    "tree-shakeable",
+    "zero-dependency"
+  ],
+  "main": "./dist/lib/index.js",
+  "types": "./dist/lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/lib/index.d.ts",
+      "import": "./dist/lib/index.js"
+    },
+    "./math": {
+      "types": "./dist/lib/math/index.d.ts",
+      "import": "./dist/lib/math/index.js"
+    },
+    "./core": {
+      "types": "./dist/lib/core/index.d.ts",
+      "import": "./dist/lib/core/index.js"
+    },
+    "./hal": {
+      "types": "./dist/lib/hal/index.d.ts",
+      "import": "./dist/lib/hal/index.js"
+    },
+    "./shading": {
+      "types": "./dist/lib/shading/index.d.ts",
+      "import": "./dist/lib/shading/index.js"
+    },
+    "./spatial": {
+      "types": "./dist/lib/spatial/index.d.ts",
+      "import": "./dist/lib/spatial/index.js"
+    },
+    "./renderer": {
+      "types": "./dist/lib/renderer/index.d.ts",
+      "import": "./dist/lib/renderer/index.js"
+    },
+    "./controls": {
+      "types": "./dist/lib/controls/index.d.ts",
+      "import": "./dist/lib/controls/index.js"
+    },
+    "./gltf": {
+      "types": "./dist/lib/gltf/index.d.ts",
+      "import": "./dist/lib/gltf/index.js"
+    },
+    "./interop-three": {
+      "types": "./dist/lib/interop-three/index.d.ts",
+      "import": "./dist/lib/interop-three/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/tsconfig.json",
+    "build": "node scripts/build.mjs",
+    "generate": "node scripts/generate.mjs",
+    "build:mcp": "esbuild packages/mcp/src/cli.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=packages/mcp/dist/cli.mjs --log-level=warning",
+    "build:mcp:publish": "esbuild packages/mcp/src/cli.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --external:ather3d --external:@ather3d/* --outfile=packages/mcp/dist/cli.mjs --log-level=warning",
+    "check:independence": "node scripts/check-independence.mjs",
+    "check:isolation": "node scripts/check-isolation.mjs",
+    "test": "npm run test:core && npm run test:companions && node scripts/check-independence.mjs && node scripts/check-isolation.mjs",
+    "test:core": "esbuild tests/ather3d.test.ts --bundle --platform=node --format=esm --outfile=dist/ather3d.test.mjs && node --test dist/ather3d.test.mjs",
+    "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/companions.test.mjs --log-level=warning && node --test --test-concurrency=1 dist/companions.test.mjs",
+    "bundle:cube": "esbuild examples/minimal-pbr-cube.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/minimal-pbr-cube.min.js",
+    "example:agent": "esbuild examples/agent-codemode-grid.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/agent-codemode-grid.mjs --log-level=warning && node dist/agent-codemode-grid.mjs",
+    "mcp": "npm run build:mcp && node packages/mcp/dist/cli.mjs",
+    "audit:bench-vs-three": "node benchmarks/ather3d_vs_three.mjs",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  },
+  "files": [
+    "dist/lib",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

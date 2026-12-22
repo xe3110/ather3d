@@ -1,0 +1,127 @@
+// ather3d CodeMode SDK (generated — do not edit). Globals available to execute_codemode scripts.
+/** Script body runs as an async function: `return` a JSON value. No fs/network/process/timers. */
+type Vec3 = [number, number, number];
+type Quat = [number, number, number, number];
+/** Linear (not sRGB) RGBA in [0, 1]. Use ather.color('#rrggbb') to convert hex. */
+type RGBA = [number, number, number, number];
+type NodeKind = 'group' | 'mesh' | 'instanced-mesh' | 'light' | 'camera';
+
+interface MeshInfo { geometry: string; material: string; castShadow: boolean; receiveShadow: boolean; instanceCount: number | null; triangles: number }
+interface LightInfo { color: Vec3; intensity: number; castShadow: boolean }
+interface CameraInfo { fovDeg: number; near: number; far: number }
+
+/** Read-only snapshot of a node; re-read via scene.get(id) after updates. */
+interface NodeRef {
+	readonly id: string;
+	readonly name: string;
+	readonly kind: NodeKind;
+	readonly parent: string | null;
+	readonly children: readonly string[];
+	readonly position: Vec3;
+	readonly quaternion: Quat;
+	readonly scale: Vec3;
+	readonly visible: boolean;
+	readonly mesh: MeshInfo | null;
+	readonly light: LightInfo | null;
+	readonly camera: CameraInfo | null;
+}
+
+interface Instance { position: Vec3; quaternion?: Quat; scale?: Vec3 }
+/** `instances` → ONE instanced draw call for all copies (prefer over many nodes). */
+interface MeshInit { geometry: string; material: string; castShadow?: boolean; receiveShadow?: boolean; instances?: Instance[] }
+interface LightInit { color?: Vec3; intensity?: number; castShadow?: boolean }
+interface CameraInit { fovDeg?: number; near?: number; far?: number }
+
+/** Set at most one of mesh / light / camera. */
+interface NodeInit {
+	name?: string;
+	/** Default: scene root. */
+	parent?: string | NodeRef;
+	position?: Vec3;
+	quaternion?: Quat;
+	scale?: Vec3;
+	visible?: boolean;
+	mesh?: MeshInit;
+	light?: LightInit;
+	camera?: CameraInit;
+}
+
+/** Partial update; mesh/light/camera fields merge into the current values. `mesh: null` detaches. */
+interface NodeUpdate {
+	parent?: string | NodeRef;
+	position?: Vec3;
+	quaternion?: Quat;
+	scale?: Vec3;
+	visible?: boolean;
+	mesh?: Partial<MeshInit> | null;
+	light?: LightInit;
+	camera?: CameraInit;
+}
+
+interface SceneApi {
+	readonly root: NodeRef;
+	get(id: string): NodeRef | undefined;
+	/** Exact name or RegExp. */
+	find(name: string | RegExp): NodeRef[];
+	/** All nodes attached to the scene (depth-first). */
+	nodes(): NodeRef[];
+	create(init: NodeInit): NodeRef;
+	update(node: string | NodeRef, patch: NodeUpdate): NodeRef;
+	/** Detaches node + subtree (undoable). */
+	remove(node: string | NodeRef): void;
+}
+
+interface MaterialParams { baseColor: RGBA; metallic: number; roughness: number; castsShadow: boolean }
+interface ResourceInfo {
+	readonly id: string;
+	readonly kind: 'geometry' | 'material';
+	readonly label: string;
+	readonly byteLength: number;
+	readonly triangles?: number;
+	readonly material?: MaterialParams;
+}
+
+interface AssetsApi {
+	list(kind?: 'geometry' | 'material'): ResourceInfo[];
+	find(label: string): ResourceInfo | undefined;
+	/** Returns a geometry id. */
+	box(size?: number, label?: string): string;
+	sphere(radius?: number, widthSegments?: number, heightSegments?: number, label?: string): string;
+	/** Returns a material id. */
+	pbr(params?: Partial<MaterialParams> & { label?: string }): string;
+	updateMaterial(id: string, patch: Partial<MaterialParams>): void;
+}
+
+interface Estimate { meshes: number; drawCalls: number; shadowDrawCalls: number; triangles: number; resourceBytes: number; instanceBytes: number }
+interface DuplicateGroup { geometry: string; material: string; nodes: string[] }
+
+interface AuditApi {
+	/** Estimate for the scene as modified so far by this script. */
+	estimate(): Estimate;
+	/** Estimate before this script ran. */
+	baseline(): Estimate;
+	/** Non-instanced meshes sharing geometry+material (default threshold 2). */
+	duplicates(threshold?: number): DuplicateGroup[];
+	/** Mutations recorded so far. */
+	mutationCount(): number;
+}
+
+interface AtherApi {
+	readonly version: string;
+	deg(degrees: number): number;
+	quatFromAxisAngle(axis: Vec3, radians: number): Quat;
+	/** Intrinsic XYZ Euler angles in radians. */
+	quatFromEuler(x: number, y: number, z: number): Quat;
+	/** countX × countZ points centred on the origin in the XZ plane. */
+	grid(countX: number, countZ: number, spacing: number, y?: number): Vec3[];
+	/** sRGB '#rrggbb' / 0xrrggbb → linear RGBA. */
+	color(hex: string | number, alpha?: number): RGBA;
+}
+
+interface ConsoleApi { log(...args: unknown[]): void; warn(...args: unknown[]): void; error(...args: unknown[]): void }
+
+declare const scene: SceneApi;
+declare const assets: AssetsApi;
+declare const audit: AuditApi;
+declare const ather: AtherApi;
+declare const console: ConsoleApi;

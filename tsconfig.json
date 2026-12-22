@@ -1,0 +1,55 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable",
+      "ESNext.Disposable"
+    ],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "paths": {
+      "ather3d": [
+        "./src/index.ts"
+      ],
+      "ather3d/*": [
+        "./src/*/index.ts"
+      ],
+      "@ather3d/devtools-bridge": [
+        "./packages/devtools-bridge/src/index.ts"
+      ],
+      "@ather3d/devtools-bridge/*": [
+        "./packages/devtools-bridge/src/*.ts"
+      ],
+      "@ather3d/codemode": [
+        "./packages/codemode/src/index.ts"
+      ],
+      "@ather3d/mcp": [
+        "./packages/mcp/src/index.ts"
+      ]
+    },
+    "types": []
+  },
+  "include": [
+    "src/**/*.ts",
+    "examples/**/*.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": [
+    "examples/agent-*.ts",
+    "examples/devtools-*.ts"
+  ]
+}

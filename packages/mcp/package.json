@@ -1,0 +1,23 @@
+{
+  "name": "@ather3d/mcp",
+  "version": "0.1.0",
+  "description": "Model Context Protocol server (stdio + Streamable HTTP) for inspecting, profiling and mutating live ather3d scenes via the dev-only WebSocket bridge.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "bin": { "ather3d-mcp": "./dist/cli.mjs" },
+  "exports": {
+    ".": "./src/index.ts",
+    "./api-schema.json": "./generated/api-schema.json"
+  },
+  "files": ["src", "generated", "dist"],
+  "peerDependencies": {
+    "ather3d": "^0.1.0",
+    "@ather3d/devtools-bridge": "^0.1.0",
+    "@ather3d/codemode": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@ather3d/codemode": { "optional": true }
+  }
+}

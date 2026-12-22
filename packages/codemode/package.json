@@ -1,0 +1,21 @@
+{
+  "name": "@ather3d/codemode",
+  "version": "0.1.0",
+  "description": "Sandboxed CodeMode for ather3d: agents run one typed TypeScript/JavaScript script against a scoped scene API (permission-restricted Node process, timeouts, memory caps, AbortSignal, dry runs).",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "exports": {
+    ".": "./src/index.ts",
+    "./sdk.d.ts": "./generated/sdk.d.ts"
+  },
+  "files": ["src", "generated"],
+  "peerDependencies": {
+    "@ather3d/devtools-bridge": "^0.1.0",
+    "typescript": ">=5.8"
+  },
+  "peerDependenciesMeta": {
+    "typescript": { "optional": true }
+  }
+}

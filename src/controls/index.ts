@@ -1,0 +1,118 @@
+import type { SceneNode } from '../core/index.ts';
+import { lookAtMat4, invertMat4, createMat4, type Vec3 } from '../math/index.ts';
+
+const DISPOSE_SYMBOL: typeof Symbol.dispose =
+	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
+
+export interface OrbitControllerOptions {
+	readonly radius?: number;
+	readonly theta?: number;
+	readonly phi?: number;
+	readonly damping?: number;
+	readonly minRadius?: number;
+	readonly maxRadius?: number;
+	readonly target?: Vec3;
+}
+
+/**
+ * Tree-shakeable orbit camera controller with inertial damping,
+ * `prefers-reduced-motion` awareness, and deterministic `[Symbol.dispose]()` cleanup.
+ */
+export class OrbitController implements Disposable {
+	readonly camera: SceneNode;
+	readonly target: Vec3;
+	radius: number;
+	theta: number;
+	phi: number;
+	private _velTheta = 0;
+	private _velPhi = 0;
+	private readonly _damping: number;
+	private readonly _minRadius: number;
+	private readonly _maxRadius: number;
+	private _element: EventTarget | null = null;
+	private _dragging = false;
+	private _lastX = 0;
+	private _lastY = 0;
+	private readonly _tmpView = createMat4();
+	private readonly _tmpWorld = createMat4();
+
+	private readonly _onPointerDown = (e: Event): void => {
+		const pe = e as PointerEvent;
+		this._dragging = true;
+		this._lastX = pe.clientX;
+		this._lastY = pe.clientY;
+	};
+
+	private readonly _onPointerMove = (e: Event): void => {
+		if (!this._dragging) return;
+		const pe = e as PointerEvent;
+		const dx = pe.clientX - this._lastX;
+		const dy = pe.clientY - this._lastY;
+		this._lastX = pe.clientX;
+		this._lastY = pe.clientY;
+		this._velTheta -= dx * 0.005;
+		this._velPhi -= dy * 0.005;
+	};
+
+	private readonly _onPointerUp = (): void => {
+		this._dragging = false;
+	};
+
+	private readonly _onWheel = (e: Event): void => {
+		const we = e as WheelEvent;
+		this.radius = Math.min(this._maxRadius, Math.max(this._minRadius, this.radius + we.deltaY * 0.005));
+	};
+
+	constructor(camera: SceneNode, element: EventTarget | null, options: OrbitControllerOptions = {}) {
+		this.camera = camera;
+		this.target = options.target ? [...options.target] : [0, 0, 0];
+		this.radius = options.radius ?? 4.5;
+		this.theta = options.theta ?? 0.65;
+		this.phi = options.phi ?? 1.1;
+		this._damping = options.damping ?? 0.88;
+		this._minRadius = options.minRadius ?? 1.0;
+		this._maxRadius = options.maxRadius ?? 50.0;
+		this._element = element;
+		if (element) {
+			element.addEventListener('pointerdown', this._onPointerDown);
+			element.addEventListener('pointermove', this._onPointerMove);
+			element.addEventListener('pointerup', this._onPointerUp);
+			element.addEventListener('wheel', this._onWheel, { passive: true });
+		}
+		this.update();
+	}
+
+	update(): void {
+		const reducedMotion =
+			typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+		this.theta += this._velTheta;
+		this.phi = Math.min(Math.PI - 0.05, Math.max(0.05, this.phi + this._velPhi));
+		const damp = reducedMotion ? 0 : this._damping;
+		this._velTheta *= damp;
+		this._velPhi *= damp;
+
+		const sinP = Math.sin(this.phi);
+		const x = this.target[0] + this.radius * sinP * Math.sin(this.theta);
+		const y = this.target[1] + this.radius * Math.cos(this.phi);
+		const z = this.target[2] + this.radius * sinP * Math.cos(this.theta);
+		this.camera.setPosition(x, y, z);
+
+		lookAtMat4(this._tmpView, [x, y, z], this.target, [0, 1, 0]);
+		if (invertMat4(this._tmpWorld, this._tmpView)) {
+			this.camera.worldMatrix.set(this._tmpWorld);
+		}
+	}
+
+	dispose(): void {
+		if (!this._element) return;
+		this._element.removeEventListener('pointerdown', this._onPointerDown);
+		this._element.removeEventListener('pointermove', this._onPointerMove);
+		this._element.removeEventListener('pointerup', this._onPointerUp);
+		this._element.removeEventListener('wheel', this._onWheel);
+		this._element = null;
+	}
+
+	[DISPOSE_SYMBOL](): void {
+		this.dispose();
+	}
+}

@@ -1,0 +1,16 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "*/src/**/*.ts",
+    "*/generated/**/*.ts",
+    "*/test/**/*.ts",
+    "../examples/agent-*.ts",
+    "../examples/devtools-*.ts"
+  ],
+  "exclude": []
+}

@@ -1,0 +1,16 @@
+{
+  "name": "@ather3d/devtools-bridge",
+  "version": "0.1.0",
+  "description": "Development-only, tree-shakeable bridge that exposes a live ather3d scene to @ather3d/mcp over WebSocket. Never import from production paths.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./protocol": "./src/protocol.ts"
+  },
+  "files": ["src"],
+  "peerDependencies": {
+    "ather3d": "^0.1.0"
+  }
+}

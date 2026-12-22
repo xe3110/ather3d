@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Build output (dist/lib is rebuilt by `npm run build` / prepublishOnly)
+dist/
+packages/*/dist/
+*.tsbuildinfo
+
+# Packed tarballs from `npm pack`
+*.tgz
+
+# Local Three.js clone used only by the audit/benchmark tooling in benchmarks/
+upstream/
+
+# Logs and caches
+*.log
+npm-debug.log*
+.npm/
+.eslintcache
+coverage/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+.npmrc
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
