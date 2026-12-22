@@ -95,5 +95,14 @@
   ],
   "engines": {
     "node": ">=20"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xe3110/ather3d"
+  },
+  "homepage": "https://github.com/xe3110/ather3d#readme",
+  "bugs": {
+    "url": "https://github.com/xe3110/ather3d/issues"
+  },
+  "author": "Rishabh Kumar"
 }
