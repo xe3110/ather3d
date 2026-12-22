@@ -6,7 +6,7 @@ A strictly typed, tree-shakeable 3D engine for the web, written in TypeScript an
 npm install ather3d
 ```
 
-> **Status: 0.1.0 prototype.** Every part listed below works and is tested: the scene graph, resource management, BVH raycasting, the shader compiler, instancing and glTF parsing. A headless backend exercises the whole renderer pipeline. The `WebGPUBackend` and `WebGL2Backend` classes already implement the full backend contract, including device-loss recovery. However, their browser draw executors (WebGPU command encoding, WebGL2 draw calls) are not finished yet. Until then the engine renders headlessly, which suits tests, SSR and tooling, and it does not yet draw pixels in a browser.
+> **Status: early prototype (0.x).** Every part listed below works and is tested: the scene graph, resource management, BVH raycasting, the shader compiler, instancing and glTF parsing. A headless backend exercises the whole renderer pipeline. The `WebGPUBackend` and `WebGL2Backend` classes already implement the full backend contract, including device-loss recovery. However, their browser draw executors (WebGPU command encoding, WebGL2 draw calls) are not finished yet. Until then the engine renders headlessly, which suits tests, SSR and tooling, and it does not yet draw pixels in a browser.
 
 ## Why ather3d
 
