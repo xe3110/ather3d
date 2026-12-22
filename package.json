@@ -80,7 +80,8 @@
     "example:agent": "esbuild examples/agent-codemode-grid.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/agent-codemode-grid.mjs --log-level=warning && node dist/agent-codemode-grid.mjs",
     "mcp": "npm run build:mcp && node packages/mcp/dist/cli.mjs",
     "audit:bench-vs-three": "node benchmarks/ather3d_vs_three.mjs",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run build && npm test",
+    "version": "node scripts/generate.mjs && git add packages/mcp/generated packages/codemode/generated"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
