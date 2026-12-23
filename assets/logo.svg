@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">ather3d</title>
+  <defs>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7fb0ff"/>
+      <stop offset="1" stop-color="#3b6fd6"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a4f9e"/>
+      <stop offset="1" stop-color="#1b3470"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2cd6b"/>
+      <stop offset="1" stop-color="#c9952c"/>
+    </linearGradient>
+  </defs>
+  <!-- isometric cube: top, left and right faces -->
+  <path d="M32 6 L55 19 L32 32 L9 19 Z" fill="url(#top)"/>
+  <path d="M9 19 L32 32 L32 58 L9 45 Z" fill="url(#left)"/>
+  <path d="M55 19 L32 32 L32 58 L55 45 Z" fill="url(#right)"/>
+  <!-- light edges -->
+  <path d="M32 6 L55 19 L55 45 L32 58 L9 45 L9 19 Z M9 19 L32 32 L55 19 M32 32 L32 58"
+        fill="none" stroke="#e8f0ff" stroke-opacity="0.55" stroke-width="1.6" stroke-linejoin="round"/>
+  <!-- specular highlight on the gold face -->
+  <circle cx="44" cy="32" r="3.2" fill="#fff6d8" fill-opacity="0.85"/>
+</svg>

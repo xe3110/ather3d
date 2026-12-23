@@ -77,15 +77,17 @@
 19. `HeadlessMockBackend.writeBuffer` rejects out-of-bounds writes and never modifies the caller's `initialData`.
 
 ### Head-to-Head Results vs. Three.js `r188`
-`ather3d` figures were re-measured after the browser backends, textures and glTF loading landed. The Three.js bundle sizes come from the original benchmark run. Timings are from a single run of `npm run audit:bench-vs-three` and vary between runs.
+`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after the browser backends, textures and glTF loading landed (`npm run audit:setup` fetches Three.js r188 and `three-mesh-bvh` into the gitignored `upstream/` folder). The Three.js bundle sizes come from the original benchmark run. Timing rows are medians, given as typical values with the range seen over 10 runs. BVH query times are averaged over 1,001 fixed rays (the axis ray plus 1,000 seeded random rays), because a single sub-microsecond query is close to the timer's own overhead. Earlier versions of this table timed one repeated axis ray, which made ather3d look slower than it is (`0.007 ms` instead of about `0.001 ms`).
 
 | Benchmark | Three.js `r188` | `ather3d` `0.2.0` | Factor |
 | --- | ---: | ---: | --- |
 | Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`36.01 KB`** | **14.5× / 22.2× smaller** |
 | Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`11.54 KB`** | **10.9× / 18.6× smaller** |
 | Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`10.30 KB`** | **10.0× / 16.9× smaller** |
-| 100k-tri Raycast (`99,904` tris; BVH vs. brute force) | `5.330 ms` | **`0.0073 ms`** | **731× faster** |
-| 10,001-node Matrix Update (10 dirty) | `0.374 ms` (`10,001` visited) | **`0.0044 ms`** (`12` visited) | **85.6× faster** |
+| 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.2–1.4) | **`~1.0 µs`** (0.8–1.0) | **1.1–1.7× faster**, 0 nearest-hit mismatches |
+| BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~61 ms` (60–66) | **`~46 ms`** (45–48) | **~1.3× faster** |
+| 100k-tri Raycast vs. core `Raycaster` (brute force, no BVH) | `~4.9 ms` | **`~1.0 µs`** | **~3,800–5,900× faster** |
+| 10,001-node Matrix Update (10 dirty leaves) | `~0.3 ms` (`10,001` visited) | **`~0.004 ms`** (`12` visited) | **60–90× faster** |
 
 ---
 

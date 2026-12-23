@@ -216,19 +216,21 @@ export async function runMinimalPBRCube(
 
 ## 5. Measured Performance & Bundle Comparison vs. Three.js `r188`
 
-_`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after the browser backends, textures and glTF loading landed. The Three.js bundle sizes come from the original audit run. Timings are from a single run and vary between runs (recent runs: raycast 690–800× faster, matrix update 65–89× faster)._
+_`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after the browser backends, textures and glTF loading landed (run `npm run audit:setup` once first). The Three.js bundle sizes come from the original audit run. Timing rows are medians, given as typical values with the range seen over 10 runs. BVH query times are averaged over 1,001 fixed rays (the axis ray plus 1,000 seeded random rays), because a single sub-microsecond query is close to the timer's own overhead. Earlier versions of this table timed one repeated axis ray, which made ather3d look slower than it is (`0.007 ms` instead of about `0.001 ms`)._
 
 | Metric | Three.js `r188` (`WebGLRenderer` / `WebGPURenderer`) | `ather3d` `0.2.0` | Advantage |
 | --- | ---: | ---: | --- |
 | Minimal Shadowed PBR Cube (Minified) | `522.53 KB` / `800.54 KB` | **`36.01 KB`** | **14.5× / 22.2× smaller** |
 | Minimal Shadowed PBR Cube (Gzip lvl 9) | `125.61 KB` / `215.06 KB` | **`11.54 KB`** | **10.9× / 18.6× smaller** |
 | Minimal Shadowed PBR Cube (Brotli) | `102.50 KB` / `173.65 KB` | **`10.30 KB`** | **10.0× / 16.9× smaller** |
-| 100k-tri Sphere Raycast (`99,904` tris) | `5.330 ms` (brute force) | **`0.0073 ms`** (SAH `MeshBVH`) | **731× faster** |
-| 10,001-node Matrix Update (10 dirty leaves) | `0.374 ms` (`10,001` visited) | **`0.0044 ms`** (`12` visited) | **85.6× faster** |
+| 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.2–1.4) | **`~1.0 µs`** (0.8–1.0) | **1.1–1.7× faster**, 0 nearest-hit mismatches |
+| BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~61 ms` (60–66) | **`~46 ms`** (45–48) | **~1.3× faster** |
+| 100k-tri Raycast vs. core `Raycaster` (brute force, no BVH) | `~4.9 ms` | **`~1.0 µs`** | **~3,800–5,900× faster** |
+| 10,001-node Matrix Update (10 dirty leaves) | `~0.3 ms` (`10,001` visited) | **`~0.004 ms`** (`12` visited) | **60–90× faster** |
 | GPU Memory Leaks on Scope Exit | Manual `.dispose()` required | **`0` bytes** (`using` + ref-count) | Deterministic |
 | Device-Loss Recovery | WebGL only (WebGPU manual) | **Automatic on both GPU backends** (descriptor replay) | Unified HAL |
 
-*(Note: the raycast row compares a BVH against Three.js's core brute-force `Raycaster`; production Three.js apps often add `three-mesh-bvh`. `updateMatrixWorld()` visits every node by design. The cube bundle grew from `8.39 KB` to `11.54 KB` gzipped mostly because the renderer and shader compiler gained per-object uniforms, texture support and more shader permutations. Clustered Forward+ lighting is still planned for v0.5, with a `< 45 KB` gzipped target.)*
+*(Note: `three-mesh-bvh` is the fair raycasting baseline, since production Three.js apps use it; the brute-force row shows Three.js's default. `updateMatrixWorld()` visits every node by design. Bundle sizes compare the same scene, not the same feature set: ather3d does less than Three.js (see "Not supported yet" in the README). The cube bundle grew from `8.39 KB` to `11.54 KB` gzipped mostly because the renderer and shader compiler gained per-object uniforms, texture support and more shader permutations. Clustered Forward+ lighting is still planned for v0.5, with a `< 45 KB` gzipped target.)*
 
 ---
 

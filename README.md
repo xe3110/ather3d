@@ -1,4 +1,8 @@
+<img src="assets/logo.svg" alt="ather3d logo" width="88" />
+
 # ather3d
+
+**[Live demo](https://xe3110.github.io/ather3d/)**: WebGPU in your browser, with a one-click switch to WebGL 2.
 
 A strictly typed, tree-shakeable 3D engine for the web, written in TypeScript and designed for WebGPU first. It has **zero runtime dependencies**, and a shadowed PBR cube bundles to **36.0 KB minified, 11.5 KB gzipped**.
 
@@ -158,16 +162,31 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 
 ## Size and speed
 
-Comparison with Three.js r188 on the same scene (a minimal shadowed PBR cube):
+Compared with Three.js r188:
 
-| | Three.js `WebGLRenderer` | ather3d |
+| | Three.js r188 | ather3d |
 | --- | ---: | ---: |
-| Minified | 522.5 KB | **36.0 KB** |
-| Gzip (level 9) | 125.6 KB | **11.5 KB** |
-| 100k-triangle raycast *(SAH BVH vs. Three.js core brute-force `Raycaster`)* | 5.33 ms | **0.007 ms** |
-| 10,001-node update, 10 dirty *(dirty-epoch skip vs. full-tree `updateMatrixWorld`)* | 0.37 ms | **0.004 ms** |
+| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **36.0 KB** |
+| Same bundle, gzip level 9 | 125.6 KB | **11.5 KB** |
+| Raycast on a 100k-triangle mesh, per ray *(vs. `three-mesh-bvh`; both SAH BVHs)* | ~1.3 µs | **~1.0 µs** |
+| BVH build for a 100k-triangle mesh *(vs. `three-mesh-bvh`)* | ~61 ms | **~46 ms** |
+| Raycast on a 100k-triangle mesh, per ray *(vs. the core `Raycaster`, which has no BVH)* | ~4.9 ms | **~1.0 µs** |
+| Update a 10,001-node scene with 10 moved nodes *(vs. `updateMatrixWorld`)* | ~0.3 ms | **~0.004 ms** |
 
-*Note:* Three.js's core `Raycaster` is intentionally brute-force (production Three.js apps typically add `three-mesh-bvh` for BVH raycasting), and `Object3D.updateMatrixWorld()` traverses all nodes by design. The timings are from a single run of `npm run audit:bench-vs-three` and vary between runs. Methodology and full tables are in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMPLEMENTATION_REPORT.md`](IMPLEMENTATION_REPORT.md).
+How to read these numbers:
+- **Bundle size:** ather3d is smaller partly because it does less (see below). The comparison is the same scene, not the same feature set.
+- **Raycasting:** against `three-mesh-bvh`, which is what most production Three.js apps use, ather3d is about 1.1–1.7× faster per ray and about 1.3× faster to build. Both report the same nearest hit on all 1,001 test rays. The core `Raycaster` row is included because it is Three.js's default, but it scans every triangle.
+- **Scene updates:** ather3d only visits the path from each moved node to the root (12 nodes here). `updateMatrixWorld()` visits all 10,001 by design.
+- **Variance:** timings are medians from `npm run audit:bench-vs-three` and vary by roughly ±20% between runs. Run `npm run audit:setup` once to fetch Three.js r188 and `three-mesh-bvh` into the gitignored `upstream/` folder. Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMPLEMENTATION_REPORT.md`](IMPLEMENTATION_REPORT.md).
+
+## Not supported yet
+
+- Skinned meshes, animation and morph targets (glTF files load without them)
+- glTF extensions such as `KHR_draco_mesh_compression`, `KHR_texture_basisu` and `KHR_materials_*`
+- Normal, occlusion and emissive texture maps (emissive color works)
+- More than one light: each frame uses a single directional light (preferring one that casts shadows) plus a constant ambient term. There are no point or spot lights.
+- Post-processing, environment maps and image-based lighting
+- Clustered or deferred lighting (planned for v0.5)
 
 ## Agent devtools (MCP + CodeMode)
 
@@ -186,9 +205,11 @@ npm run typecheck   # strict TS for core (no Node types) + companion packages
 npm test            # core + companion tests, Three.js-independence and isolation guards
 npm run build       # src/ → dist/lib (what npm publishes)
 npm run build:demo  # examples/browser-demo.ts → dist/browser-demo.js
+npm run audit:setup # once: fetch Three.js r188 + three-mesh-bvh into upstream/ (gitignored)
+npm run audit:bench-vs-three  # bundle size and benchmarks vs. Three.js
 ```
 
-To see the browser demo, run `npm run build:demo`, serve the repository root over HTTP (for example `python3 -m http.server`), and open `/examples/browser-demo.html`. Add `?backend=webgl2` to force WebGL 2.
+To see the browser demo locally, run `npm run build:demo`, serve the repository root over HTTP (for example `python3 -m http.server`), and open `/examples/browser-demo.html`. Add `?backend=webgl2` to force WebGL 2. `npm run build:site` builds the same demo as a static site in `dist/site/`; the GitHub Pages workflow deploys it on every push to `main`.
 
 ## License
 
