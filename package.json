@@ -1,6 +1,6 @@
 {
   "name": "ather3d",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
   "type": "module",
   "sideEffects": false,
