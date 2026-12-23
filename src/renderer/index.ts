@@ -15,6 +15,8 @@ import {
 } from '../math/index.ts';
 import type {
 	DirectionalLightAttachment,
+	PointLightAttachment,
+	SpotLightAttachment,
 	GeometryData,
 	MaterialData,
 	MeshAttachment,
@@ -30,7 +32,28 @@ import {
 	compileToGLSL300,
 	compileToWGSL,
 	createStandardPBRMaterial,
+	FRAME_LAYOUT,
+	getShadingModel,
+	MAX_LIGHTS,
+	MAX_SHADOW_TILES,
+	type CustomShaderSpec,
+	type MaterialGraph,
 } from '../shading/index.ts';
+
+type DirectLight = DirectionalLightAttachment | PointLightAttachment | SpotLightAttachment;
+const ZERO3: Vec3 = [0, 0, 0];
+
+const POINT_SHADOW_FACES: ReadonlyArray<{ readonly dir: Vec3; readonly up: Vec3 }> = [
+	{ dir: [1, 0, 0], up: [0, 1, 0] },
+	{ dir: [-1, 0, 0], up: [0, 1, 0] },
+	{ dir: [0, 1, 0], up: [0, 0, -1] },
+	{ dir: [0, -1, 0], up: [0, 0, 1] },
+	{ dir: [0, 0, 1], up: [0, 1, 0] },
+	{ dir: [0, 0, -1], up: [0, 1, 0] },
+];
+
+/** Shadow-map filtering, named after the matching Three.js shadow map types. */
+export type ShadowType = 'basic' | 'pcf' | 'pcf-soft';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -47,8 +70,12 @@ export interface FrameStats {
 export interface RendererOptions {
 	readonly backend: GraphicsBackend;
 	readonly shadowMapSize?: number;
+	/** Ambient light used when the scene has no ambient or hemisphere lights (default `0.14`). */
 	readonly ambientIntensity?: number;
+	/** Default depth bias for directional-light shadows (default `0.0025`). */
 	readonly shadowBias?: number;
+	/** Shadow filtering: `basic` (1 tap), `pcf` (3×3, default) or `pcf-soft` (5×5). Can be changed later via `renderer.shadowType`. */
+	readonly shadowType?: ShadowType;
 }
 
 interface UploadedGeometry {
@@ -86,12 +113,19 @@ function interleaveVertices(geometry: GeometryData): Float32Array {
 
 export class Renderer implements Disposable {
 	readonly backend: GraphicsBackend;
+	/** Shadow filtering used from the next frame on. */
+	shadowType: ShadowType;
 	private _shadowMap: GPUTextureRef | null = null;
 	private _shadowPipeline: GPUPipelineRef | null = null;
 	private readonly _pipelineCache = new Map<string, GPUPipelineRef>();
 	private readonly _instanceBuffers = new Map<Float32Array, GPUBufferRef>();
 	private _disposed = false;
 	private readonly _shadowMapSize: number;
+	private _shadowAtlasCols = 1;
+	private _shadowAtlasRows = 1;
+	private _shadowAtlasW: number;
+	private _shadowAtlasH: number;
+	private _shadowTileSize: number;
 	private readonly _ambientIntensity: number;
 	private readonly _shadowBias: number;
 
@@ -102,16 +136,44 @@ export class Renderer implements Disposable {
 	private readonly _lightView = createMat4();
 	private readonly _lightVP = createMat4();
 	private readonly _normalMat = createMat4();
-	private readonly _frameUniforms = new Float32Array(44);
-	private readonly _matUniforms = new Float32Array(12);
+	private readonly _frameUniforms = new Float32Array(FRAME_LAYOUT.size);
+	private readonly _matUniforms = new Float32Array(32);
+	private readonly _customKeyBySpec = new WeakMap<CustomShaderSpec, string>();
+	private readonly _customIdBySource = new Map<string, number>();
 	private readonly _frustum = new Frustum();
 	private readonly _worldAABB: AABB = { min: [0, 0, 0], max: [0, 0, 0] };
 
 	constructor(options: RendererOptions) {
 		this.backend = options.backend;
 		this._shadowMapSize = options.shadowMapSize ?? 1024;
+		this._shadowAtlasW = this._shadowMapSize;
+		this._shadowAtlasH = this._shadowMapSize;
+		this._shadowTileSize = this._shadowMapSize;
 		this._ambientIntensity = options.ambientIntensity ?? 0.14;
 		this._shadowBias = options.shadowBias ?? 0.0025;
+		this.shadowType = options.shadowType ?? 'pcf';
+	}
+
+	private _ensureShadowAtlas(neededTiles: number): void {
+		if (neededTiles <= 1 || this._shadowAtlasCols > 1) return;
+		const tile = Math.max(256, Math.floor(this._shadowMapSize / 2));
+		const cols = 4;
+		const rows = 2;
+		const w = tile * cols;
+		const h = tile * rows;
+		if (this._shadowMap) this.backend.destroyTexture(this._shadowMap);
+		this._shadowMap = this.backend.createTexture({
+			label: 'ShadowAtlas',
+			width: w,
+			height: h,
+			format: 'depth32float',
+			usage: 'shadow-map',
+		});
+		this._shadowAtlasCols = cols;
+		this._shadowAtlasRows = rows;
+		this._shadowTileSize = tile;
+		this._shadowAtlasW = w;
+		this._shadowAtlasH = h;
 	}
 
 	get cachedPipelineCount(): number {
@@ -149,32 +211,80 @@ export class Renderer implements Disposable {
 		);
 	}
 
+	private _effectiveAlphaMode(mat: MaterialData): 'opaque' | 'mask' | 'blend' {
+		if (mat.alphaMode !== undefined) return mat.alphaMode;
+		if ((mat.shading ?? 'pbr') === 'physical' && (mat.transmission ?? 0) > 0) return 'blend';
+		return 'opaque';
+	}
+
+	/**
+	 * Short cache key for a custom shader, derived from its source rather than its `key`
+	 * label, so two different shaders that share a label never share a pipeline.
+	 * Computed once per spec object.
+	 */
+	private _customShaderKey(spec: CustomShaderSpec): string {
+		let key = this._customKeyBySpec.get(spec);
+		if (key === undefined) {
+			const source =
+				spec.kind === 'raw' ? `raw\0${spec.wgsl}\0${spec.glslVertex}\0${spec.glslFragment}` : `graph\0${JSON.stringify(spec.color)}`;
+			let id = this._customIdBySource.get(source);
+			if (id === undefined) {
+				id = this._customIdBySource.size;
+				this._customIdBySource.set(source, id);
+			}
+			key = `c${id}`;
+			this._customKeyBySpec.set(spec, key);
+		}
+		return key;
+	}
+
 	private _getOrCreatePipeline(mat: MaterialData, receiveShadows: boolean, reverseZ: boolean): GPUPipelineRef {
+		const shading = mat.shading ?? 'pbr';
+		const def = getShadingModel(shading);
+		const customSpec = shading === 'custom' ? mat.customShader : undefined;
+		const customKey = customSpec ? this._customShaderKey(customSpec) : '';
 		const doubleSided = mat.doubleSided === true;
-		const alphaMode = mat.alphaMode ?? 'opaque';
+		const alphaMode = this._effectiveAlphaMode(mat);
 		const hasBaseTex = mat.baseColorTexture !== undefined;
-		const hasMRTex = mat.metallicRoughnessTexture !== undefined;
-		const key = `${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${hasBaseTex ? 'bt' : 'nb'}|${hasMRTex ? 'mr' : 'nm'}|${receiveShadows ? 'sh' : 'ns'}|${reverseZ ? 'rz' : 'sz'}`;
+		const hasMRTex = mat.metallicRoughnessTexture !== undefined && def.metallicRoughness;
+		const usesShadows = receiveShadows && def.lit;
+		const key = `${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${hasBaseTex ? 'bt' : 'nb'}|${hasMRTex ? 'mr' : 'nm'}|${usesShadows ? 'sh' : 'ns'}|${reverseZ ? 'rz' : 'sz'}`;
 
 		const cached = this._pipelineCache.get(key);
 		if (cached) return cached;
 
-		const graph = createStandardPBRMaterial({
-			label: `PBR:${key}`,
-			receiveShadows,
-			hasBaseColorTexture: hasBaseTex,
-			hasMetallicRoughnessTexture: hasMRTex,
-			alphaMode,
-		});
-		const glsl = compileToGLSL300(graph);
-		const shaderId = this.backend.createShader({
-			label: `PBR:${key}`,
-			wgsl: compileToWGSL(graph),
-			glslVertex: glsl.vertex,
-			glslFragment: glsl.fragment,
-		});
+		let shaderId: number;
+		if (customSpec?.kind === 'raw') {
+			shaderId = this.backend.createShader({
+				label: `Custom:${customSpec.key}`,
+				wgsl: customSpec.wgsl,
+				glslVertex: customSpec.glslVertex,
+				glslFragment: customSpec.glslFragment,
+			});
+		} else {
+			const baseGraph = createStandardPBRMaterial({
+				label: `${shading}:${key}`,
+				receiveShadows: usesShadows,
+				hasBaseColorTexture: hasBaseTex,
+				hasMetallicRoughnessTexture: hasMRTex,
+				alphaMode,
+			});
+			const graph: MaterialGraph = {
+				...baseGraph,
+				shadingModel: shading,
+				...(customSpec?.kind === 'graph' ? { customColor: customSpec.color } : {}),
+			};
+			const glsl = compileToGLSL300(graph);
+			shaderId = this.backend.createShader({
+				label: `${shading}:${key}`,
+				wgsl: compileToWGSL(graph),
+				glslVertex: glsl.vertex,
+				glslFragment: glsl.fragment,
+			});
+		}
+
 		const pipeline = this.backend.createPipeline({
-			label: `PBRPipeline:${key}`,
+			label: `Pipeline:${key}`,
 			shaderId,
 			cullMode: doubleSided ? 'none' : 'back',
 			depthWrite: alphaMode !== 'blend',
@@ -183,7 +293,7 @@ export class Renderer implements Disposable {
 			reverseZ,
 			hasBaseColorTexture: hasBaseTex,
 			hasMetallicRoughnessTexture: hasMRTex,
-			receiveShadows,
+			receiveShadows: usesShadows,
 		});
 		this._pipelineCache.set(key, pipeline);
 		return pipeline;
@@ -218,90 +328,250 @@ export class Renderer implements Disposable {
 		this._frustum.setFromViewProjection(this._viewProj, useReverseZ);
 
 		const meshes: Array<{ node: SceneNode; attachment: MeshAttachment }> = [];
-		let dirLightNode: SceneNode | null = null;
-		let dirLight: DirectionalLightAttachment | null = null;
+		const direct: Array<{ node: SceneNode; light: DirectLight }> = [];
+		let ambientR = 0, ambientG = 0, ambientB = 0;
+		let skyR = 0, skyG = 0, skyB = 0, groundR = 0, groundG = 0, groundB = 0;
+		let hasAmbientLight = false;
 		const collect = (n: SceneNode): void => {
 			if (!n.visible) return;
-			if (n.attachment?.kind === 'mesh') {
-				meshes.push({ node: n, attachment: n.attachment });
-			} else if (n.attachment?.kind === 'directional-light') {
-				if (dirLight === null || (n.attachment.castShadow && !dirLight.castShadow)) {
-					dirLightNode = n;
-					dirLight = n.attachment;
-				}
+			const a = n.attachment;
+			if (a?.kind === 'mesh') {
+				meshes.push({ node: n, attachment: a });
+			} else if (a?.kind === 'directional-light' || a?.kind === 'point-light' || a?.kind === 'spot-light') {
+				direct.push({ node: n, light: a });
+			} else if (a?.kind === 'ambient-light') {
+				hasAmbientLight = true;
+				ambientR += a.color[0] * a.intensity;
+				ambientG += a.color[1] * a.intensity;
+				ambientB += a.color[2] * a.intensity;
+			} else if (a?.kind === 'hemisphere-light') {
+				hasAmbientLight = true;
+				skyR += a.skyColor[0] * a.intensity;
+				skyG += a.skyColor[1] * a.intensity;
+				skyB += a.skyColor[2] * a.intensity;
+				groundR += a.groundColor[0] * a.intensity;
+				groundG += a.groundColor[1] * a.intensity;
+				groundB += a.groundColor[2] * a.intensity;
 			}
 			for (let i = 0; i < n.children.length; i++) collect(n.children[i]!);
 		};
 		collect(scene.root);
+		// The renderer's ambientIntensity is a fallback for scenes without ambient or hemisphere lights.
+		if (!hasAmbientLight) ambientR = ambientG = ambientB = this._ambientIntensity;
 
-		// Derive directional light world position & direction from its SceneNode transform
-		const lightPos: Vec3 = [5, 10, 5];
-		if (dirLightNode !== null) {
-			const m = (dirLightNode as SceneNode).worldMatrix;
-			const lx = m[12]!, ly = m[13]!, lz = m[14]!;
-			if (Math.hypot(lx, ly, lz) > 1e-4) {
-				lightPos[0] = lx;
-				lightPos[1] = ly;
-				lightPos[2] = lz;
-			}
+		// Keep lights in scene order within MAX_LIGHTS, promoting any shadow-casting lights past the cap into the front.
+		const promoted: typeof direct = [];
+		const kept: typeof direct = [];
+		for (let i = 0; i < direct.length; i++) {
+			const d = direct[i]!;
+			if (i >= MAX_LIGHTS && d.light.castShadow) promoted.push(d);
+			else kept.push(d);
 		}
-		const lLen = Math.hypot(lightPos[0], lightPos[1], lightPos[2]) || 1;
-		const lightDirX = -lightPos[0] / lLen;
-		const lightDirY = -lightPos[1] / lLen;
-		const lightDirZ = -lightPos[2] / lLen;
+		const ordered = promoted.length > 0 ? [...promoted, ...kept] : direct;
+		const lightCount = Math.min(ordered.length, MAX_LIGHTS);
 
-		orthoZeroToOne(this._lightProj, -12, 12, -12, 12, 0.1, 60);
-		lookAtMat4(this._lightView, lightPos, [0, 0, 0], [0, 1, 0]);
-		multiplyMat4(this._lightVP, this._lightProj, this._lightView);
+		// Pre-count shadow atlas tiles needed this frame (1 per directional/spot, 6 per point, up to MAX_SHADOW_TILES).
+		let plannedTiles = 0;
+		for (let i = 0; i < lightCount; i++) {
+			const l = ordered[i]!.light;
+			if (!l.castShadow) continue;
+			const need = l.kind === 'point-light' ? 6 : 1;
+			if (plannedTiles + need <= MAX_SHADOW_TILES) plannedTiles += need;
+		}
+		this._ensureShadowAtlas(plannedTiles);
+
+		const tileSize = this._shadowTileSize;
+		const cols = this._shadowAtlasCols;
+		const rows = this._shadowAtlasRows;
+		const invCols = 1 / cols;
+		const invRows = 1 / rows;
+
+		const fu = this._frameUniforms;
+		fu.fill(0);
+		const L0 = FRAME_LAYOUT.lights;
+		let nextTile = 0;
+		let firstShadowLight = -1;
+		let firstShadowBias = this._shadowBias;
+		const tilePasses: Array<{ readonly tile: number; readonly label: string; readonly viewport: readonly [number, number, number, number] }> = [];
+
+		for (let i = 0; i < lightCount; i++) {
+			const { node, light } = ordered[i]!;
+			const o = L0 + i * 16;
+			const m = node.worldMatrix;
+			let px = m[12]!, py = m[13]!, pz = m[14]!;
+			if (light.kind === 'directional-light' && Math.hypot(px, py, pz) < 1e-4 && light.target === undefined) {
+				// Legacy default for a directional light left at the origin.
+				px = 5; py = 10; pz = 5;
+			}
+			fu[o] = px;
+			fu[o + 1] = py;
+			fu[o + 2] = pz;
+			fu[o + 3] = light.kind === 'directional-light' ? 0 : light.kind === 'point-light' ? 1 : 2;
+			if (light.kind !== 'point-light') {
+				const t = light.target ?? ZERO3;
+				let dx = t[0] - px, dy = t[1] - py, dz = t[2] - pz;
+				const len = Math.hypot(dx, dy, dz);
+				if (len < 1e-6) { dx = 0; dy = -1; dz = 0; } else { dx /= len; dy /= len; dz /= len; }
+				fu[o + 4] = dx;
+				fu[o + 5] = dy;
+				fu[o + 6] = dz;
+			}
+			if (light.kind !== 'directional-light') {
+				fu[o + 7] = Math.max(light.range ?? 0, 0);
+				fu[o + 11] = light.decay ?? 2;
+			}
+			fu[o + 8] = light.color[0] * light.intensity;
+			fu[o + 9] = light.color[1] * light.intensity;
+			fu[o + 10] = light.color[2] * light.intensity;
+			if (light.kind === 'spot-light') {
+				const angle = Math.min(Math.max(light.angle ?? Math.PI / 6, 1e-3), Math.PI / 2 - 1e-3);
+				const penumbra = Math.min(Math.max(light.penumbra ?? 0, 0), 1);
+				const cosOuter = Math.cos(angle);
+				fu[o + 12] = cosOuter;
+				fu[o + 13] = Math.max(Math.cos(angle * (1 - penumbra)), cosOuter + 1e-4);
+			}
+
+			// Default: light does not cast shadows
+			fu[o + 14] = -1;
+			fu[o + 15] = 0;
+
+			if (!light.castShadow) continue;
+			const need = light.kind === 'point-light' ? 6 : 1;
+			if (nextTile + need > MAX_SHADOW_TILES) continue;
+
+			const startTile = nextTile;
+			fu[o + 14] = startTile;
+			fu[o + 15] = need;
+			if (firstShadowLight < 0) firstShadowLight = i;
+
+			const eye: Vec3 = [px, py, pz];
+			const opts = light.shadow;
+			const near = opts?.near ?? 0.1;
+			const texels = opts?.normalBias ?? 1;
+			const strength = Math.min(Math.max(opts?.intensity ?? 0.75, 0), 1);
+
+			const writeTile = (tile: number, label: string, bias: number, nBias: number, persp: boolean): void => {
+				const col = tile % cols;
+				const row = Math.floor(tile / cols);
+				fu.set(this._lightVP, FRAME_LAYOUT.shadowMatrices + tile * 16);
+				const ro = FRAME_LAYOUT.shadowRects + tile * 4;
+				fu[ro] = col * invCols;
+				fu[ro + 1] = row * invRows;
+				fu[ro + 2] = invCols;
+				fu[ro + 3] = invRows;
+				const mo = FRAME_LAYOUT.shadowMeta + tile * 4;
+				fu[mo] = bias;
+				fu[mo + 1] = nBias;
+				fu[mo + 2] = persp ? 1 : 0;
+				fu[mo + 3] = strength;
+				if (tile === 0) firstShadowBias = bias;
+				tilePasses.push({ tile, label, viewport: [col * tileSize, row * tileSize, tileSize, tileSize] });
+			};
+
+			if (light.kind === 'point-light') {
+				const far = opts?.far ?? (light.range && light.range > 0 ? light.range : 60);
+				const bias = opts?.bias ?? 0.0002;
+				const nBias = (texels * 2) / tileSize;
+				perspectiveZeroToOne(this._lightProj, Math.PI / 2, 1, near, far, false);
+				for (let f = 0; f < 6; f++) {
+					const face = POINT_SHADOW_FACES[f]!;
+					lookAtMat4(this._lightView, eye, [eye[0] + face.dir[0], eye[1] + face.dir[1], eye[2] + face.dir[2]], face.up);
+					multiplyMat4(this._lightVP, this._lightProj, this._lightView);
+					writeTile(startTile + f, `PointShadowPass:${f}`, bias, nBias, true);
+				}
+			} else if (light.kind === 'spot-light') {
+				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
+				const up: Vec3 = Math.abs(dir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+				const far = opts?.far ?? (light.range && light.range > 0 ? light.range : 60);
+				const angle = Math.acos(fu[o + 12]!);
+				perspectiveZeroToOne(this._lightProj, Math.min(angle * 2 + 0.05, Math.PI - 0.01), 1, near, far, false);
+				lookAtMat4(this._lightView, eye, [eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]], up);
+				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
+				const nBias = (texels * 2 * Math.tan(angle + 0.025)) / tileSize;
+				const bias = opts?.bias ?? 0.0001;
+				writeTile(startTile, 'SpotShadowPass', bias, nBias, true);
+			} else {
+				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
+				const up: Vec3 = Math.abs(dir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+				const extent = opts?.extent ?? 12;
+				const far = opts?.far ?? 60;
+				const t = light.target ?? ZERO3;
+				const back = far * 0.5;
+				const camPos: Vec3 =
+					light.target === undefined ? eye : [t[0] - dir[0] * back, t[1] - dir[1] * back, t[2] - dir[2] * back];
+				orthoZeroToOne(this._lightProj, -extent, extent, -extent, extent, near, far);
+				lookAtMat4(this._lightView, camPos, [camPos[0] + dir[0], camPos[1] + dir[1], camPos[2] + dir[2]], up);
+				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
+				const nBias = (texels * 2 * extent) / tileSize;
+				const bias = opts?.bias ?? this._shadowBias;
+				writeTile(startTile, 'DirectionalShadowPass', bias, nBias, false);
+			}
+			nextTile += need;
+		}
 
 		const camWorld = cameraNode.worldMatrix;
-		const fu = this._frameUniforms;
-		fu.set(this._viewProj, 0);
-		fu.set(this._lightVP, 16);
-		fu[32] = lightDirX;
-		fu[33] = lightDirY;
-		fu[34] = lightDirZ;
-		fu[35] = dirLight ? (dirLight as DirectionalLightAttachment).intensity : 1.0;
-		fu[36] = dirLight ? (dirLight as DirectionalLightAttachment).color[0] : 1.0;
-		fu[37] = dirLight ? (dirLight as DirectionalLightAttachment).color[1] : 1.0;
-		fu[38] = dirLight ? (dirLight as DirectionalLightAttachment).color[2] : 1.0;
-		fu[39] = this._ambientIntensity;
-		fu[40] = camWorld[12]!;
-		fu[41] = camWorld[13]!;
-		fu[42] = camWorld[14]!;
-		fu[43] = this._shadowBias;
-
-		this.backend.setFrameUniforms(fu, this._shadowMap);
+		fu.set(this._viewProj, FRAME_LAYOUT.viewProj);
+		fu[FRAME_LAYOUT.cameraPos] = camWorld[12]!;
+		fu[FRAME_LAYOUT.cameraPos + 1] = camWorld[13]!;
+		fu[FRAME_LAYOUT.cameraPos + 2] = camWorld[14]!;
+		fu[FRAME_LAYOUT.lightCount] = lightCount;
+		fu[FRAME_LAYOUT.ambientColor] = ambientR;
+		fu[FRAME_LAYOUT.ambientColor + 1] = ambientG;
+		fu[FRAME_LAYOUT.ambientColor + 2] = ambientB;
+		fu[FRAME_LAYOUT.shadowBias] = firstShadowBias;
+		fu[FRAME_LAYOUT.skyColor] = skyR;
+		fu[FRAME_LAYOUT.skyColor + 1] = skyG;
+		fu[FRAME_LAYOUT.skyColor + 2] = skyB;
+		fu[FRAME_LAYOUT.shadowLight] = firstShadowLight;
+		fu[FRAME_LAYOUT.groundColor] = groundR;
+		fu[FRAME_LAYOUT.groundColor + 1] = groundG;
+		fu[FRAME_LAYOUT.groundColor + 2] = groundB;
+		fu[FRAME_LAYOUT.shadowFilter] = this.shadowType === 'basic' ? 0 : this.shadowType === 'pcf-soft' ? 2 : 1;
+		fu[FRAME_LAYOUT.shadowParams] = 1 / this._shadowAtlasW;
+		fu[FRAME_LAYOUT.shadowParams + 1] = 1 / this._shadowAtlasH;
+		fu[FRAME_LAYOUT.shadowParams + 2] = tilePasses.length;
+		fu[FRAME_LAYOUT.shadowParams + 3] = 0;
 
 		let shadowDrawCalls = 0;
-		const hasShadowLight = dirLight !== null && (dirLight as DirectionalLightAttachment).castShadow;
+		const hasShadowLight = tilePasses.length > 0;
 		if (hasShadowLight && this._shadowPipeline !== null) {
-			this.backend.beginPass({
-				label: 'DirectionalShadowPass',
-				kind: 'shadow',
-				clearColor: [1, 1, 1, 1],
-				depthTexture: this._shadowMap,
-			});
-			this.backend.bindPipeline(this._shadowPipeline);
-			for (let i = 0; i < meshes.length; i++) {
-				const entry = meshes[i]!;
-				if (!entry.attachment.castShadow) continue;
-				const geom = entry.attachment.geometry.value;
-				const instanceCount = instanceCountOf(entry.attachment);
-				if (instanceCount === 0) continue;
+			for (let p = 0; p < tilePasses.length; p++) {
+				const tp = tilePasses[p]!;
+				const matOff = FRAME_LAYOUT.shadowMatrices + tp.tile * 16;
+				fu.set(fu.subarray(matOff, matOff + 16), FRAME_LAYOUT.lightViewProj);
+				this.backend.setFrameUniforms(fu, this._shadowMap);
+				this.backend.beginPass({
+					label: tp.label,
+					kind: 'shadow',
+					clearColor: [1, 1, 1, 1],
+					depthTexture: this._shadowMap,
+					viewport: tp.viewport,
+					clearDepth: p === 0,
+				});
+				this.backend.bindPipeline(this._shadowPipeline);
+				for (let i = 0; i < meshes.length; i++) {
+					const entry = meshes[i]!;
+					if (!entry.attachment.castShadow) continue;
+					const geom = entry.attachment.geometry.value;
+					const instanceCount = instanceCountOf(entry.attachment);
+					if (instanceCount === 0) continue;
 
-				normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
-				this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
-				const uploaded = _uploadedGeometries.get(geom);
-				if (uploaded) {
-					const instBuf = entry.attachment.instances ? this._getOrCreateInstanceBuffer(entry.attachment.instances) : null;
-					this.backend.bindGeometry(uploaded.vertexBuffer, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
+					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
+					const uploaded = _uploadedGeometries.get(geom);
+					if (uploaded) {
+						const instBuf = entry.attachment.instances ? this._getOrCreateInstanceBuffer(entry.attachment.instances) : null;
+						this.backend.bindGeometry(uploaded.vertexBuffer, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+					}
+					this.backend.drawIndexed(geom.indices.length, instanceCount);
+					shadowDrawCalls += 1;
 				}
-				this.backend.drawIndexed(geom.indices.length, instanceCount);
-				shadowDrawCalls += 1;
+				this.backend.endPass();
 			}
-			this.backend.endPass();
+			// Restore tile 0 matrix in lightViewProj for backward-compatible readers and upload final main-pass frame uniforms.
+			fu.set(fu.subarray(FRAME_LAYOUT.shadowMatrices, FRAME_LAYOUT.shadowMatrices + 16), FRAME_LAYOUT.lightViewProj);
 		}
+		this.backend.setFrameUniforms(fu, this._shadowMap);
 
 		// Cull visible meshes and split into opaque (pipeline-sorted) vs transparent (back-to-front)
 		interface DrawItem {
@@ -336,7 +606,7 @@ export class Renderer implements Disposable {
 			// View-space Z (more negative = further away)
 			const viewZ = this._view[2]! * wx + this._view[6]! * wy + this._view[10]! * wz + this._view[14]!;
 			const item: DrawItem = { node: entry.node, attachment: entry.attachment, pipeline, instanceCount, viewDepth: viewZ };
-			if (mat.alphaMode === 'blend') transparentList.push(item);
+			if (this._effectiveAlphaMode(mat) === 'blend') transparentList.push(item);
 			else opaqueList.push(item);
 		}
 
@@ -370,12 +640,32 @@ export class Renderer implements Disposable {
 				mu[3] = mat.baseColor[3];
 				mu[4] = mat.metallic;
 				mu[5] = mat.roughness;
-				mu[6] = 0;
-				mu[7] = 0;
+				mu[6] = mat.ior ?? 1.5;
+				mu[7] = mat.transmission ?? 0;
 				mu[8] = mat.emissiveFactor?.[0] ?? 0;
 				mu[9] = mat.emissiveFactor?.[1] ?? 0;
 				mu[10] = mat.emissiveFactor?.[2] ?? 0;
 				mu[11] = mat.alphaCutoff ?? 0.5;
+				mu[12] = mat.specularColor?.[0] ?? 1;
+				mu[13] = mat.specularColor?.[1] ?? 1;
+				mu[14] = mat.specularColor?.[2] ?? 1;
+				mu[15] = mat.shininess ?? 32;
+				mu[16] = mat.sheenColor?.[0] ?? 1;
+				mu[17] = mat.sheenColor?.[1] ?? 1;
+				mu[18] = mat.sheenColor?.[2] ?? 1;
+				mu[19] = mat.sheen ?? 0;
+				mu[20] = mat.clearcoat ?? 0;
+				mu[21] = mat.clearcoatRoughness ?? 0.1;
+				mu[22] = mat.sheenRoughness ?? 0.5;
+				mu[23] = mat.iridescence ?? 0;
+				mu[24] = mat.toonSteps ?? 4;
+				mu[25] = mat.rimStrength ?? 0;
+				mu[26] = mat.iridescenceIOR ?? 1.3;
+				mu[27] = 0;
+				mu[28] = mat.customParams?.[0] ?? 0;
+				mu[29] = mat.customParams?.[1] ?? 0;
+				mu[30] = mat.customParams?.[2] ?? 0;
+				mu[31] = mat.customParams?.[3] ?? 0;
 
 				const baseTexRef = mat.baseColorTexture ? (_uploadedTextures.get(mat.baseColorTexture.value) ?? null) : null;
 				const mrTexRef = mat.metallicRoughnessTexture ? (_uploadedTextures.get(mat.metallicRoughnessTexture.value) ?? null) : null;

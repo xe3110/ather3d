@@ -1,4 +1,4 @@
-import { SceneNode, type GeometryData, type MaterialData, type MeshAttachment, type NodeAttachment, type ResourceHandle, type SceneGraph } from 'ather3d/core';
+import { SceneNode, type GeometryData, type LightAttachment, type MaterialData, type MeshAttachment, type NodeAttachment, type ResourceHandle, type SceneGraph } from 'ather3d/core';
 import { composeInstanceMatrices, createMat4, instancedBoundsAABB, invertMat4, multiplyMat4, transformAABB, type AABB, type Mat4 } from 'ather3d/math';
 import { createBoxGeometry, createSphereGeometry, instanceCountOf, registerMaterial, uploadGeometry, type FrameStats, type Renderer } from 'ather3d/renderer';
 import { Raycaster, type RaycastHit } from 'ather3d/spatial';
@@ -19,6 +19,9 @@ import {
 	type GeometryPrimitive,
 	type HistoryResult,
 	type InstanceSpec,
+	type LightShadowT,
+	type LightSnapshot,
+	type LightSpec,
 	type MaterialSpec,
 	type MemoryReport,
 	type Mutation,
@@ -81,6 +84,77 @@ function finiteTuple(v: unknown, len: number, what: string): number[] {
 		invalid(`${what} must be an array of ${len} finite numbers`);
 	}
 	return v as number[];
+}
+
+const LIGHT_KINDS: ReadonlySet<string> = new Set(['directional-light', 'point-light', 'spot-light', 'ambient-light', 'hemisphere-light']);
+const isLight = (a: NodeAttachment | null): a is LightAttachment => a !== null && LIGHT_KINDS.has(a.kind);
+
+/** Copies a light attachment into its wire form (fresh arrays, nothing shared with the scene). */
+function lightSnapshot(a: LightAttachment): LightSnapshot {
+	switch (a.kind) {
+		case 'hemisphere-light':
+			return { kind: a.kind, skyColor: vec3(a.skyColor), groundColor: vec3(a.groundColor), intensity: a.intensity };
+		case 'ambient-light':
+			return { kind: a.kind, color: vec3(a.color), intensity: a.intensity };
+		case 'point-light':
+			return { ...a, color: vec3(a.color) };
+		case 'directional-light':
+		case 'spot-light':
+			return { ...a, color: vec3(a.color), ...(a.target ? { target: vec3(a.target) } : {}), ...(a.shadow ? { shadow: { ...a.shadow } } : {}) };
+	}
+}
+
+/** Validates a light spec and builds the ather3d attachment, filling the documented defaults. */
+function lightFromSpec(spec: LightSpec): LightAttachment {
+	const color = (v: unknown, what: string): Vec3T => (v === undefined ? [1, 1, 1] : (finiteTuple(v, 3, what) as Vec3T));
+	const nonNeg = (v: unknown, what: string): number => {
+		if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) invalid(`${what} must be a finite number ≥ 0`);
+		return v as number;
+	};
+	const intensity = spec.intensity === undefined ? 1 : nonNeg(spec.intensity, 'intensity');
+	const opt = <K extends string>(key: K, v: unknown, what: string): { [P in K]?: number } =>
+		(v === undefined ? {} : { [key]: nonNeg(v, what) }) as { [P in K]?: number };
+	const shadow = (v: unknown): { shadow?: LightShadowT } => {
+		if (v === undefined) return {};
+		if (typeof v !== 'object' || v === null) invalid('shadow must be an object');
+		const o = v as Record<string, unknown>;
+		const out: Record<string, number> = {};
+		for (const k of ['bias', 'normalBias', 'intensity', 'extent', 'near', 'far']) if (o[k] !== undefined) out[k] = nonNeg(o[k], `shadow.${k}`);
+		return { shadow: out };
+	};
+	switch (spec.kind) {
+		case 'directional-light':
+			return {
+				kind: spec.kind,
+				color: color(spec.color, 'color'),
+				intensity,
+				castShadow: spec.castShadow ?? false,
+				...(spec.target ? { target: finiteTuple(spec.target, 3, 'target') as Vec3T } : {}),
+				...shadow(spec.shadow),
+			};
+		case 'point-light':
+			return { kind: spec.kind, color: color(spec.color, 'color'), intensity, ...opt('range', spec.range, 'range'), ...opt('decay', spec.decay, 'decay') };
+		case 'spot-light': {
+			if (spec.penumbra !== undefined && !(spec.penumbra >= 0 && spec.penumbra <= 1)) invalid('penumbra must be in [0, 1]');
+			if (spec.angle !== undefined && !(spec.angle > 0 && spec.angle < Math.PI / 2)) invalid('angle must be in (0, π/2) radians');
+			return {
+				kind: spec.kind,
+				color: color(spec.color, 'color'),
+				intensity,
+				castShadow: spec.castShadow ?? false,
+				...(spec.target ? { target: finiteTuple(spec.target, 3, 'target') as Vec3T } : {}),
+				...opt('angle', spec.angle, 'angle'),
+				...opt('penumbra', spec.penumbra, 'penumbra'),
+				...opt('range', spec.range, 'range'),
+				...opt('decay', spec.decay, 'decay'),
+				...shadow(spec.shadow),
+			};
+		}
+		case 'ambient-light':
+			return { kind: spec.kind, color: color(spec.color, 'color'), intensity };
+		case 'hemisphere-light':
+			return { kind: spec.kind, skyColor: color(spec.skyColor, 'skyColor'), groundColor: color(spec.groundColor, 'groundColor'), intensity };
+	}
 }
 
 function parseMask(mask: string, what: string): bigint {
@@ -233,10 +307,10 @@ export class DevtoolsSession implements Disposable {
 					instanceCount: a.instances ? instanceCountOf(a) : null,
 					triangles: a.geometry.isDisposed ? 0 : (a.geometry.value.indices.length / 3) * instanceCountOf(a),
 				};
-			case 'directional-light':
-				return { kind: 'directional-light', color: vec3(a.color), intensity: a.intensity, castShadow: a.castShadow };
 			case 'camera':
 				return { kind: 'camera', fovDeg: a.fovRad / DEG, near: a.near, far: a.far, reverseZ: a.reverseZ };
+			default:
+				return lightSnapshot(a);
 		}
 	}
 
@@ -388,12 +462,11 @@ export class DevtoolsSession implements Disposable {
 				return attachment;
 			}
 			case 'directional-light':
-				return {
-					kind: 'directional-light',
-					color: spec.color ? (finiteTuple(spec.color, 3, 'color') as Vec3T) : [1, 1, 1],
-					intensity: spec.intensity ?? 1,
-					castShadow: spec.castShadow ?? false,
-				};
+			case 'point-light':
+			case 'spot-light':
+			case 'ambient-light':
+			case 'hemisphere-light':
+				return lightFromSpec(spec);
 			case 'camera': {
 				const fovDeg = spec.fovDeg ?? 55;
 				if (!(fovDeg > 0 && fovDeg < 180)) return invalid('camera.fovDeg must be in (0, 180)');
@@ -694,7 +767,7 @@ export class DevtoolsSession implements Disposable {
 					instances: specs ? { specs } : a.instances ? { matrices: a.instances } : null,
 				};
 			} else if (a) {
-				attachment = a.kind === 'camera' ? { ...a } : { ...a, color: vec3(a.color) };
+				attachment = isLight(a) ? lightSnapshot(a) : { ...a };
 			}
 			nodes.push({
 				key: this._idOf(n),
@@ -972,7 +1045,8 @@ export class DevtoolsSession implements Disposable {
 		let found = false;
 		const rec = (n: SceneNode): void => {
 			if (!n.visible) return;
-			if (n.attachment?.kind === 'directional-light' && n.attachment.castShadow) found = true;
+			const a = n.attachment;
+			if ((a?.kind === 'directional-light' || a?.kind === 'spot-light') && a.castShadow) found = true;
 			for (const c of n.children) rec(c);
 		};
 		rec(this.scene.root);

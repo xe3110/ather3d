@@ -133,6 +133,50 @@ test('bridge: exported scene-as-code typechecks against the real engine API', as
 	assert.match(summary.diff.unifiedDiff, /^-import \{ SceneNode \} from 'ather3d';\n\+import/m);
 });
 
+test('bridge + codemode: every light kind round-trips, validates, and exports as typechecked code', async () => {
+	const { session, endpoint, scene } = await makeScene();
+	session.apply([
+		{ op: 'create_node', id: 'n300', spec: { name: 'Bulb', position: [0, 3, 0], attachment: { kind: 'point-light', color: [1, 0.8, 0.6], intensity: 20, range: 15 } } },
+		{ op: 'create_node', id: 'n301', spec: { name: 'Fill', attachment: { kind: 'ambient-light', intensity: 0.1 } } },
+	]);
+	const bulb = session.snapshot().nodes.find((n) => n.name === 'Bulb')!.attachment;
+	assert.deepEqual(bulb, { kind: 'point-light', color: [1, 0.8, 0.6], intensity: 20, range: 15 });
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'spot-light', penumbra: 2 } } }]), /penumbra must be in \[0, 1\]/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'point-light', intensity: -1 } } }]), /intensity must be a finite number ≥ 0/);
+
+	const run = await executeCodeMode({
+		endpoint,
+		typecheck: true,
+		code: `const spot = scene.create({ name: 'Spot', position: [0, 6, 0], light: { kind: 'spot', intensity: 40, castShadow: true, angle: 0.5, penumbra: 0.3, target: [0, 0, 0] } });
+scene.create({ name: 'Sky', light: { kind: 'hemisphere', color: [0.6, 0.7, 1], groundColor: [0.3, 0.2, 0.1], intensity: 0.4 } });
+scene.update(spot, { light: { intensity: 50 } });
+return scene.get(spot.id)!.light;`,
+	});
+	assert.equal(run.ok, true, JSON.stringify(run.errors));
+	assert.deepEqual(run.result, { kind: 'spot', color: [1, 1, 1], intensity: 50, castShadow: true, target: [0, 0, 0], angle: 0.5, penumbra: 0.3 }, 'update keeps the other spot fields');
+	const sky = [...scene.root.children].find((n) => n.name === 'Sky')!.attachment;
+	assert.deepEqual(sky, { kind: 'hemisphere-light', skyColor: [0.6, 0.7, 1], groundColor: [0.3, 0.2, 0.1], intensity: 0.4 });
+
+	const code = session.exportDiff().after;
+	assert.match(code, /attachment: \{ kind: 'spot-light', color: \[1, 1, 1\], intensity: 50, castShadow: true, target: \[0, 0, 0\], angle: 0\.5, penumbra: 0\.3 \}/);
+	assert.match(code, /attachment: \{ kind: 'point-light', color: \[1, 0\.8, 0\.6\], intensity: 20, range: 15 \}/);
+	const dir = path.join(ROOT, 'dist/codegen-lights');
+	mkdirSync(dir, { recursive: true });
+	const provided = /App-provided resources \(not re-created here\): (.*)/.exec(code)?.[1]?.split(', ').map((x) => x.split(' ')[0]!) ?? [];
+	const lines = code.split('\n');
+	lines.splice(
+		lines.findIndex((l) => l.startsWith('import ')) + 1,
+		0,
+		"import type { SceneGraph, Renderer, ResourceHandle, GeometryData, MaterialData } from 'ather3d';",
+		'declare const scene: SceneGraph;',
+		'declare const renderer: Renderer;',
+		...provided.map((v) => `declare const ${v}: ResourceHandle<${/geo/i.test(v) ? 'GeometryData' : 'MaterialData'}>;`),
+	);
+	writeFileSync(path.join(dir, 'scene.ts'), lines.join('\n') + '\nexport {};\n');
+	writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ extends: '../../tsconfig.json', compilerOptions: { noUnusedLocals: false }, include: ['scene.ts'] }));
+	execFileSync(process.execPath, [path.join(ROOT, 'node_modules/typescript/bin/tsc'), '-p', dir], { stdio: 'pipe' });
+});
+
 // ---------------------------------------------------------------- codemode
 
 test('codemode: sandbox blocks escapes and enforces time, memory and AbortSignal limits', async () => {
@@ -254,6 +298,17 @@ test('mcp: compile_material_graph returns WGSL + GLSL or precise diagnostics', (
 	assert.match(msgs, /\$\.baseColor\.type: type mismatch: expected vec4f, got vec3f/);
 	assert.match(msgs, /\$\.metallic\.name: "fn" is reserved/);
 	assert.match(msgs, /clamp min \(1\) > max \(0\)/);
+	const unknown = compileMaterialGraph({
+		label: 'Tinted',
+		receiveShadows: true,
+		baseColor: { op: 'uniform', type: 'vec4f', name: 'u_tint', defaultValue: [1, 0, 0, 1] },
+		metallic: { op: 'uniform', type: 'vec4f', name: 'u_metallic', defaultValue: [0, 0, 0, 0] },
+		roughness: { op: 'clamp', type: 'f32', value: { op: 'const', type: 'f32', value: [0.5] }, min: 0.04, max: 1 },
+	});
+	assert.equal(unknown.ok, false);
+	const unknownMsgs = unknown.diagnostics.map((d) => `${d.path}: ${d.message}`).join('\n');
+	assert.match(unknownMsgs, /\$\.baseColor\.name: "u_tint" is not a MaterialUniforms field/);
+	assert.match(unknownMsgs, /uniform "u_metallic" must be f32, got vec4f/);
 });
 
 test('mcp: inspect_asset reads GLB metadata and refuses to leave the asset root', async () => {

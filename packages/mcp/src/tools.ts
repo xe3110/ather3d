@@ -54,6 +54,19 @@ const materialRef: JsonSchema = {
 		{ type: 'object', properties: { ...materialProps, label: { type: 'string' } }, additionalProperties: false, description: 'Inline StandardPBR material (created in the same transaction)' },
 	],
 };
+const nonNeg = { type: 'number', minimum: 0 };
+const lightShadow = {
+	type: 'object',
+	description: 'shadow-map settings',
+	properties: { bias: nonNeg, normalBias: nonNeg, intensity: { type: 'number', minimum: 0, maximum: 1 }, extent: nonNeg, near: nonNeg, far: nonNeg },
+	additionalProperties: false,
+};
+const light = (kind: string, extra: Record<string, unknown>): Record<string, unknown> => ({
+	type: 'object',
+	properties: { kind: { const: kind }, color: vec3, intensity: nonNeg, ...extra },
+	required: ['kind'],
+	additionalProperties: false,
+});
 const instance: JsonSchema = { type: 'object', properties: { position: vec3, quaternion: quat, scale: vec3 }, required: ['position'], additionalProperties: false };
 
 export const attachmentSchema: JsonSchema = {
@@ -71,7 +84,19 @@ export const attachmentSchema: JsonSchema = {
 			required: ['kind', 'geometry', 'material'],
 			additionalProperties: false,
 		},
-		{ type: 'object', properties: { kind: { const: 'directional-light' }, color: vec3, intensity: { type: 'number', minimum: 0 }, castShadow: { type: 'boolean' } }, required: ['kind'], additionalProperties: false },
+		light('directional-light', { castShadow: { type: 'boolean' }, target: vec3, shadow: lightShadow }),
+		light('point-light', { range: nonNeg, decay: nonNeg }),
+		light('spot-light', {
+			castShadow: { type: 'boolean' },
+			target: vec3,
+			angle: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: Math.PI / 2, description: 'cone half-angle (radians)' },
+			penumbra: { type: 'number', minimum: 0, maximum: 1 },
+			range: nonNeg,
+			decay: nonNeg,
+			shadow: lightShadow,
+		}),
+		light('ambient-light', {}),
+		{ type: 'object', properties: { kind: { const: 'hemisphere-light' }, skyColor: vec3, groundColor: vec3, intensity: nonNeg }, required: ['kind'], additionalProperties: false },
 		{
 			type: 'object',
 			properties: { kind: { const: 'camera' }, fovDeg: { type: 'number', exclusiveMinimum: 0, maximum: 179 }, near: { type: 'number', exclusiveMinimum: 0 }, far: { type: 'number', exclusiveMinimum: 0 }, reverseZ: { type: 'boolean' } },

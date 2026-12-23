@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ResourceRegistry, SceneGraph, SceneNode } from '../src/core/index.ts';
+import {
+	ResourceRegistry,
+	SceneGraph,
+	SceneNode,
+	customMaterial,
+	lambertMaterial,
+	pbrMaterial,
+	phongMaterial,
+	physicalMaterial,
+	toonMaterial,
+	unlitMaterial,
+} from '../src/core/index.ts';
 import {
 	HeadlessMockBackend,
 	WebGL2Backend,
@@ -10,11 +21,34 @@ import {
 	type GPUDeviceLike,
 } from '../src/hal/index.ts';
 import {
+	clamp,
 	compileShadowToGLSL300,
 	compileShadowToWGSL,
 	compileToGLSL300,
 	compileToWGSL,
+	createCustomMaterial,
+	createLambertMaterial,
+	createPhongMaterial,
+	createPhysicalMaterial,
 	createStandardPBRMaterial,
+	createToonMaterial,
+	createUnlitMaterial,
+	customParams,
+	FRAME_LAYOUT,
+	MAX_LIGHTS,
+	dot,
+	f32,
+	mix,
+	pow,
+	sub,
+	swizzle1,
+	swizzle3,
+	uniform,
+	uv,
+	vec3f,
+	vec4FromVec3,
+	viewDir,
+	worldNormal,
 } from '../src/shading/index.ts';
 import { MeshBVH, Raycaster, type RaycastHit } from '../src/spatial/index.ts';
 import {
@@ -28,7 +62,7 @@ import {
 } from '../src/renderer/index.ts';
 import { OrbitController } from '../src/controls/index.ts';
 import { loadGLB, loadGLTF, parseGLB } from '../src/gltf/index.ts';
-import { importThreeScene } from '../src/interop-three/index.ts';
+import { importThreeLight, importThreeMaterial, importThreeScene } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
 import type { ThreeGeometryLike, ThreeMaterialLike, ThreeObject3DLike } from '../src/interop-three/index.ts';
 
@@ -344,7 +378,7 @@ test('Per-object modelMatrix, textures, per-material pipeline caching, and direc
 	assert.ok(renderer.cachedPipelineCount >= 2, 'distinct material permutations cache distinct pipelines');
 	// Light at (0, 10, 0) -> lightDir = (0, -1, 0)
 	assert.ok(backend.lastFrameUniforms !== null);
-	assert.ok(Math.abs(backend.lastFrameUniforms![33]! - (-1)) < 1e-4, 'lightDir derived from light node transform');
+	assert.ok(Math.abs(backend.lastFrameUniforms![FRAME_LAYOUT.lights + 5]! - (-1)) < 1e-4, 'light direction derived from light node transform');
 	// Last drawn mesh is transparent GlassBox at z = -1 -> modelMatrix[14] === -1
 	assert.equal(backend.lastObjectModelMatrix?.[14], -1);
 
@@ -1140,4 +1174,380 @@ test('HeadlessMockBackend.writeBuffer enforces bounds and never mutates caller i
 	assert.throws(() => backend.writeBuffer(buf, new Uint8Array([1, 2, 3, 4]), 6), /out of bounds/);
 	assert.throws(() => backend.writeBuffer(buf, new Uint8Array([1]), -1), /out of bounds/);
 	backend.dispose();
+});
+
+test('Unified material models (Unlit, Lambert, Phong, Toon, PBR, Physical, AST Custom) compile to both WGSL and GLSL 300 es', () => {
+	const fresnel = pow(sub(f32(1), clamp(dot(worldNormal(), viewDir()), 0, 1)), f32(3));
+	const customExpr = vec4FromVec3(
+		mix(vec3f(0.1, 0.2, 0.6), vec3f(0.9, 0.4, 0.1), clamp(fresnel, 0, 1)),
+		swizzle1(customParams(), 'w'),
+	);
+
+	const cases = [
+		{ name: 'unlit', graph: createUnlitMaterial(), wgslRe: /albedo\.rgb \+ mat\.u_emissive/, glslRe: /albedo\.rgb \+ u_emissive/ },
+		{ name: 'lambert', graph: createLambertMaterial(), wgslRe: /albedo\.rgb \/ 3\.14159265 \* radiance/, glslRe: /albedo\.rgb \/ 3\.14159265 \* radiance/ },
+		{ name: 'phong', graph: createPhongMaterial(), wgslRe: /mat\.u_shininess/, glslRe: /u_shininess/ },
+		{ name: 'toon', graph: createToonMaterial(), wgslRe: /mat\.u_toonSteps/, glslRe: /u_toonSteps/ },
+		{ name: 'pbr', graph: createStandardPBRMaterial(), wgslRe: /let F0 = mix\(vec3f\(0\.04/, glslRe: /vec3 F0 = mix\(vec3\(0\.04/ },
+		{ name: 'physical', graph: createPhysicalMaterial(), wgslRe: /mat\.u_clearcoat/, glslRe: /u_clearcoat/ },
+		{ name: 'custom', graph: createCustomMaterial(customExpr), wgslRe: /mat\.u_custom0\)\.w/, glslRe: /u_custom0\)\.w/ },
+	] as const;
+
+	for (const c of cases) {
+		const wgsl = compileToWGSL(c.graph);
+		const glsl = compileToGLSL300(c.graph);
+		assert.match(wgsl, c.wgslRe, `${c.name} WGSL body emitted`);
+		assert.match(glsl.fragment, c.glslRe, `${c.name} GLSL 300 es body emitted`);
+		assert.match(wgsl, /u_custom0: vec4f/, `${c.name} shares 128-byte MaterialUniforms`);
+		assert.match(glsl.fragment, /uniform vec4 u_custom0;/, `${c.name} declares shared GLSL uniforms`);
+	}
+	// Verify Physical emits IOR, sheen, iridescence, and transmission math on both backends
+	const physW = compileToWGSL(createPhysicalMaterial());
+	const physG = compileToGLSL300(createPhysicalMaterial()).fragment;
+	for (const token of ['u_ior', 'u_transmission', 'u_sheenColor', 'u_iridescenceIOR']) {
+		assert.ok(physW.includes(token), `Physical WGSL includes ${token}`);
+		assert.ok(physG.includes(token), `Physical GLSL includes ${token}`);
+	}
+});
+
+test('Custom graphs may only reference MaterialUniforms fields (anything else would never be uploaded)', () => {
+	const unknown = createCustomMaterial(vec4FromVec3(swizzle3(uniform('u_tint', 'vec4f', [1, 0, 0, 1]), 'rgb'), f32(1)));
+	assert.throws(() => compileToWGSL(unknown), /uniform "u_tint".*customParams\(\)/);
+	assert.throws(() => compileToGLSL300(unknown), /uniform "u_tint"/);
+	const wrongType = createCustomMaterial(vec4FromVec3(uniform('u_emissive', 'vec3f', [0, 0, 0]), uniform('u_custom0', 'f32', [1])));
+	assert.throws(() => compileToWGSL(wrongType), /"u_custom0" as f32, but MaterialUniforms defines it as vec4f/);
+	const wgsl = compileToWGSL(createCustomMaterial(vec4FromVec3(uniform('u_emissive', 'vec3f', [0, 0, 0]), f32(1))));
+	const struct = wgsl.slice(wgsl.indexOf('struct MaterialUniforms'), wgsl.indexOf('}', wgsl.indexOf('struct MaterialUniforms')));
+	assert.match(struct, /u_custom0: vec4f,\s*$/, 'struct stays exactly 128 bytes');
+});
+
+test('Renderer executes all 7 shading models + raw custom shader, auto-blends transmissive physical, and packs 128-byte uniforms', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using geo = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+
+	const uvStripe = vec4FromVec3(mix(vec3f(0.1, 0.8, 0.9), vec3f(1, 0.3, 0.2), swizzle1(uv(), 'x')), f32(1));
+	const mats = [
+		registerMaterial(scene, 'Unlit', unlitMaterial({ baseColor: [1, 1, 0, 1] })),
+		registerMaterial(scene, 'Lambert', lambertMaterial({ baseColor: [0.8, 0.3, 0.2, 1] })),
+		registerMaterial(scene, 'Phong', phongMaterial({ baseColor: [0.2, 0.6, 0.9, 1], specularColor: [1, 1, 1], shininess: 64 })),
+		registerMaterial(scene, 'Toon', toonMaterial({ baseColor: [0.9, 0.5, 0.2, 1], toonSteps: 3, rimStrength: 0.4 })),
+		registerMaterial(scene, 'PBR', pbrMaterial({ baseColor: [0.7, 0.7, 0.75, 1], metallic: 0.8, roughness: 0.2 })),
+		registerMaterial(
+			scene,
+			'PhysicalGlass',
+			physicalMaterial({
+				baseColor: [0.9, 0.97, 1, 1],
+				ior: 1.52,
+				transmission: 0.85,
+				clearcoat: 1.0,
+				clearcoatRoughness: 0.06,
+				sheen: 0.25,
+				sheenColor: [0.8, 0.9, 1],
+				iridescence: 0.4,
+				iridescenceIOR: 1.35,
+			}),
+		),
+		registerMaterial(
+			scene,
+			'CustomAST',
+			customMaterial({ kind: 'graph', key: 'uv-stripe', color: uvStripe }, { customParams: [1, 2, 3, 4] }),
+		),
+		registerMaterial(
+			scene,
+			'CustomRaw',
+			customMaterial(
+				{
+					kind: 'raw',
+					key: 'solid-raw',
+					wgsl: compileToWGSL(createUnlitMaterial()),
+					glslVertex: compileToGLSL300(createUnlitMaterial()).vertex,
+					glslFragment: compileToGLSL300(createUnlitMaterial()).fragment,
+				},
+				{ customParams: [9, 8, 7, 6] },
+			),
+		),
+	];
+
+	mats.forEach((material, i) => {
+		scene.add(
+			new SceneNode({
+				name: `Mesh_${i}`,
+				position: [(i - 3.5) * 1.6, 0, 0],
+				attachment: { kind: 'mesh', geometry: geo, material, castShadow: material.value.castsShadow, receiveShadow: true },
+			}),
+		);
+	});
+	scene.add(new SceneNode({ name: 'Sun', position: [6, 10, 6], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 2, 14], attachment: { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	const stats = renderer.render(scene, cam, 16 / 9);
+	assert.equal(stats.drawCalls, 8, 'all 8 material variants rendered');
+	assert.equal(stats.shadowDrawCalls, 7, 'unlit castsShadow=false skipped in shadow pass');
+	assert.equal(renderer.cachedPipelineCount, 8, 'distinct cached pipeline per shading model & custom shader key');
+
+	// Verify the last drawn item was the transmissive PhysicalGlass (auto-routed to transparent pass after opaques!)
+	const lastMat = backend.lastMaterialUniforms!;
+	assert.equal(lastMat.length, 32, '128-byte MaterialUniforms buffer uploaded');
+	assert.ok(Math.abs(lastMat[6]! - 1.52) < 1e-5, 'u_ior packed at index 6');
+	assert.ok(Math.abs(lastMat[7]! - 0.85) < 1e-5, 'u_transmission packed at index 7');
+	assert.ok(Math.abs(lastMat[20]! - 1.0) < 1e-5, 'u_clearcoat packed at index 20');
+	assert.ok(Math.abs(lastMat[23]! - 0.4) < 1e-5, 'u_iridescence packed at index 23');
+	assert.ok(Math.abs(lastMat[26]! - 1.35) < 1e-5, 'u_iridescenceIOR packed at index 26');
+
+	for (const m of mats) m.release();
+});
+
+test('Custom shaders are cached by source, not by their key label', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using geo = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const unlit = compileToGLSL300(createUnlitMaterial());
+	const lambert = compileToGLSL300(createLambertMaterial());
+	const raw = (key: string, wgsl: string, glsl: { vertex: string; fragment: string }) =>
+		customMaterial({ kind: 'raw', key, wgsl, glslVertex: glsl.vertex, glslFragment: glsl.fragment });
+	const mats = [
+		registerMaterial(scene, 'A', raw('same-label', compileToWGSL(createUnlitMaterial()), unlit)),
+		registerMaterial(scene, 'B', raw('same-label', compileToWGSL(createLambertMaterial()), lambert)),
+		// Same source as A under another label and spec object: reuses A's pipeline.
+		registerMaterial(scene, 'C', raw('other-label', compileToWGSL(createUnlitMaterial()), unlit)),
+	];
+	mats.forEach((material, i) =>
+		scene.add(new SceneNode({ name: `M${i}`, position: [i * 2, 0, 0], attachment: { kind: 'mesh', geometry: geo, material, castShadow: false, receiveShadow: false } })),
+	);
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const before = renderer.cachedPipelineCount; // init() pre-warms the default PBR pipeline
+	assert.equal(renderer.render(scene, cam, 1).drawCalls, 3);
+	assert.equal(renderer.cachedPipelineCount - before, 2, 'different sources under one label get separate pipelines; identical sources share one');
+	for (const m of mats) m.release();
+});
+
+test('Lights: directional, point, spot, ambient and hemisphere pack into the frame uniforms', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend, ambientIntensity: 0.5 });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using geo = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mat = registerMaterial(scene, 'M', pbrMaterial());
+	scene.add(new SceneNode({ name: 'Box', attachment: { kind: 'mesh', geometry: geo, material: mat, castShadow: true, receiveShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 2, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	// No lights at all: the renderer's ambientIntensity is the fallback ambient.
+	renderer.render(scene, cam, 1);
+	let fu = backend.lastFrameUniforms!;
+	assert.equal(fu[FRAME_LAYOUT.lightCount], 0);
+	assert.deepEqual([...fu.subarray(FRAME_LAYOUT.ambientColor, FRAME_LAYOUT.ambientColor + 3)], [0.5, 0.5, 0.5]);
+	assert.equal(fu[FRAME_LAYOUT.shadowLight], -1);
+
+	scene.add(new SceneNode({ name: 'Bulb', position: [1, 2, 3], attachment: { kind: 'point-light', color: [1, 0.5, 0], intensity: 10, range: 20, decay: 1.5 } }));
+	scene.add(
+		new SceneNode({
+			name: 'Spot',
+			position: [0, 8, 0],
+			attachment: { kind: 'spot-light', color: [0, 0, 1], intensity: 4, castShadow: true, target: [0, 0, 0], angle: Math.PI / 4, penumbra: 0.5 },
+		}),
+	);
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 10], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: false } }));
+	scene.add(new SceneNode({ name: 'Fill', attachment: { kind: 'ambient-light', color: [1, 0, 0], intensity: 0.2 } }));
+	scene.add(new SceneNode({ name: 'Sky', attachment: { kind: 'hemisphere-light', skyColor: [0, 0, 1], groundColor: [0, 1, 0], intensity: 0.5 } }));
+	const passesBefore = backend.recordedPasses.length;
+	renderer.render(scene, cam, 1);
+	fu = backend.lastFrameUniforms!;
+	const light = (i: number, k: number) => fu[FRAME_LAYOUT.lights + i * 16 + k]!;
+	const near = (a: number, b: number) => Math.abs(a - b) < 1e-5;
+
+	assert.equal(fu[FRAME_LAYOUT.lightCount], 3);
+	// Point light: position, type 1, range, color × intensity, decay.
+	assert.deepEqual([light(0, 0), light(0, 1), light(0, 2), light(0, 3)], [1, 2, 3, 1]);
+	assert.equal(light(0, 7), 20);
+	assert.deepEqual([light(0, 8), light(0, 9), light(0, 10), light(0, 11)], [10, 5, 0, 1.5]);
+	// Spot light: type 2, aimed straight down, cone cosines from angle and penumbra.
+	assert.equal(light(1, 3), 2);
+	assert.ok(near(light(1, 5), -1), 'spot direction points at target');
+	assert.ok(near(light(1, 12), Math.cos(Math.PI / 4)), 'cosOuter');
+	assert.ok(near(light(1, 13), Math.cos(Math.PI / 8)), 'cosInner = cos(angle × (1 − penumbra))');
+	// Directional: type 0, direction from position toward the origin.
+	assert.equal(light(2, 3), 0);
+	assert.ok(near(light(2, 5), -Math.SQRT1_2) && near(light(2, 6), -Math.SQRT1_2));
+	// Ambient lights replace the fallback; hemisphere colors are pre-multiplied by intensity.
+	assert.ok(near(fu[FRAME_LAYOUT.ambientColor]!, 0.2) && fu[FRAME_LAYOUT.ambientColor + 1] === 0);
+	assert.deepEqual([...fu.subarray(FRAME_LAYOUT.skyColor, FRAME_LAYOUT.skyColor + 3)], [0, 0, 0.5]);
+	assert.deepEqual([...fu.subarray(FRAME_LAYOUT.groundColor, FRAME_LAYOUT.groundColor + 3)], [0, 0.5, 0]);
+	// The spot light casts the shadow, with a perspective shadow camera.
+	assert.equal(fu[FRAME_LAYOUT.shadowLight], 1);
+	assert.equal(fu[FRAME_LAYOUT.shadowMeta + 2], 1, 'perspective shadow');
+	assert.ok(fu[FRAME_LAYOUT.shadowMeta + 1]! > 0, 'normal bias set');
+	assert.equal(backend.recordedPasses[passesBefore]!.label, 'SpotShadowPass');
+	mat.release();
+});
+
+test('Lights: shadow types, MAX_LIGHTS cap, and the shadow caster is always shaded', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend, shadowType: 'pcf-soft', shadowMapSize: 2048 });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	for (let i = 0; i < MAX_LIGHTS + 3; i++) {
+		scene.add(new SceneNode({ name: `P${i}`, position: [i, 1, 0], attachment: { kind: 'point-light', color: [1, 1, 1], intensity: 1 } }));
+	}
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true, shadow: { extent: 20, intensity: 1 } } }));
+	renderer.render(scene, cam, 1);
+	let fu = backend.lastFrameUniforms!;
+	assert.equal(fu[FRAME_LAYOUT.lightCount], MAX_LIGHTS);
+	assert.equal(fu[FRAME_LAYOUT.shadowLight], 0, 'shadow caster past the cap moves into slot 0');
+	assert.equal(fu[FRAME_LAYOUT.lights + 3], 0, 'slot 0 holds the directional light');
+	assert.equal(fu[FRAME_LAYOUT.shadowFilter], 2, 'pcf-soft');
+	assert.equal(fu[FRAME_LAYOUT.shadowParams], 1 / 2048, 'texel size follows shadowMapSize');
+	assert.equal(fu[FRAME_LAYOUT.shadowMeta + 2], 0, 'orthographic shadow');
+	assert.equal(fu[FRAME_LAYOUT.shadowMeta + 3], 1, 'shadow intensity');
+	assert.ok(Math.abs(fu[FRAME_LAYOUT.shadowMeta + 1]! - 40 / 2048) < 1e-7, 'normal bias = 1 texel of a 40-unit box');
+	assert.ok(fu.subarray(FRAME_LAYOUT.lightViewProj, FRAME_LAYOUT.lightViewProj + 16).every(Number.isFinite), 'straight-down light gives a valid shadow camera');
+	renderer.shadowType = 'basic';
+	renderer.render(scene, cam, 1);
+	fu = backend.lastFrameUniforms!;
+	assert.equal(fu[FRAME_LAYOUT.shadowFilter], 0, 'basic');
+});
+
+test('Lit shaders loop over lights and sample shadows in the fragment shader on both backends', () => {
+	for (const make of [createStandardPBRMaterial, createLambertMaterial, createPhongMaterial, createToonMaterial, createPhysicalMaterial]) {
+		const wgsl = compileToWGSL(make({}));
+		const glsl = compileToGLSL300(make({})).fragment;
+		assert.match(wgsl, /for \(var li = 0u; li < u32\(frame\.lightCount\)/);
+		assert.match(glsl, new RegExp(`for \\(int li = 0; li < ${MAX_LIGHTS}; li\\+\\+\\)`));
+		assert.match(wgsl, /shadowFactor\(li, in\.worldPos, N\)/);
+		assert.match(glsl, /shadowFactor\(li, v_worldPos, N\)/);
+		assert.match(wgsl, /ambientAt\(N\)/);
+		assert.match(glsl, /ambientAt\(N\)/);
+	}
+	const noShadow = compileToWGSL(createLambertMaterial({ receiveShadows: false }));
+	assert.ok(!/fn shadowFactor|shadowMap/.test(noShadow), 'no shadow code when shadows are off');
+	assert.match(compileToWGSL(createStandardPBRMaterial()), new RegExp(`lights: array<vec4f, ${MAX_LIGHTS * 4}>`));
+	assert.equal(FRAME_LAYOUT.size * 4, 1488, 'frame uniform block is 1488 bytes');
+});
+
+test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube faces + extra casters with per-pass WebGPU frame slots', async () => {
+	const frameOffsets: number[] = [];
+	const viewports: Array<readonly [number, number, number, number]> = [];
+	const loadOps: string[] = [];
+	const mockDevice: GPUDeviceLike = {
+		queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+		createBuffer: () => ({ destroy() {} }),
+		createTexture: () => ({ createView: () => ({}), destroy() {} }),
+		createSampler: () => ({}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+		createBindGroup: ({ entries }) => {
+			const e0 = entries[0]?.resource as { offset?: number; size?: number } | undefined;
+			if (e0 && e0.size === 1488 && e0.offset !== undefined) frameOffsets.push(e0.offset);
+			return {};
+		},
+		createCommandEncoder: () => ({
+			beginRenderPass: (desc) => {
+				const dsa = desc['depthStencilAttachment'] as { depthLoadOp?: string } | undefined;
+				if (dsa?.depthLoadOp && (desc['colorAttachments'] as unknown[]).length === 0) {
+					loadOps.push(dsa.depthLoadOp);
+				}
+				return {
+					setPipeline() {},
+					setBindGroup() {},
+					setVertexBuffer() {},
+					setIndexBuffer() {},
+					setViewport(x: number, y: number, w: number, h: number) {
+						viewports.push([x, y, w, h]);
+					},
+					drawIndexed() {},
+					end() {},
+				};
+			},
+			finish: () => ({}),
+		}),
+	};
+	const fakeCanvas = { width: 128, height: 128 } as unknown as HTMLCanvasElement;
+	const backend = new WebGPUBackend(fakeCanvas, {
+		device: mockDevice,
+		context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) },
+	});
+	using renderer = new Renderer({ backend, shadowMapSize: 1024 });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using geo = uploadGeometry(scene, renderer, 'Cube', createBoxGeometry(1));
+	const mat = registerMaterial(scene, 'PBR', pbrMaterial({ baseColor: [0.8, 0.8, 0.8, 1] }));
+	scene.add(new SceneNode({ name: 'Cube', attachment: { kind: 'mesh', geometry: geo, material: mat, castShadow: true, receiveShadow: true } }));
+	scene.add(new SceneNode({ name: 'Point', position: [0, 3, 0], attachment: { kind: 'point-light', color: [1, 0.9, 0.8], intensity: 10, range: 15, castShadow: true } }));
+	scene.add(new SceneNode({ name: 'Sun', position: [5, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true } }));
+	scene.add(new SceneNode({ name: 'Spot', position: [-4, 6, 4], attachment: { kind: 'spot-light', color: [0.4, 0.8, 1], intensity: 8, castShadow: true, target: [0, 0, 0] } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 2, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	const stats = renderer.render(scene, cam, 1);
+	// 6 point faces + 1 directional + 1 spot = 8 shadow passes (1 mesh each)
+	assert.equal(stats.shadowDrawCalls, 8, '6 point faces + directional + spot = 8 shadow draws');
+	assert.equal(viewports.length, 8, '8 distinct atlas viewports set');
+	assert.equal(new Set(viewports.map((v) => v.join(','))).size, 8, 'all 8 shadow atlas tiles are non-overlapping');
+	assert.deepEqual(loadOps, ['clear', 'load', 'load', 'load', 'load', 'load', 'load', 'load'], 'only tile 0 clears the shadow atlas');
+	assert.ok(new Set(frameOffsets).size >= 9, `each shadow pass + main pass uses its own FrameUniforms slot offset, got ${new Set(frameOffsets).size}`);
+
+	const fu = backend.lastFrameUniforms!;
+	assert.equal(fu[FRAME_LAYOUT.lights + 14], 0, 'point light starts at tile 0');
+	assert.equal(fu[FRAME_LAYOUT.lights + 15], 6, 'point light owns 6 cube-face tiles');
+	assert.equal(fu[FRAME_LAYOUT.lights + 16 + 14], 6, 'directional light owns tile 6');
+	assert.equal(fu[FRAME_LAYOUT.lights + 16 + 15], 1, 'directional light owns 1 tile');
+	assert.equal(fu[FRAME_LAYOUT.lights + 32 + 14], 7, 'spot light owns tile 7');
+	assert.equal(fu[FRAME_LAYOUT.lights + 32 + 15], 1, 'spot light owns 1 tile');
+	assert.equal(fu[FRAME_LAYOUT.shadowParams + 2], 8, '8 total active shadow tiles');
+	assert.ok(fu.subarray(FRAME_LAYOUT.shadowMatrices, FRAME_LAYOUT.shadowMatrices + 8 * 16).every(Number.isFinite), 'all 8 shadow matrices finite');
+	mat.release();
+});
+
+test('importThreeLight maps Three.js lights; importThreeScene attaches them', () => {
+	const c = (r: number, g: number, b: number) => ({ r, g, b });
+	const at = (x: number, y: number, z: number) => ({ x, y, z });
+	const base = { position: at(0, 5, 0), quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: at(1, 1, 1), children: [] };
+	assert.deepEqual(importThreeLight({ ...base, type: 'PointLight', color: c(1, 0, 0), intensity: 30, distance: 10, decay: 2 }), {
+		kind: 'point-light', color: [1, 0, 0], intensity: 30, range: 10, decay: 2,
+	});
+	assert.deepEqual(importThreeLight({ ...base, type: 'SpotLight', intensity: 5, angle: 0.4, penumbra: 0.2, castShadow: true, target: { position: at(1, 0, 0) } }), {
+		kind: 'spot-light', color: [1, 1, 1], intensity: 5, castShadow: true, target: [1, 0, 0], angle: 0.4, penumbra: 0.2, range: 0, decay: 2,
+	});
+	const hemi = importThreeLight({ ...base, type: 'HemisphereLight', color: c(0, 0, 1), groundColor: c(0, 1, 0), intensity: Math.PI });
+	assert.deepEqual(hemi, { kind: 'hemisphere-light', skyColor: [0, 0, 1], groundColor: [0, 1, 0], intensity: 1 }, 'ambient-type intensities drop the 1/π Three.js applies');
+	assert.equal(importThreeLight({ ...base, type: 'Mesh' }), null);
+	using scene = new SceneGraph();
+	const root = importThreeScene({ ...base, children: [{ ...base, name: 'Sun', type: 'DirectionalLight', intensity: 2, castShadow: true }] }, scene);
+	assert.equal(root.children[0]!.attachment?.kind, 'directional-light');
+});
+
+test('importThreeMaterial maps Basic/Lambert/Phong/Toon/Standard/Physical to matching ather3d shading models', () => {
+	const basic = importThreeMaterial({ type: 'MeshBasicMaterial' });
+	assert.equal(basic.shading, 'unlit');
+	assert.equal(basic.castsShadow, true, 'shadow casting is per object in Three.js, so imported materials never block it');
+	assert.equal(importThreeMaterial({ type: 'MeshLambertMaterial' }).shading, 'lambert');
+	const phong = importThreeMaterial({ type: 'MeshPhongMaterial', shininess: 96, specular: { r: 0.5, g: 0.6, b: 0.7 } });
+	assert.equal(phong.shading, 'phong');
+	assert.equal(phong.shininess, 96);
+	assert.deepEqual(phong.specularColor, [0.5, 0.6, 0.7]);
+	assert.equal(importThreeMaterial({ type: 'MeshToonMaterial' }).shading, 'toon');
+	assert.equal(importThreeMaterial({ type: 'MeshStandardMaterial', metalness: 0.7 }).shading, 'pbr');
+	const phys = importThreeMaterial({
+		type: 'MeshPhysicalMaterial',
+		clearcoat: 0.9,
+		sheen: 0.5,
+		ior: 1.45,
+		transmission: 0.7,
+		iridescence: 0.3,
+	});
+	assert.equal(phys.shading, 'physical');
+	assert.equal(phys.clearcoat, 0.9);
+	assert.equal(phys.sheen, 0.5);
+	assert.equal(phys.ior, 1.45);
+	assert.equal(phys.transmission, 0.7);
+	assert.equal(phys.iridescence, 0.3);
 });

@@ -1,6 +1,6 @@
 {
   "name": "ather3d",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
   "type": "module",
   "sideEffects": false,
@@ -73,6 +73,7 @@
     "build:mcp:publish": "esbuild packages/mcp/src/cli.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --external:ather3d --external:@ather3d/* --outfile=packages/mcp/dist/cli.mjs --log-level=warning",
     "check:independence": "node scripts/check-independence.mjs",
     "check:isolation": "node scripts/check-isolation.mjs",
+    "check:gpu": "node scripts/check-gpu.mjs",
     "test": "npm run test:core && npm run test:companions && node scripts/check-independence.mjs && node scripts/check-isolation.mjs",
     "test:core": "esbuild tests/ather3d.test.ts --bundle --platform=node --format=esm --outfile=dist/ather3d.test.mjs && node --test dist/ather3d.test.mjs",
     "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/companions.test.mjs --log-level=warning && node --test --test-concurrency=1 dist/companions.test.mjs",

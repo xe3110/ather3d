@@ -1,0 +1,127 @@
+// Real-GPU check: bundles tests/gpu/check.ts, serves it on localhost, opens it in headless Chrome
+// with WebGPU enabled, and prints the results it posts back. Exits non-zero on any failure.
+//
+// Needs Chrome or Chromium with GPU access, so it is not part of `npm test`.
+// Set CHROME_PATH to pick a browser, and CHROME_FLAGS to pass extra flags (space-separated).
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildSync } from 'esbuild';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TIMEOUT_MS = 120_000;
+
+function findChrome() {
+	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+	const known = [
+		'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+		'/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+		'/Applications/Chromium.app/Contents/MacOS/Chromium',
+		'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+		'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+	];
+	for (const p of known) if (existsSync(p)) return p;
+	for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+		const r = spawnSync('which', [name], { encoding: 'utf8' });
+		if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+	}
+	return null;
+}
+
+const chrome = findChrome();
+if (!chrome) {
+	console.error('check:gpu needs Chrome or Chromium. Install one or set CHROME_PATH.');
+	process.exit(1);
+}
+
+const script = buildSync({
+	entryPoints: [path.join(root, 'tests/gpu/check.ts')],
+	bundle: true,
+	format: 'esm',
+	target: 'es2022',
+	platform: 'browser',
+	write: false,
+	logLevel: 'silent',
+}).outputFiles[0].text;
+const page = '<!doctype html><html><body><script type="module" src="/check.js"></script></body></html>';
+
+const profile = mkdtempSync(path.join(tmpdir(), 'ather3d-gpu-'));
+let browser = null;
+let server = null;
+
+async function cleanup() {
+	server?.close();
+	if (browser && browser.exitCode === null && browser.signalCode === null) {
+		const exited = new Promise((r) => browser.once('exit', r));
+		browser.kill();
+		await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+	}
+	// Chrome's helper processes may still be flushing the profile for a moment after exit.
+	rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}
+
+const report = await new Promise((resolve, reject) => {
+	const timer = setTimeout(() => reject(new Error(`no result from the browser after ${TIMEOUT_MS / 1000} s`)), TIMEOUT_MS);
+	server = createServer((req, res) => {
+		if (req.method === 'POST' && req.url === '/result') {
+			let body = '';
+			req.on('data', (c) => (body += c));
+			req.on('end', () => {
+				res.end();
+				clearTimeout(timer);
+				try {
+					resolve(JSON.parse(body));
+				} catch (e) {
+					reject(e);
+				}
+			});
+			return;
+		}
+		const js = req.url === '/check.js';
+		res.writeHead(js || req.url === '/' ? 200 : 404, { 'content-type': js ? 'text/javascript' : 'text/html' });
+		res.end(js ? script : req.url === '/' ? page : '');
+	});
+	server.listen(0, '127.0.0.1', () => {
+		const { port } = server.address();
+		const flags = [
+			'--headless=new',
+			'--enable-unsafe-webgpu',
+			`--user-data-dir=${profile}`,
+			'--no-first-run',
+			'--no-default-browser-check',
+			'--disable-extensions',
+			...(process.env.CHROME_FLAGS ? process.env.CHROME_FLAGS.split(' ').filter(Boolean) : []),
+			`http://127.0.0.1:${port}/`,
+		];
+		browser = spawn(chrome, flags, { stdio: 'ignore' });
+		browser.on('error', (e) => {
+			clearTimeout(timer);
+			reject(e);
+		});
+	});
+}).catch(async (e) => {
+	await cleanup();
+	console.error(`check:gpu could not run: ${e.message}`);
+	process.exit(1);
+});
+await cleanup();
+
+const info = report.adapter ?? {};
+console.log(`GPU: ${[info.vendor, info.architecture, info.description].filter(Boolean).join(' ') || 'unknown adapter'}`);
+console.log(`Shader variants compiled on WebGPU and WebGL 2: ${report.compiledVariants}`);
+for (const backend of ['webgpu', 'webgl2']) {
+	const checks = Object.entries(report.results[backend] ?? {});
+	const passed = checks.filter(([, r]) => r.ok).length;
+	console.log(`\n${backend}: ${passed}/${checks.length} checks passed`);
+	for (const [name, r] of checks) console.log(`  ${r.ok ? '✔' : '✖'} ${name}  ${JSON.stringify(r.detail)}`);
+}
+for (const [name, rows] of Object.entries(report.maps ?? {})) console.log(`\n${name} (# dark … . bright):\n${rows.join('\n')}`);
+if (report.errors.length > 0) {
+	console.error(`\nather3d GPU check failed (${report.errors.length} error${report.errors.length === 1 ? '' : 's'}):`);
+	for (const e of report.errors) console.error(`  - ${e}`);
+	process.exit(1);
+}
+console.log('\nather3d GPU check passed.');

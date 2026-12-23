@@ -33,6 +33,42 @@ export interface InstanceSpec {
 	readonly scale?: Vec3T;
 }
 
+/** Shadow-map settings of a directional or spot light (same fields as ather3d's `LightShadowOptions`). */
+export interface LightShadowT {
+	readonly bias?: number;
+	readonly normalBias?: number;
+	readonly intensity?: number;
+	readonly extent?: number;
+	readonly near?: number;
+	readonly far?: number;
+}
+
+/** A light as the bridge reports it. Fields match the ather3d light attachments. */
+export type LightSnapshot =
+	| { readonly kind: 'directional-light'; readonly color: Vec3T; readonly intensity: number; readonly castShadow: boolean; readonly target?: Vec3T; readonly shadow?: LightShadowT }
+	| { readonly kind: 'point-light'; readonly color: Vec3T; readonly intensity: number; readonly range?: number; readonly decay?: number }
+	| {
+			readonly kind: 'spot-light';
+			readonly color: Vec3T;
+			readonly intensity: number;
+			readonly castShadow: boolean;
+			readonly target?: Vec3T;
+			readonly angle?: number;
+			readonly penumbra?: number;
+			readonly range?: number;
+			readonly decay?: number;
+			readonly shadow?: LightShadowT;
+	  }
+	| { readonly kind: 'ambient-light'; readonly color: Vec3T; readonly intensity: number }
+	| { readonly kind: 'hemisphere-light'; readonly skyColor: Vec3T; readonly groundColor: Vec3T; readonly intensity: number };
+
+export type LightKind = LightSnapshot['kind'];
+
+/** A light to create: like `LightSnapshot`, but colors default to white, intensity to 1 and `castShadow` to false. */
+export type LightSpec = {
+	readonly [K in LightKind]: { readonly kind: K } & Partial<Omit<Extract<LightSnapshot, { kind: K }>, 'kind'>>;
+}[LightKind];
+
 export type AttachmentSpec =
 	| {
 			readonly kind: 'mesh';
@@ -43,7 +79,7 @@ export type AttachmentSpec =
 			/** Present → one GPU-instanced draw call for all instances. */
 			readonly instances?: readonly InstanceSpec[];
 	  }
-	| { readonly kind: 'directional-light'; readonly color?: Vec3T; readonly intensity?: number; readonly castShadow?: boolean }
+	| LightSpec
 	| { readonly kind: 'camera'; readonly fovDeg?: number; readonly near?: number; readonly far?: number; readonly reverseZ?: boolean };
 
 export interface NodeSpec {
@@ -96,7 +132,7 @@ export type AttachmentSnapshot =
 			readonly instanceCount: number | null;
 			readonly triangles: number;
 	  }
-	| { readonly kind: 'directional-light'; readonly color: Vec3T; readonly intensity: number; readonly castShadow: boolean }
+	| LightSnapshot
 	| { readonly kind: 'camera'; readonly fovDeg: number; readonly near: number; readonly far: number; readonly reverseZ: boolean };
 
 export interface NodeSnapshot {

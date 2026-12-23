@@ -47,6 +47,10 @@ export interface RenderPassDescriptor {
 	readonly clearColor: [number, number, number, number];
 	readonly depthTexture?: GPUTextureRef | null;
 	readonly reverseZ?: boolean;
+	/** Optional pixel viewport `[x, y, width, height]` (used for shadow-atlas tiles). */
+	readonly viewport?: readonly [number, number, number, number];
+	/** Whether to clear the depth attachment at pass start (default `true`; `false` preserves earlier atlas tiles). */
+	readonly clearDepth?: boolean;
 }
 
 export interface GPUBufferRef {
@@ -147,6 +151,7 @@ export interface GPURenderPassEncoderLike {
 	setBindGroup(index: number, bindGroup: unknown): void;
 	setVertexBuffer(slot: number, buffer: unknown): void;
 	setIndexBuffer(buffer: unknown, indexFormat: 'uint16' | 'uint32'): void;
+	setViewport?(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
 	drawIndexed(indexCount: number, instanceCount?: number): void;
 	end(): void;
 }
@@ -500,11 +505,15 @@ export class HeadlessMockBackend implements GraphicsBackend {
 
 /** Byte stride between per-draw uniform slots (WebGPU's default `minUniformBufferOffsetAlignment`). */
 const UNIFORM_SLOT_BYTES = 256;
+/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 372 * 4 = 1488 bytes). */
+const FRAME_UBO_BYTES = 1488;
+/** 256-byte-aligned slot stride for per-pass `FrameUniforms` slots in `_frameRing`. */
+const FRAME_SLOT_BYTES = Math.ceil(FRAME_UBO_BYTES / UNIFORM_SLOT_BYTES) * UNIFORM_SLOT_BYTES;
 
 /**
- * Growable uniform buffer holding one 256-byte slot per draw. `queue.writeBuffer` runs before any
- * later-submitted command buffer, so draws in one pass must each read their own slot rather than
- * share a single buffer. Buffers replaced on growth stay alive until the pass is submitted.
+ * Growable uniform buffer holding one aligned slot per draw or pass. `queue.writeBuffer` runs
+ * before any later-submitted command buffer, so draws/passes in one frame must each read their
+ * own slot rather than share a single buffer. Buffers replaced on growth stay alive until reset.
  */
 class UniformSlotRing {
 	buffer: GPUBufferLike | null = null;
@@ -512,25 +521,31 @@ class UniformSlotRing {
 	private _cursor = 0;
 	private readonly _retired: GPUBufferLike[] = [];
 
-	constructor(private readonly _label: string) {}
+	constructor(
+		private readonly _label: string,
+		private readonly _slotBytes = UNIFORM_SLOT_BYTES,
+		private readonly _initialCapacity = 64,
+	) {}
 
-	/** Writes `data` into the next free slot and returns its buffer and byte offset. */
-	write(device: GPUDeviceLike, data: ArrayBufferView): { buffer: GPUBufferLike; offset: number } {
+	/** Writes `data` into the next free slot and returns its buffer, byte offset, and whether the backing buffer changed. */
+	write(device: GPUDeviceLike, data: ArrayBufferView): { buffer: GPUBufferLike; offset: number; reallocated: boolean } {
+		let reallocated = false;
 		if (!this.buffer || this._cursor >= this._capacity) {
 			if (this.buffer) this._retired.push(this.buffer);
-			this._capacity = Math.max(64, this._capacity * 2);
+			this._capacity = Math.max(this._initialCapacity, this._capacity * 2);
 			this.buffer = device.createBuffer({
 				label: this._label,
-				size: this._capacity * UNIFORM_SLOT_BYTES,
+				size: this._capacity * this._slotBytes,
 				usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
 			});
+			reallocated = true;
 		}
-		const offset = this._cursor++ * UNIFORM_SLOT_BYTES;
+		const offset = this._cursor++ * this._slotBytes;
 		device.queue.writeBuffer(this.buffer, offset, data);
-		return { buffer: this.buffer, offset };
+		return { buffer: this.buffer, offset, reallocated };
 	}
 
-	/** Call after the pass using these slots has been submitted. */
+	/** Call after the pass/frame using these slots has been submitted. */
 	reset(): void {
 		this._cursor = 0;
 		for (const b of this._retired) b.destroy();
@@ -571,7 +586,9 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	private _defaultWhiteView: unknown = null;
 	private _defaultSampler: unknown = null;
 	private _shadowSampler: unknown = null;
-	private _frameUBO: GPUBufferLike | null = null;
+	private readonly _frameRing = new UniformSlotRing('ather3d:frameUniforms', FRAME_SLOT_BYTES, 16);
+	private _frameSlot: { buffer: GPUBufferLike; offset: number } | null = null;
+	private _activePassKind: 'shadow' | 'main' | null = null;
 	private readonly _objRing = new UniformSlotRing('ather3d:objUniforms');
 	private readonly _matRing = new UniformSlotRing('ather3d:matUniforms');
 	private _objSlot: { buffer: GPUBufferLike; offset: number } | null = null;
@@ -669,7 +686,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	private _initInternalResources(): void {
 		const device = this._device;
 		if (!device) return;
-		this._frameUBO = device.createBuffer({ label: 'ather3d:frameUBO', size: 192, usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST });
+		this._frameRing.drop();
+		this._frameSlot = null;
 		this._objRing.drop();
 		this._matRing.drop();
 		this._objSlot = null;
@@ -942,6 +960,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		this._ensureDepthTexture();
 		this._encoder = this._device.createCommandEncoder({ label: desc.label });
 
+		this._activePassKind = desc.kind;
 		if (desc.kind === 'shadow') {
 			const shadowTex = desc.depthTexture ? this._gpuTextures.get(desc.depthTexture.id) : this._depthTex;
 			this._pass = this._encoder.beginRenderPass({
@@ -950,10 +969,13 @@ export class WebGPUBackend extends HeadlessMockBackend {
 				depthStencilAttachment: {
 					view: shadowTex?.createView(),
 					depthClearValue: 1.0,
-					depthLoadOp: 'clear',
+					depthLoadOp: desc.clearDepth === false ? 'load' : 'clear',
 					depthStoreOp: 'store',
 				},
 			});
+			if (desc.viewport && typeof this._pass.setViewport === 'function') {
+				this._pass.setViewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3], 0, 1);
+			}
 		} else {
 			const colorView = this._context.getCurrentTexture().createView();
 			this._pass = this._encoder.beginRenderPass({
@@ -986,8 +1008,10 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	override setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void {
 		super.setFrameUniforms(data, shadowMap);
 		this._activeShadowMap = shadowMap ?? null;
-		if (this._device && this._frameUBO) {
-			this._device.queue.writeBuffer(this._frameUBO, 0, data);
+		if (this._device) {
+			const slot = this._frameRing.write(this._device, data);
+			if (slot.reallocated) this._frameBindGroups.clear();
+			this._frameSlot = slot;
 		}
 	}
 
@@ -1036,12 +1060,15 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		if (!gpuPipe) return;
 		const desc = this._activePipeline.descriptor;
 
-		// Bind group 0: frame uniforms (+ shadow map on main shadow-receiving passes), cached per (pipeline, shadowMap)
+		// Bind group 0: per-pass frame uniforms (+ shadow atlas on main shadow-receiving passes), cached per (pipeline, shadowMap, slotOffset)
+		if (!this._frameSlot) return;
 		const shadowId = !desc.shadowPass && desc.receiveShadows !== false && this._activeShadowMap ? this._activeShadowMap.id : 0;
-		const g0Key = `${this._activePipeline.id}|${shadowId}`;
+		const g0Key = `${this._activePipeline.id}|${shadowId}|${this._frameSlot.offset}`;
 		let g0 = this._frameBindGroups.get(g0Key);
 		if (!g0) {
-			const g0Entries: Array<{ binding: number; resource: unknown }> = [{ binding: 0, resource: { buffer: this._frameUBO } }];
+			const g0Entries: Array<{ binding: number; resource: unknown }> = [
+				{ binding: 0, resource: { buffer: this._frameSlot.buffer, offset: this._frameSlot.offset, size: FRAME_UBO_BYTES } },
+			];
 			if (shadowId !== 0) {
 				const sView = this._gpuTextureViews.get(shadowId);
 				if (sView) {
@@ -1054,11 +1081,11 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		}
 		this._pass.setBindGroup(0, g0);
 
-		// Bind group 1: material uniforms (+ textures with per-texture cached views & samplers) on main pass
+		// Bind group 1: material uniforms (128 B std140/WGSL) + textures with per-texture cached views & samplers
 		if (!desc.shadowPass) {
 			if (!this._matSlot) return;
 			const g1Entries: Array<{ binding: number; resource: unknown }> = [
-				{ binding: 0, resource: { buffer: this._matSlot.buffer, offset: this._matSlot.offset, size: 64 } },
+				{ binding: 0, resource: { buffer: this._matSlot.buffer, offset: this._matSlot.offset, size: 128 } },
 			];
 			if (desc.hasBaseColorTexture) {
 				const view = (this._activeBaseTex ? this._gpuTextureViews.get(this._activeBaseTex.id) : null) ?? this._defaultWhiteView;
@@ -1094,6 +1121,11 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		// Slots may be reused only after the commands reading them were submitted.
 		this._objRing.reset();
 		this._matRing.reset();
+		if (this._activePassKind === 'main') {
+			this._frameRing.reset();
+			this._frameSlot = null;
+		}
+		this._activePassKind = null;
 		this._objSlot = null;
 		this._matSlot = null;
 		this._pass = null;
@@ -1174,7 +1206,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		for (const t of this._gpuTextures.values()) t.destroy();
 		this._depthTex?.destroy();
 		this._defaultWhiteTex?.destroy();
-		this._frameUBO?.destroy();
+		this._frameRing.destroy();
 		this._objRing.destroy();
 		this._matRing.destroy();
 		this._identityInstanceBuf?.destroy();
@@ -1428,10 +1460,19 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			const shadowTex = this._glTextures.get(desc.depthTexture.id) ?? null;
 			gl.bindFramebuffer(gl.FRAMEBUFFER, this._shadowFBO);
 			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
-			gl.viewport(0, 0, desc.depthTexture.descriptor.width, desc.depthTexture.descriptor.height);
+			const w = desc.depthTexture.descriptor.width;
+			const h = desc.depthTexture.descriptor.height;
 			gl.colorMask(false, false, false, false);
-			gl.clearDepth(1.0);
-			gl.clear(gl.DEPTH_BUFFER_BIT);
+			if (desc.clearDepth !== false) {
+				gl.viewport(0, 0, w, h);
+				gl.clearDepth(1.0);
+				gl.clear(gl.DEPTH_BUFFER_BIT);
+			}
+			if (desc.viewport) {
+				gl.viewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3]);
+			} else {
+				gl.viewport(0, 0, w, h);
+			}
 		} else {
 			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 			gl.colorMask(true, true, true, true);
@@ -1477,18 +1518,33 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (vp) gl.uniformMatrix4fv(vp, false, data.subarray(0, 16));
 		const lvp = this._loc(p, 'u_lightViewProj');
 		if (lvp) gl.uniformMatrix4fv(lvp, false, data.subarray(16, 32));
-		const ld = this._loc(p, 'u_lightDir');
-		if (ld) gl.uniform3f(ld, data[32]!, data[33]!, data[34]!);
-		const li = this._loc(p, 'u_lightIntensity');
-		if (li) gl.uniform1f(li, data[35]!);
-		const lc = this._loc(p, 'u_lightColor');
-		if (lc) gl.uniform3f(lc, data[36]!, data[37]!, data[38]!);
-		const ai = this._loc(p, 'u_ambientIntensity');
-		if (ai) gl.uniform1f(ai, data[39]!);
-		const cp = this._loc(p, 'u_cameraPos');
-		if (cp) gl.uniform3f(cp, data[40]!, data[41]!, data[42]!);
-		const sb = this._loc(p, 'u_shadowBias');
-		if (sb) gl.uniform1f(sb, data[43]!);
+		// Offsets follow FRAME_LAYOUT in ather3d/shading.
+		const v3 = (name: string, o: number): void => {
+			const l = this._loc(p, name);
+			if (l) gl.uniform3f(l, data[o] ?? 0, data[o + 1] ?? 0, data[o + 2] ?? 0);
+		};
+		const f1 = (name: string, o: number): void => {
+			const l = this._loc(p, name);
+			if (l) gl.uniform1f(l, data[o] ?? 0);
+		};
+		v3('u_cameraPos', 32);
+		f1('u_lightCount', 35);
+		v3('u_ambientColor', 36);
+		f1('u_shadowBias', 39);
+		v3('u_skyColor', 40);
+		f1('u_shadowLight', 43);
+		v3('u_groundColor', 44);
+		f1('u_shadowFilter', 47);
+		const sp = this._loc(p, 'u_shadowParams');
+		if (sp) gl.uniform4f(sp, data[48] ?? 0, data[49] ?? 0, data[50] ?? 0, data[51] ?? 0);
+		const lights = this._loc(p, 'u_lights');
+		if (lights && data.length >= 180) gl.uniform4fv(lights, data.subarray(52, 180));
+		const sm = this._loc(p, 'u_shadowMatrices');
+		if (sm && data.length >= 308) gl.uniformMatrix4fv(sm, false, data.subarray(180, 308));
+		const sr = this._loc(p, 'u_shadowRects');
+		if (sr && data.length >= 340) gl.uniform4fv(sr, data.subarray(308, 340));
+		const sme = this._loc(p, 'u_shadowMeta');
+		if (sme && data.length >= 372) gl.uniform4fv(sme, data.subarray(340, 372));
 	}
 
 	override setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void {
@@ -1520,15 +1576,43 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		const p = this._activeProgram;
 		if (!gl || !p) return;
 		const bc = this._loc(p, 'u_baseColor');
-		if (bc) gl.uniform4f(bc, data[0]!, data[1]!, data[2]!, data[3]!);
+		if (bc) gl.uniform4f(bc, data[0] ?? 1, data[1] ?? 1, data[2] ?? 1, data[3] ?? 1);
 		const met = this._loc(p, 'u_metallic');
-		if (met) gl.uniform1f(met, data[4]!);
+		if (met) gl.uniform1f(met, data[4] ?? 0);
 		const rgh = this._loc(p, 'u_roughness');
-		if (rgh) gl.uniform1f(rgh, data[5]!);
+		if (rgh) gl.uniform1f(rgh, data[5] ?? 0.5);
+		const ior = this._loc(p, 'u_ior');
+		if (ior) gl.uniform1f(ior, data[6] ?? 1.5);
+		const tr = this._loc(p, 'u_transmission');
+		if (tr) gl.uniform1f(tr, data[7] ?? 0);
 		const em = this._loc(p, 'u_emissive');
-		if (em) gl.uniform3f(em, data[8]!, data[9]!, data[10]!);
+		if (em) gl.uniform3f(em, data[8] ?? 0, data[9] ?? 0, data[10] ?? 0);
 		const ac = this._loc(p, 'u_alphaCutoff');
-		if (ac) gl.uniform1f(ac, data[11]!);
+		if (ac) gl.uniform1f(ac, data[11] ?? 0.5);
+		const sp = this._loc(p, 'u_specularColor');
+		if (sp) gl.uniform3f(sp, data[12] ?? 1, data[13] ?? 1, data[14] ?? 1);
+		const sh = this._loc(p, 'u_shininess');
+		if (sh) gl.uniform1f(sh, data[15] ?? 32);
+		const shc = this._loc(p, 'u_sheenColor');
+		if (shc) gl.uniform3f(shc, data[16] ?? 1, data[17] ?? 1, data[18] ?? 1);
+		const shn = this._loc(p, 'u_sheen');
+		if (shn) gl.uniform1f(shn, data[19] ?? 0);
+		const cc = this._loc(p, 'u_clearcoat');
+		if (cc) gl.uniform1f(cc, data[20] ?? 0);
+		const ccr = this._loc(p, 'u_clearcoatRoughness');
+		if (ccr) gl.uniform1f(ccr, data[21] ?? 0.1);
+		const shr = this._loc(p, 'u_sheenRoughness');
+		if (shr) gl.uniform1f(shr, data[22] ?? 0.5);
+		const iri = this._loc(p, 'u_iridescence');
+		if (iri) gl.uniform1f(iri, data[23] ?? 0);
+		const ts = this._loc(p, 'u_toonSteps');
+		if (ts) gl.uniform1f(ts, data[24] ?? 4);
+		const rim = this._loc(p, 'u_rimStrength');
+		if (rim) gl.uniform1f(rim, data[25] ?? 0);
+		const irior = this._loc(p, 'u_iridescenceIOR');
+		if (irior) gl.uniform1f(irior, data[26] ?? 1.3);
+		const c0 = this._loc(p, 'u_custom0');
+		if (c0) gl.uniform4f(c0, data[28] ?? 0, data[29] ?? 0, data[30] ?? 0, data[31] ?? 0);
 	}
 
 	override bindGeometry(

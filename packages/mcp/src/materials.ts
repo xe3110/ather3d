@@ -1,4 +1,4 @@
-import { compileToGLSL300, compileToWGSL, type MaterialGraph, type ShaderDataType } from 'ather3d/shading';
+import { MATERIAL_UNIFORMS, compileToGLSL300, compileToWGSL, type MaterialGraph, type ShaderDataType } from 'ather3d/shading';
 
 export interface MaterialDiagnostic {
 	readonly severity: 'error' | 'warning' | 'info';
@@ -57,6 +57,8 @@ export function compileMaterialGraph(input: unknown): MaterialCompileResult {
 				const name = n['name'];
 				if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) err(`${path}.name`, 'uniform name must be an identifier (≤ 64 chars)');
 				else if (RESERVED.has(name) || name.startsWith('__') || /^gl_/.test(name)) err(`${path}.name`, `"${name}" is reserved in WGSL/GLSL`);
+				else if (!MATERIAL_UNIFORMS.has(name)) err(`${path}.name`, `"${name}" is not a MaterialUniforms field, so nothing would upload it; use one of ${[...MATERIAL_UNIFORMS.keys()].join(', ')}`);
+				else if (MATERIAL_UNIFORMS.get(name) !== t) err(`${path}.type`, `uniform "${name}" must be ${MATERIAL_UNIFORMS.get(name)}, got ${t}`);
 				else if (uniforms.has(name) && uniforms.get(name) !== t) err(`${path}.name`, `uniform "${name}" redeclared as ${t} (was ${uniforms.get(name)})`);
 				else uniforms.set(name, t);
 				numbers(n['defaultValue'], `${path}.defaultValue`);

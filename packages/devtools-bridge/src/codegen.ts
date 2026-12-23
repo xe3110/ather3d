@@ -1,4 +1,4 @@
-import type { InstanceSpec, MaterialSpec, QuatT, Vec3T } from './protocol.ts';
+import type { InstanceSpec, LightSnapshot, MaterialSpec, QuatT, Vec3T } from './protocol.ts';
 
 /** Engine-agnostic description of a scene, in traversal order, used to emit paste-ready TypeScript. */
 export interface CodegenResource {
@@ -22,7 +22,7 @@ export type CodegenAttachment =
 			readonly receiveShadow: boolean;
 			readonly instances: { readonly specs: readonly InstanceSpec[] } | { readonly matrices: Float32Array } | null;
 	  }
-	| { readonly kind: 'directional-light'; readonly color: Vec3T; readonly intensity: number; readonly castShadow: boolean }
+	| LightSnapshot
 	| { readonly kind: 'camera'; readonly fovRad: number; readonly near: number; readonly far: number; readonly reverseZ: boolean };
 
 export interface CodegenNode {
@@ -49,6 +49,23 @@ export function fmt(n: number): string {
 }
 
 const vec = (v: readonly number[]): string => `[${v.map(fmt).join(', ')}]`;
+
+/** Object-literal fields for a light attachment, in declaration order, skipping unset options. */
+function lightFields(a: LightSnapshot): string {
+	const parts: string[] = [];
+	for (const [k, v] of Object.entries(a)) {
+		if (v === undefined) continue;
+		if (k === 'kind') parts.push(`kind: '${String(v)}'`);
+		else if (Array.isArray(v)) parts.push(`${k}: ${vec(v as number[])}`);
+		else if (typeof v === 'number') parts.push(`${k}: ${fmt(v)}`);
+		else if (typeof v === 'boolean') parts.push(`${k}: ${v}`);
+		else if (typeof v === 'object' && v !== null) {
+			const inner = Object.entries(v as Record<string, number>).filter(([, x]) => x !== undefined).map(([ik, x]) => `${ik}: ${fmt(x)}`);
+			parts.push(`${k}: { ${inner.join(', ')} }`);
+		}
+	}
+	return parts.join(', ');
+}
 const str = (s: string): string => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 
 function identifier(raw: string, fallback: string, used: Set<string>): string {
@@ -118,7 +135,8 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 	if (lines.length) lines.push('');
 
 	for (const n of nodes) {
-		const v = identifier(n.name, n.attachment?.kind === 'camera' ? 'camera' : n.attachment?.kind === 'directional-light' ? 'light' : 'node', used);
+		const k = n.attachment?.kind;
+		const v = identifier(n.name, k === 'camera' ? 'camera' : k === undefined || k === 'mesh' ? 'node' : 'light', used);
 		vars.set(n.key, v);
 		imports.add('SceneNode');
 		const props: string[] = [];
@@ -140,8 +158,8 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 			} else {
 				props.push(`attachment: { ${head} }`);
 			}
-		} else if (a?.kind === 'directional-light') {
-			props.push(`attachment: { kind: 'directional-light', color: ${vec(a.color)}, intensity: ${fmt(a.intensity)}, castShadow: ${a.castShadow} }`);
+		} else if (a && a.kind !== 'camera') {
+			props.push(`attachment: { ${lightFields(a)} }`);
 		} else if (a?.kind === 'camera') {
 			props.push(`attachment: { kind: 'camera', fovRad: ${fmt(a.fovRad)}, near: ${fmt(a.near)}, far: ${fmt(a.far)}, reverseZ: ${a.reverseZ} }`);
 		}

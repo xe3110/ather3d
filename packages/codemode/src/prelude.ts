@@ -7,6 +7,8 @@ import type {
 	DuplicateGroup,
 	Estimate,
 	Instance,
+	LightInfo,
+	LightInit,
 	NodeInit,
 	NodeRef,
 	Quat,
@@ -15,7 +17,7 @@ import type {
 	SceneApi,
 	Vec3,
 } from './sdk-types.ts';
-import type { AttachmentSpec, Mutation, SceneSnapshot } from '@ather3d/devtools-bridge/protocol';
+import type { AttachmentSpec, LightSnapshot, Mutation, SceneSnapshot } from '@ather3d/devtools-bridge/protocol';
 
 /**
  * Installs the CodeMode globals INSIDE the sandbox realm. This function is
@@ -37,7 +39,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 	};
 	type Att =
 		| MeshA
-		| { kind: 'directional-light'; color: Vec3; intensity: number; castShadow: boolean }
+		| LightSnapshot
 		| { kind: 'camera'; fovDeg: number; near: number; far: number; reverseZ: boolean };
 	type N = { id: string; name: string; parent: string | null; children: string[]; position: Vec3; quaternion: Quat; scale: Vec3; visible: boolean; att: Att | null };
 	type R = { id: string; kind: 'geometry' | 'material'; label: string; byteLength: number; triangles?: number; material?: { baseColor: RGBA; metallic: number; roughness: number; castsShadow: boolean } };
@@ -85,6 +87,48 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 		}
 		return false;
 	};
+	const LIGHT_KIND = { 'directional-light': 'directional', 'point-light': 'point', 'spot-light': 'spot', 'ambient-light': 'ambient', 'hemisphere-light': 'hemisphere' } as const;
+	const lightInfo = (a: LightSnapshot): LightInfo => {
+		const o: LightInfo = { kind: LIGHT_KIND[a.kind], color: [...(a.kind === 'hemisphere-light' ? a.skyColor : a.color)] as Vec3, intensity: a.intensity, castShadow: 'castShadow' in a && a.castShadow };
+		if (a.kind === 'hemisphere-light') o.groundColor = [...a.groundColor] as Vec3;
+		if ('target' in a && a.target) o.target = [...a.target] as Vec3;
+		const r = a as { range?: number; decay?: number; angle?: number; penumbra?: number };
+		if (r.range !== undefined) o.range = r.range;
+		if (r.decay !== undefined) o.decay = r.decay;
+		if (r.angle !== undefined) o.angle = r.angle;
+		if (r.penumbra !== undefined) o.penumbra = r.penumbra;
+		return o;
+	};
+	const buildLight = (l: LightInit, cur: Att | null): LightSnapshot => {
+		const curLight = cur !== null && cur.kind !== 'mesh' && cur.kind !== 'camera' ? cur : null;
+		const base = curLight ? lightInfo(curLight) : null;
+		const kind = l.kind ?? base?.kind ?? 'directional';
+		const same = base?.kind === kind ? base : null;
+		const color = l.color ? tuple<Vec3>(l.color, 3, 'light.color') : (same?.color ?? [1, 1, 1]);
+		const intensity = num(l.intensity ?? same?.intensity ?? 1, 'light.intensity');
+		const castShadow = Boolean(l.castShadow ?? same?.castShadow ?? false);
+		const target = l.target ? tuple<Vec3>(l.target, 3, 'light.target') : same?.target;
+		const opt = (k: 'range' | 'decay' | 'angle' | 'penumbra'): { [K in typeof k]?: number } => {
+			const v = l[k] ?? same?.[k];
+			return v === undefined ? {} : { [k]: num(v, `light.${k}`) };
+		};
+		// Keep shadow settings made outside the script when the kind does not change.
+		const shadow = same && curLight && 'shadow' in curLight && curLight.shadow ? { shadow: clone(curLight.shadow) } : {};
+		switch (kind) {
+			case 'directional':
+				return { kind: 'directional-light', color, intensity, castShadow, ...(target ? { target } : {}), ...shadow };
+			case 'point':
+				return { kind: 'point-light', color, intensity, ...opt('range'), ...opt('decay') };
+			case 'spot':
+				return { kind: 'spot-light', color, intensity, castShadow, ...(target ? { target } : {}), ...opt('angle'), ...opt('penumbra'), ...opt('range'), ...opt('decay'), ...shadow };
+			case 'ambient':
+				return { kind: 'ambient-light', color, intensity };
+			case 'hemisphere':
+				return { kind: 'hemisphere-light', skyColor: color, groundColor: l.groundColor ? tuple<Vec3>(l.groundColor, 3, 'light.groundColor') : (same?.groundColor ?? [1, 1, 1]), intensity };
+			default:
+				return fail(`light.kind must be one of directional | point | spot | ambient | hemisphere (got ${JSON.stringify(kind)})`);
+		}
+	};
 	const ref = (n: N): NodeRef => {
 		const a = n.att;
 		return Object.freeze({
@@ -98,7 +142,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 			scale: [...n.scale] as Vec3,
 			visible: n.visible,
 			mesh: a?.kind === 'mesh' ? { geometry: a.geometry, material: a.material, castShadow: a.castShadow, receiveShadow: a.receiveShadow, instanceCount: a.instanceCount, triangles: (resources.get(a.geometry)?.triangles ?? 0) * (a.instanceCount ?? 1) } : null,
-			light: a?.kind === 'directional-light' ? { color: [...a.color] as Vec3, intensity: a.intensity, castShadow: a.castShadow } : null,
+			light: a !== null && a.kind !== 'mesh' && a.kind !== 'camera' ? lightInfo(a) : null,
 			camera: a?.kind === 'camera' ? { fovDeg: a.fovDeg, near: a.near, far: a.far } : null,
 		}) as NodeRef;
 	};
@@ -128,7 +172,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 			return { kind: 'mesh', geometry: a.geometry, material: a.material, castShadow: a.castShadow, receiveShadow: a.receiveShadow, ...(a.instances ? { instances: clone(a.instances) } : {}) };
 		}
 		if (a.kind === 'camera') return { kind: 'camera', fovDeg: a.fovDeg, near: a.near, far: a.far, reverseZ: a.reverseZ };
-		return { kind: 'directional-light', color: [...a.color], intensity: a.intensity, castShadow: a.castShadow };
+		return clone(a);
 	};
 	const oneKind = (o: { mesh?: unknown; light?: unknown; camera?: unknown }, what: string): void => {
 		if ([o.mesh, o.light, o.camera].filter((x) => x !== undefined && x !== null).length > 1) fail(`${what}: set at most one of mesh / light / camera`);
@@ -185,7 +229,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 			const id = `n${nodeSeq++}`;
 			let att: Att | null = null;
 			if (init.mesh) att = buildMesh(init.mesh, null);
-			else if (init.light) att = { kind: 'directional-light', color: init.light.color ? tuple<Vec3>(init.light.color, 3, 'light.color') : [1, 1, 1], intensity: num(init.light.intensity ?? 1, 'light.intensity'), castShadow: init.light.castShadow ?? false };
+			else if (init.light) att = buildLight(init.light, null);
 			else if (init.camera) att = { kind: 'camera', fovDeg: num(init.camera.fovDeg ?? 55, 'camera.fovDeg'), near: num(init.camera.near ?? 0.1, 'camera.near'), far: num(init.camera.far ?? 1000, 'camera.far'), reverseZ: true };
 			const n: N = {
 				id,
@@ -228,10 +272,8 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 			const cur = n.att;
 			if (patch.mesh === null) next = null;
 			else if (patch.mesh) next = buildMesh(patch.mesh, cur?.kind === 'mesh' ? cur : null);
-			else if (patch.light) {
-				const b = cur?.kind === 'directional-light' ? cur : { color: [1, 1, 1] as Vec3, intensity: 1, castShadow: false };
-				next = { kind: 'directional-light', color: patch.light.color ? tuple<Vec3>(patch.light.color, 3, 'light.color') : b.color, intensity: num(patch.light.intensity ?? b.intensity, 'light.intensity'), castShadow: patch.light.castShadow ?? b.castShadow };
-			} else if (patch.camera) {
+			else if (patch.light) next = buildLight(patch.light, cur);
+			else if (patch.camera) {
 				const b = cur?.kind === 'camera' ? cur : { fovDeg: 55, near: 0.1, far: 1000, reverseZ: true };
 				next = { kind: 'camera', fovDeg: num(patch.camera.fovDeg ?? b.fovDeg, 'camera.fovDeg'), near: num(patch.camera.near ?? b.near, 'camera.near'), far: num(patch.camera.far ?? b.far, 'camera.far'), reverseZ: b.reverseZ };
 			}
@@ -319,7 +361,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 					if (a.castShadow) casters++;
 				}
 				if (a.instanceCount !== null) e.instanceBytes += a.instanceCount * 64;
-			} else if (a?.kind === 'directional-light' && v && a.castShadow) shadowLight = true;
+			} else if ((a?.kind === 'directional-light' || a?.kind === 'spot-light') && v && a.castShadow) shadowLight = true;
 			n.children.forEach((c) => rec(c, v));
 		};
 		rec(rootId, true);

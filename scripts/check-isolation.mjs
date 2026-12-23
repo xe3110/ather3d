@@ -76,6 +76,10 @@ const leaks = (text) => MARKERS.filter((m) => text.includes(m));
 const cube = bundle('examples/minimal-pbr-cube.ts');
 if (leaks(cube).length) errors.push(`core example bundle contains devtools code: ${leaks(cube).join(', ')}`);
 ok.push(`core example bundle: ${(cube.length / 1024).toFixed(1)} KiB, devtools markers: none`);
+// Shading models other than PBR must tree-shake out of an app that never creates them.
+const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + mat.u_emissive'].filter((m) => cube.includes(m));
+if (unusedModelMarkers.length) errors.push(`PBR-only example bundle contains unused shading models: ${unusedModelMarkers.join(', ')}`);
+else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, physical) tree-shaken out');
 
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });

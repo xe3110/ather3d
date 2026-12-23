@@ -7,7 +7,24 @@ type RGBA = [number, number, number, number];
 type NodeKind = 'group' | 'mesh' | 'instanced-mesh' | 'light' | 'camera';
 
 interface MeshInfo { geometry: string; material: string; castShadow: boolean; receiveShadow: boolean; instanceCount: number | null; triangles: number }
-interface LightInfo { color: Vec3; intensity: number; castShadow: boolean }
+type LightKind = 'directional' | 'point' | 'spot' | 'ambient' | 'hemisphere';
+/** `color` is the sky color for hemisphere lights. Only directional and spot lights cast shadows (one per scene). */
+interface LightInfo {
+	kind: LightKind;
+	color: Vec3;
+	intensity: number;
+	castShadow: boolean;
+	/** directional / spot: world point the light aims at (default origin). */
+	target?: Vec3;
+	/** point / spot: fade-out distance (0 = none) and falloff exponent (default 2). */
+	range?: number;
+	decay?: number;
+	/** spot: cone half-angle in radians and soft-edge fraction 0..1. */
+	angle?: number;
+	penumbra?: number;
+	/** hemisphere: color for downward-facing surfaces. */
+	groundColor?: Vec3;
+}
 interface CameraInfo { fovDeg: number; near: number; far: number }
 
 /** Read-only snapshot of a node; re-read via scene.get(id) after updates. */
@@ -29,7 +46,8 @@ interface NodeRef {
 interface Instance { position: Vec3; quaternion?: Quat; scale?: Vec3 }
 /** `instances` → ONE instanced draw call for all copies (prefer over many nodes). */
 interface MeshInit { geometry: string; material: string; castShadow?: boolean; receiveShadow?: boolean; instances?: Instance[] }
-interface LightInit { color?: Vec3; intensity?: number; castShadow?: boolean }
+/** `kind` defaults to the current light's kind, else 'directional'. Max 8 direct lights are shaded. */
+type LightInit = Partial<LightInfo>;
 interface CameraInit { fovDeg?: number; near?: number; far?: number }
 
 /** Set at most one of mesh / light / camera. */
