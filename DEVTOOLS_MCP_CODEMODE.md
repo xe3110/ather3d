@@ -46,8 +46,8 @@ Dependency direction is one-way: `mcp → codemode → bridge(protocol types) �
 2. The core `package.json` has zero runtime dependencies and lists no `@ather3d/*` package.
 3. Every companion lists `ather3d` / `@ather3d/*` **only** in `peerDependencies` and declares `"sideEffects": false`.
 4. The bridge imports no `node:*` module and no server package, so it is browser-safe.
-5. The core example bundle contains no devtools code (24.17 KB minified).
-6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 21.0 KiB vs 57.5 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
+5. The core example bundle contains no devtools code (36.0 KiB minified).
+6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 32.8 KiB vs 69.3 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
 
 ```ts
 // examples/devtools-dev-only.ts
@@ -57,7 +57,7 @@ if (import.meta.env.DEV) {
 }
 ```
 
-**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the new figures.
+**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). It is now 36.01 KB after the browser backends and texture support were added in v0.2. The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the current figures.
 
 ---
 
@@ -180,7 +180,7 @@ They also verify that infinite loops time out, the 32 MiB cap is reported as a m
 - **`inspect_asset` reads only inside `--asset-root`.** Paths are checked lexically before any filesystem access, so probing never reveals whether a file exists, and again after `realpath` to catch symlink escapes. External image URIs inside a glTF obey the same rule.
 - **Estimated memory doesn't match measured memory.**
   - Dry-run estimates ignore frustum culling.
-  - They count 64 B per instance for the instance-matrix buffer, which the headless prototype backend does not allocate.
+  - They count 64 B per instance for the instance-matrix buffer. The renderer allocates that buffer the first time an instanced mesh is drawn, so backend byte counts include it only after that frame.
   - `measured.gpuBytes` follows the renderer's own accounting.
 - **Measured frames need a render loop.** In the browser, `scene.measure` waits for the app's next instrumented frame, up to 500 ms. If the app isn't rendering, metrics fall back to estimates.
 - **Shader output isn't driver-validated.** `compile_material_graph` checks the AST thoroughly, but the generated WGSL/GLSL is only validated by the GPU driver at runtime.
@@ -240,7 +240,7 @@ execute_codemode description carries the SDK stub: 5283 chars
 | Check | Command | Result |
 | --- | --- | --- |
 | Typecheck: core (`types: []`) and companions (`@types/node`) | `npm run typecheck` | Exit 0, both programs strict |
-| Core tests | `npm run test:core` | 6 / 6 |
+| Core tests | `npm run test:core` | 19 / 19 |
 | Companion tests: bridge, codemode, mcp, transports, example | `npm run test:companions` | 13 / 13 |
 | Generated SDK stub / API schema up to date | `node scripts/generate.mjs --check` (inside tests) | Pass |
 | Zero leakage into core and production bundles | `npm run check:isolation` | Pass (§1) |

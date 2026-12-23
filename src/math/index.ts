@@ -375,3 +375,105 @@ export function instancedBoundsAABB(out: AABB, aabb: AABB, world: Mat4, instance
 	}
 	return out;
 }
+
+/**
+ * Extracts a unit quaternion from the upper-left 3x3 rotation block of a column-major Mat4
+ * using Shepperd's numerically stable 4-branch algorithm.
+ */
+export function quatFromRotationMatrix(out: Quat, m: Mat4): Quat {
+	const m11 = m[0]!, m21 = m[1]!, m31 = m[2]!;
+	const m12 = m[4]!, m22 = m[5]!, m32 = m[6]!;
+	const m13 = m[8]!, m23 = m[9]!, m33 = m[10]!;
+	const trace = m11 + m22 + m33;
+
+	if (trace > 0) {
+		const s = 0.5 / Math.sqrt(trace + 1.0);
+		out[3] = 0.25 / s;
+		out[0] = (m32 - m23) * s;
+		out[1] = (m13 - m31) * s;
+		out[2] = (m21 - m12) * s;
+	} else if (m11 > m22 && m11 > m33) {
+		const s = 2.0 * Math.sqrt(1.0 + m11 - m22 - m33);
+		out[3] = (m32 - m23) / s;
+		out[0] = 0.25 * s;
+		out[1] = (m12 + m21) / s;
+		out[2] = (m13 + m31) / s;
+	} else if (m22 > m33) {
+		const s = 2.0 * Math.sqrt(1.0 + m22 - m11 - m33);
+		out[3] = (m13 - m31) / s;
+		out[0] = (m12 + m21) / s;
+		out[1] = 0.25 * s;
+		out[2] = (m23 + m32) / s;
+	} else {
+		const s = 2.0 * Math.sqrt(1.0 + m33 - m11 - m22);
+		out[3] = (m21 - m12) / s;
+		out[0] = (m13 + m31) / s;
+		out[1] = (m23 + m32) / s;
+		out[2] = 0.25 * s;
+	}
+	const len = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
+	out[0] /= len; out[1] /= len; out[2] /= len; out[3] /= len;
+	return out;
+}
+
+/** Decomposes a column-major TRS matrix into position, unit quaternion, and scale. */
+export function decomposeTRS(m: Mat4, outPos: Vec3, outQuat: Quat, outScale: Vec3): void {
+	outPos[0] = m[12]!;
+	outPos[1] = m[13]!;
+	outPos[2] = m[14]!;
+
+	let sx = Math.hypot(m[0]!, m[1]!, m[2]!);
+	const sy = Math.hypot(m[4]!, m[5]!, m[6]!);
+	const sz = Math.hypot(m[8]!, m[9]!, m[10]!);
+
+	// Check determinant for reflection
+	const det =
+		m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) -
+		m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) +
+		m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!);
+	if (det < 0) sx = -sx;
+
+	outScale[0] = sx;
+	outScale[1] = sy;
+	outScale[2] = sz;
+
+	const rot = createMat4();
+	const invX = sx !== 0 ? 1 / sx : 0;
+	const invY = sy !== 0 ? 1 / sy : 0;
+	const invZ = sz !== 0 ? 1 / sz : 0;
+	rot[0] = m[0]! * invX; rot[1] = m[1]! * invX; rot[2] = m[2]! * invX;
+	rot[4] = m[4]! * invY; rot[5] = m[5]! * invY; rot[6] = m[6]! * invY;
+	rot[8] = m[8]! * invZ; rot[9] = m[9]! * invZ; rot[10] = m[10]! * invZ;
+	quatFromRotationMatrix(outQuat, rot);
+}
+
+/**
+ * Computes the inverse-transpose of the upper-left 3x3 of `m`, padded into a column-major
+ * `mat4` (std140 / WGSL 16-byte aligned). Falls back to identity if singular.
+ */
+export function normalMatrixFromMat4(out: Mat4, m: Mat4): Mat4 {
+	const a00 = m[0]!, a01 = m[1]!, a02 = m[2]!;
+	const a10 = m[4]!, a11 = m[5]!, a12 = m[6]!;
+	const a20 = m[8]!, a21 = m[9]!, a22 = m[10]!;
+
+	const c00 = a11 * a22 - a12 * a21;
+	const c01 = a12 * a20 - a10 * a22;
+	const c02 = a10 * a21 - a11 * a20;
+	const det = a00 * c00 + a01 * c01 + a02 * c02;
+	if (Math.abs(det) < 1e-12) return identityMat4(out);
+
+	const invDet = 1 / det;
+	out.fill(0);
+	// Transpose of inverse = cofactor matrix / det
+	out[0] = c00 * invDet;
+	out[1] = c01 * invDet;
+	out[2] = c02 * invDet;
+	out[4] = (a02 * a21 - a01 * a22) * invDet;
+	out[5] = (a00 * a22 - a02 * a20) * invDet;
+	out[6] = (a01 * a20 - a00 * a21) * invDet;
+	out[8] = (a01 * a12 - a02 * a11) * invDet;
+	out[9] = (a02 * a10 - a00 * a12) * invDet;
+	out[10] = (a00 * a11 - a01 * a10) * invDet;
+	out[15] = 1;
+	return out;
+}

@@ -1,7 +1,7 @@
 # `ather3d` Architecture Blueprint — Next-Gen Zero-Dependency TypeScript 3D Engine
 
-> **Version:** `0.1.0` (SemVer, MIT) | **Runtime Dependencies:** `0` | **TypeScript:** `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, `verbatimModuleSyntax` | **Side Effects:** `false`.  
-> **Verified Prototype Location:** [`src/`](file:///Users/rishabh/Code/Experiments/ather3d/src), [`examples/minimal-pbr-cube.ts`](file:///Users/rishabh/Code/Experiments/ather3d/examples/minimal-pbr-cube.ts), [`tests/ather3d.test.ts`](file:///Users/rishabh/Code/Experiments/ather3d/tests/ather3d.test.ts).
+> **Version:** `0.2.0` (SemVer, MIT) | **Runtime Dependencies:** `0` | **TypeScript:** `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, `verbatimModuleSyntax` | **Side Effects:** `false`.  
+> **Verified Prototype Location:** [`src/`](file:///Users/rishabh/Code/Experiments/ather3d/src), [`examples/minimal-pbr-cube.ts`](file:///Users/rishabh/Code/Experiments/ather3d/examples/minimal-pbr-cube.ts), [`examples/browser-demo.ts`](file:///Users/rishabh/Code/Experiments/ather3d/examples/browser-demo.ts), [`tests/ather3d.test.ts`](file:///Users/rishabh/Code/Experiments/ather3d/tests/ather3d.test.ts).
 
 ---
 
@@ -9,8 +9,8 @@
 
 `ather3d` distills every lesson from our `three@0.188.0` (`r188`) engineering audit into a clean-slate engine built for the next 5–10 years of web graphics:
 
-1. **Zero Runtime Dependencies & Pure ES Subpaths (`"sideEffects": false`):** Every subsystem is an independently tree-shakeable entry point (`8.39 KB` gzipped for a shadowed PBR cube with `OrbitController` + `using` disposal + dual WGSL/GLSL compiler).
-2. **Explicit Backend HAL (`webgpu` / `webgl2` / `headless`):** No silent `ShaderMaterial` breakage or hidden fallback divergence. All backends implement the exact `GraphicsBackend` contract with lightweight creation-descriptor retention for automatic `device.lost` recovery replay.
+1. **Zero Runtime Dependencies & Pure ES Subpaths (`"sideEffects": false`):** Every subsystem is an independently tree-shakeable entry point (`11.54 KB` gzipped for a shadowed PBR cube with `OrbitController` + `using` disposal + dual WGSL/GLSL compiler).
+2. **Explicit Backend HAL (`webgpu` / `webgl2` / `headless`):** No silent `ShaderMaterial` breakage or hidden fallback divergence. All backends implement the exact `GraphicsBackend` contract and retain lightweight creation descriptors. After a loss, `WebGPUBackend` acquires a fresh `GPUDevice` and `WebGL2Backend` waits for `webglcontextrestored`; both then replay every buffer, texture, shader and pipeline automatically.
 3. **Deterministic GPU Memory Safety:** Every buffer/texture/material is wrapped in a reference-counted `ResourceHandle<T>` implementing TC39 Explicit Resource Management (`Symbol.dispose` / `using`) plus opt-in `FinalizationRegistry` leak warnings and byte-budget tracking.
 4. **Dirty-Epoch Scene Graph ($O(\text{dirty})$) & 64-Bit Layers:** Mutations bubble `_dirtySubtree` upward so clean subtrees are skipped in $O(1)$, and `bigint` layer masks eliminate Three.js's silent 32-bit wraparound at bit 32.
 5. **Native Flat-Array SAH BVH ($O(\log n)$ Raycasting):** Built directly into `./spatial` with `Float32Array` bounds and `Int32Array` metadata (zero per-node JS heap objects) and automatic singular-matrix skipping.
@@ -27,12 +27,12 @@ flowchart TD
     APP["App / Example\n(examples/minimal-pbr-cube.ts)"]
     MATH["ather3d/math\nVec3, Quat, Mat4 ([0,1] / rev-Z),\nAABB, Frustum"]
     CORE["ather3d/core\nResourceHandle, ResourceRegistry,\nSceneNode (dirty-epoch), SceneGraph"]
-    HAL["ather3d/hal\nGraphicsBackend, WebGPUBackend,\nWebGL2Backend, HeadlessMockBackend"]
+    HAL["ather3d/hal\nGraphicsBackend, WebGPUBackend,\nWebGL2Backend, HeadlessMockBackend\n(device-loss replay)"]
     SHADING["ather3d/shading\nMaterialGraph, ShaderNode<T>,\ncompileToWGSL, compileToGLSL300"]
     SPATIAL["ather3d/spatial\nSAH MeshBVH (flat TypedArrays),\nRaycaster"]
     RENDERER["ather3d/renderer\nRenderer, Shadow+PBR RenderGraph,\nBox/Sphere Geometry"]
     CONTROLS["ather3d/controls\nOrbitController\n(prefers-reduced-motion)"]
-    GLTF["ather3d/gltf\nparseGLB (AbortSignal)"]
+    GLTF["ather3d/gltf\nloadGLB / loadGLTF, parseGLB\n(AbortSignal)"]
     INTEROP["ather3d/interop-three\nZero-copy importThreeScene"]
 
     APP --> RENDERER
@@ -50,7 +50,9 @@ flowchart TD
     CONTROLS --> MATH
     INTEROP --> CORE
     INTEROP --> MATH
-    GLTF -.-> CORE
+    GLTF --> CORE
+    GLTF --> RENDERER
+    GLTF --> MATH
 ```
 
 ### Subpath Exports (`package.json`)
@@ -59,17 +61,22 @@ flowchart TD
 | `ather3d` | `src/index.ts` | Convenience barrel re-exporting all engine modules (excludes `interop-three`, which is opt-in only) |
 | `ather3d/math` | `src/math/index.ts` | Zero-alloc matrix, quat, AABB, frustum math (`[0, 1]` & reverse-Z) |
 | `ather3d/core` | `src/core/index.ts` | `ResourceHandle<T>`, `ResourceRegistry`, `SceneNode`, `SceneGraph` |
-| `ather3d/hal` | `src/hal/index.ts` | `GraphicsBackend`, `WebGPUBackend`, `WebGL2Backend`, `HeadlessMockBackend` |
+| `ather3d/hal` | `src/hal/index.ts` | `GraphicsBackend`, browser `WebGPUBackend` / `WebGL2Backend`, `HeadlessMockBackend` |
 | `ather3d/shading` | `src/shading/index.ts` | Typed `MaterialGraph` AST, `compileToWGSL`, `compileToGLSL300` |
 | `ather3d/spatial` | `src/spatial/index.ts` | Flat-array binned SAH `MeshBVH` & `Raycaster` |
-| `ather3d/renderer` | `src/renderer/index.ts` | `Renderer`, shadow + PBR passes, `uploadGeometry`, `registerMaterial` |
+| `ather3d/renderer` | `src/renderer/index.ts` | `Renderer`, shadow + PBR passes, `uploadGeometry`, `uploadTexture`, `registerMaterial` |
 | `ather3d/controls` | `src/controls/index.ts` | `OrbitController` with damping & `[Symbol.dispose]()` |
-| `ather3d/gltf` | `src/gltf/index.ts` | Zero-dep binary `.glb` chunk parser with `AbortSignal` |
+| `ather3d/gltf` | `src/gltf/index.ts` | `loadGLB` / `loadGLTF` scene loaders (nodes, meshes, PBR materials, textures) and the `parseGLB` container parser, all `AbortSignal`-aware |
 | `ather3d/interop-three` | `src/interop-three/index.ts` | Opt-in, zero-copy importer for any object *shaped like* a Three.js scene/geometry/material (structural typing — never imports `three`) |
 
 ---
 
 ## 3. Core Strict TypeScript Contracts (Compiler-Verified)
+
+Backend notes that the contract alone doesn't show:
+- **Per-draw uniforms on WebGPU.** `queue.writeBuffer` runs before any later-submitted command buffer, so each draw's object and material uniforms get their own 256-byte slot in a growable ring buffer instead of sharing one buffer.
+- **Textures.** Base-color textures are `rgba8unorm-srgb` and metallic-roughness textures `rgba8unorm`. Mip chains are generated on the CPU for WebGPU (sRGB channels averaged in linear space) and with `generateMipmap` on WebGL 2. Samplers follow each texture's filter and wrap settings.
+- **Device loss.** `WebGPUBackend` recovers by itself when it can acquire a new device (`navigator.gpu`, or `options.requestDevice` with an injected device). Concurrent recoveries share one attempt, the in-flight one is exposed as `recovery`, and `autoRecover: false` leaves recovery to the caller.
 
 ```ts
 // ResourceHandle<T> — src/core/index.ts
@@ -89,17 +96,26 @@ export interface GraphicsBackend {
   readonly kind: 'webgpu' | 'webgl2' | 'headless';
   readonly isLost: boolean;
   readonly recoveryCount: number;
+  readonly liveBufferCount: number;
+  readonly liveTextureCount: number;
+  readonly livePipelineCount: number;
   readonly allocatedBytes: number;
   init(): Promise<void>;
   createBuffer(desc: BufferDescriptor): GPUBufferRef;
+  writeBuffer(ref: GPUBufferRef, data: ArrayBufferView, offsetBytes?: number): void;
   destroyBuffer(ref: GPUBufferRef): void;
   createTexture(desc: TextureDescriptor): GPUTextureRef;
+  writeTexture(ref: GPUTextureRef, data: ArrayBufferView, width: number, height: number): void;
   destroyTexture(ref: GPUTextureRef): void;
   createShader(desc: ShaderDescriptor): number;
   createPipeline(desc: PipelineDescriptor): GPUPipelineRef;
   destroyPipeline(ref: GPUPipelineRef): void;
   beginPass(desc: RenderPassDescriptor): void;
   bindPipeline(pipeline: GPUPipelineRef): void;
+  setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void;
+  setObjectUniforms(modelMatrix: Float32Array, normalMatrix: Float32Array): void;
+  setMaterialUniforms(data: Float32Array, baseColorTex?: GPUTextureRef | null, mrTex?: GPUTextureRef | null): void;
+  bindGeometry(vertexBuffer: GPUBufferRef, indexBuffer: GPUBufferRef, indexFormat: 'uint16' | 'uint32', instanceBuffer?: GPUBufferRef | null): void;
   drawIndexed(indexCount: number, instanceCount?: number): void;
   endPass(): void;
   onDeviceLost(handler: (ctx: DeviceLostContext) => void): void;
@@ -200,24 +216,29 @@ export async function runMinimalPBRCube(
 
 ## 5. Measured Performance & Bundle Comparison vs. Three.js `r188`
 
-_`ather3d` bundle sizes were re-measured after GPU instancing was added to the core; the Three.js columns and timing rows come from the original benchmark run._
+_`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after the browser backends, textures and glTF loading landed. The Three.js bundle sizes come from the original audit run. Timings are from a single run and vary between runs (recent runs: raycast 690–800× faster, matrix update 65–89× faster)._
 
-| Metric | Three.js `r188` (`WebGLRenderer` / `WebGPURenderer`) | `ather3d` `0.1.0` Prototype | Advantage |
+| Metric | Three.js `r188` (`WebGLRenderer` / `WebGPURenderer`) | `ather3d` `0.2.0` | Advantage |
 | --- | ---: | ---: | --- |
-| Minimal Shadowed PBR Cube (Minified) | `522.53 KB` / `800.54 KB` | **`24.17 KB`** | **21.6× / 33.1× smaller** |
-| Minimal Shadowed PBR Cube (Gzip lvl 9) | `125.61 KB` / `215.06 KB` | **`8.39 KB`** | **15.0× / 25.6× smaller** |
-| Minimal Shadowed PBR Cube (Brotli) | `102.50 KB` / `173.65 KB` | **`7.49 KB`** | **13.7× / 23.2× smaller** |
-| 100k-tri Sphere Raycast (`99,904` tris) | `4.895 ms` (brute force) | **`0.0070 ms`** (SAH `MeshBVH`) | **699× faster** |
-| 10,001-node Matrix Update (10 dirty leaves) | `0.356 ms` (`10,001` visited) | **`0.0043 ms`** (`12` visited) | **83.7× faster** |
+| Minimal Shadowed PBR Cube (Minified) | `522.53 KB` / `800.54 KB` | **`36.01 KB`** | **14.5× / 22.2× smaller** |
+| Minimal Shadowed PBR Cube (Gzip lvl 9) | `125.61 KB` / `215.06 KB` | **`11.54 KB`** | **10.9× / 18.6× smaller** |
+| Minimal Shadowed PBR Cube (Brotli) | `102.50 KB` / `173.65 KB` | **`10.30 KB`** | **10.0× / 16.9× smaller** |
+| 100k-tri Sphere Raycast (`99,904` tris) | `5.330 ms` (brute force) | **`0.0073 ms`** (SAH `MeshBVH`) | **731× faster** |
+| 10,001-node Matrix Update (10 dirty leaves) | `0.374 ms` (`10,001` visited) | **`0.0044 ms`** (`12` visited) | **85.6× faster** |
 | GPU Memory Leaks on Scope Exit | Manual `.dispose()` required | **`0` bytes** (`using` + ref-count) | Deterministic |
-| Device-Loss Recovery | WebGL only (WebGPU manual) | **Descriptor replay built in** | Unified HAL |
+| Device-Loss Recovery | WebGL only (WebGPU manual) | **Automatic on both GPU backends** (descriptor replay) | Unified HAL |
 
-*(Note: `ather3d` v0.1's `WebGPUBackend`/`WebGL2Backend` share the headless descriptor-replay layer and represent the minimal core architecture; adding full browser GPU command encoding, textures, and Clustered Forward+ lighting in v0.5 targets `< 45 KB` gzipped total — still 3–5× smaller than Three.js `r188`.)*
+*(Note: the raycast row compares a BVH against Three.js's core brute-force `Raycaster`; production Three.js apps often add `three-mesh-bvh`. `updateMatrixWorld()` visits every node by design. The cube bundle grew from `8.39 KB` to `11.54 KB` gzipped mostly because the renderer and shader compiler gained per-object uniforms, texture support and more shader permutations. Clustered Forward+ lighting is still planned for v0.5, with a `< 45 KB` gzipped target.)*
 
 ---
 
 ## 6. Three.js & glTF 2.0 Migration / Interop Strategy
 
 1. **Zero-Copy Scene Import (`ather3d/interop-three`):** Uses structural duck-typed interfaces (`ThreeObject3DLike`, `ThreeGeometryLike`, `ThreeMaterialLike`) so migrating apps do **not** need `three` as a runtime dependency of `ather3d`. Vertex `positions`, `normals`, and `indices` reuse the exact underlying `Float32Array` / `Uint16Array` / `Uint32Array` backing buffers (`imported.positions.buffer === threeGeo.attributes.position.array.buffer`, verified in [`tests/ather3d.test.ts`](file:///Users/rishabh/Code/Experiments/ather3d/tests/ather3d.test.ts) against plain-object fixtures of the same shape, so no copy of Three.js is needed even to test the interop path). Shared geometries and materials are automatically deduplicated via `WeakMap` and ref-counted.
-2. **Binary glTF 2.0 Parsing (`ather3d/gltf`):** Zero-dependency `.glb` parser validates `0x46546c67` magic, version 2, bounds-checks chunks, supports `AbortSignal` mid-parse, and hands off `json` + `binaryChunk` views directly without copies.
+2. **glTF 2.0 Loading (`ather3d/gltf`):** `parseGLB` validates the `0x46546c67` magic and version 2, bounds-checks chunks, and hands off `json` + `binaryChunk` views without copies. `loadGLB` / `loadGLTF` build the full scene on top of it:
+   - **Scene content:** node hierarchy (TRS or matrix), meshes with normals and UVs, PBR materials (alpha modes, double-sided, emissive) and textures with sampler settings.
+   - **Images:** embedded, `data:` URIs (base64 or percent-encoded) and external files, resolved against `baseUri` or loaded through `options.loadUri`.
+   - **Color spaces:** base-color textures are uploaded as sRGB and metallic-roughness textures as linear; a texture used both ways is uploaded once per color space.
+   - **Primitives:** strips and fans are triangulated, and points and lines are skipped.
+   - **Lifetime:** everything is ref-counted, and cancelling through `AbortSignal` or calling `dispose()` frees every partial allocation.
 3. **Incremental Coexistence:** Teams running React Three Fiber or Three.js can adopt `ather3d/spatial` (`MeshBVH`) or `ather3d/core` (`ResourceRegistry`) incrementally, or import exported `.glb` / live `THREE.Scene` graphs during phased migration.

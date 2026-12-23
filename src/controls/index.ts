@@ -1,5 +1,12 @@
 import type { SceneNode } from '../core/index.ts';
-import { lookAtMat4, invertMat4, createMat4, type Vec3 } from '../math/index.ts';
+import {
+	createMat4,
+	invertMat4,
+	lookAtMat4,
+	quatFromRotationMatrix,
+	type Quat,
+	type Vec3,
+} from '../math/index.ts';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -35,6 +42,7 @@ export class OrbitController implements Disposable {
 	private _lastY = 0;
 	private readonly _tmpView = createMat4();
 	private readonly _tmpWorld = createMat4();
+	private readonly _tmpQuat: Quat = [0, 0, 0, 1];
 
 	private readonly _onPointerDown = (e: Event): void => {
 		const pe = e as PointerEvent;
@@ -99,7 +107,8 @@ export class OrbitController implements Disposable {
 
 		lookAtMat4(this._tmpView, [x, y, z], this.target, [0, 1, 0]);
 		if (invertMat4(this._tmpWorld, this._tmpView)) {
-			this.camera.worldMatrix.set(this._tmpWorld);
+			quatFromRotationMatrix(this._tmpQuat, this._tmpWorld);
+			this.camera.setQuaternion(this._tmpQuat[0], this._tmpQuat[1], this._tmpQuat[2], this._tmpQuat[3]);
 		}
 	}
 

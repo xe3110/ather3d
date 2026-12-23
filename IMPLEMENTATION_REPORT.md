@@ -1,6 +1,6 @@
 # Implementation & Verification Report
 
-> Consolidated engineering evidence for both tracks: **Track 1 (5 Upstream Three.js PRs on `fix/audit-top-5`)** and **Track 2 (`ather3d` v0.1.0 clean-slate TypeScript prototype)**.  
+> Consolidated engineering evidence for both tracks: **Track 1 (5 Upstream Three.js PRs on `fix/audit-top-5`)** and **Track 2 (`ather3d` v0.2.0 clean-slate TypeScript engine)**.  
 > Environment: macOS, Node `v26.12.0`, npm `11.20.0`, git `2.52.0`.
 
 ---
@@ -41,17 +41,19 @@
 
 ---
 
-## 2. Track 2 — `ather3d` v0.1.0 Prototype Verification
+## 2. Track 2 — `ather3d` v0.2.0 Verification
 
 ### Verification Runs
 | Check | Command | Result |
 | --- | --- | --- |
 | Strict TypeScript typecheck | `npm run typecheck` (`tsc --noEmit`, core + `packages/tsconfig.json`) | **Exit 0 — 0 errors** (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`, `verbatimModuleSyntax`) |
-| Unit & integration test suite (core) | `npm run test:core` (`esbuild` + `node --test`) | **Exit 0 — 6 / 6 passed** |
+| Unit & integration test suite (core) | `npm run test:core` (`esbuild` + `node --test`) | **Exit 0 — 19 / 19 passed** |
 | Three.js independence guard | `npm run check:independence` (also runs inside `npm test`) | **Exit 0 — no `three` / `@types/three` / `upstream/three.js` reference in manifest, `src/`, `examples/`, `tests/` or `dist/`** |
 | Companion packages: MCP server, CodeMode sandbox, devtools bridge | `npm run test:companions` (also inside `npm test`) | **Exit 0 — 13 / 13 passed** (see `DEVTOOLS_MCP_CODEMODE.md` §7) |
 | Zero leakage of companions into core / production bundles | `npm run check:isolation` (also inside `npm test`) | **Exit 0 — `DEV=false` app bundle contains no bridge code** |
 | Bundle size & head-to-head bench (audit tooling; needs local `upstream/three.js`) | `npm run audit:bench-vs-three` | **Exit 0** |
+| Browser demo build | `npm run build:demo` | **Exit 0** — `dist/browser-demo.js`, 63.1 KB minified |
+| Live browser smoke check | Headless Chrome 159 loading `examples/browser-demo.html` over loopback HTTP, with and without `?backend=webgl2` | **Pass on both backends** — textured cube, PBR sphere, instanced floor and shadows render; the frames animate; no page errors and no WebGPU or WebGL errors in the console |
 
 ### Test Coverage (`tests/ather3d.test.ts`)
 1. `ResourceHandle` ref-counting & `Symbol.dispose` preserve shared assets and drop `allocatedBytes` and `liveCount` to `0`.
@@ -60,20 +62,35 @@
 4. `SceneNode` dirty-epoch updates skip clean subtrees (`0` visited when clean, `3` visited when 1 leaf moves in a 53-node tree) and 64-bit `bigint` layer masks distinguish bit `40` from bit `8`.
 5. `HeadlessMockBackend` replays retained descriptors on `simulateDeviceLoss()` and restores live buffers/textures/shaders/pipelines.
 6. Zero-copy `importThreeScene()` shares the exact `Float32Array` backing buffer from a Three.js-shaped plain-object scene (no Three.js code loaded) and deduplicates shared geometry into one handle, `parseGLB()` parses binary glTF 2.0 containers, and `runMinimalPBRCube()` renders shadow + main passes (12 triangles) and exits with `0` leaked GPU bytes.
+7. `OrbitController` keeps its look-at orientation across `scene.update()` and `renderer.render()`.
+8. The renderer uploads per-object model and normal matrices, caches one pipeline per material permutation, sorts transparent meshes back to front and derives the light direction from the light node.
+9. `WebGPUBackend` encodes shadow and main render passes against a mock `GPUDevice` and submits them to the queue.
+10. Every WebGPU draw reads its own uniforms. A mock queue that only runs draws at `submit()` renders 70 boxes, which forces the uniform ring buffer to grow mid-pass.
+11. `WebGL2Backend` compiles and links GLSL 300 es, binds the shadow framebuffer, issues instanced draws with per-instance matrix attributes, and recovers on context loss.
+12. `loadGLB` builds a textured, hierarchical PBR scene that the BVH can raycast. An aborted load and `dispose()` both leave `0` bytes allocated. Base-color textures load as sRGB and metallic-roughness textures as linear, including a texture shared by both.
+13. WebGPU device-loss recovery acquires a new device, rebuilds the depth texture, uses per-texture samplers and caches the frame bind group.
+14. Partial `writeBuffer` calls are merged so replay restores exact buffer contents, and WebGL 2 uploads `rgba16float` data with the right pixel type.
+15. `loadGLTF` decodes `data:` URI images, skips point and line primitives and triangulates triangle strips.
+16. `WebGPUBackend` recovers automatically on `device.lost`, shares one in-flight recovery between concurrent callers, refuses to reuse a lost injected device, and honors `autoRecover: false`.
+17. Percent-encoded `data:` URIs keep raw binary bytes, and relative image URIs resolve against `baseUri`.
+18. WebGPU mipmaps average sRGB channels in linear space, `writeTexture` regenerates every mip level, and `Uint8ClampedArray` pixel data gets its full mip chain.
+19. `HeadlessMockBackend.writeBuffer` rejects out-of-bounds writes and never modifies the caller's `initialData`.
 
 ### Head-to-Head Results vs. Three.js `r188`
-`ather3d` bundle sizes were re-measured after GPU instancing was added to the core. The Three.js columns and the timing rows come from the original benchmark run.
+`ather3d` figures were re-measured after the browser backends, textures and glTF loading landed. The Three.js bundle sizes come from the original benchmark run. Timings are from a single run of `npm run audit:bench-vs-three` and vary between runs.
 
-| Benchmark | Three.js `r188` | `ather3d` `0.1.0` | Factor |
+| Benchmark | Three.js `r188` | `ather3d` `0.2.0` | Factor |
 | --- | ---: | ---: | --- |
-| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`24.17 KB`** | **21.6× / 33.1× smaller** |
-| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`8.39 KB`** | **15.0× / 25.6× smaller** |
-| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`7.49 KB`** | **13.7× / 23.2× smaller** |
-| 100k-tri Raycast (`99,904` tris) | `4.895 ms` | **`0.0070 ms`** | **699× faster** |
-| 10,001-node Matrix Update (10 dirty) | `0.356 ms` (`10,001` visited) | **`0.0043 ms`** (`12` visited) | **83.7× faster** |
+| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`36.01 KB`** | **14.5× / 22.2× smaller** |
+| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`11.54 KB`** | **10.9× / 18.6× smaller** |
+| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`10.30 KB`** | **10.0× / 16.9× smaller** |
+| 100k-tri Raycast (`99,904` tris; BVH vs. brute force) | `5.330 ms` | **`0.0073 ms`** | **731× faster** |
+| 10,001-node Matrix Update (10 dirty) | `0.374 ms` (`10,001` visited) | **`0.0044 ms`** (`12` visited) | **85.6× faster** |
 
 ---
 
 ## 3. Known Limitations & Next Steps
-- `ather3d` `0.1.0` ships a verified headless HAL backend plus typed `WebGPUBackend`/`WebGL2Backend` classes sharing the descriptor-replay contract; browser WebGPU command-buffer encoding and WebGL2 draw executors are scoped for `v0.5`.
+- `ather3d` `0.2.0` renders in the browser on WebGPU and WebGL 2 (checked in headless Chrome). The GPU unit tests use mock devices, so real driver behavior is covered only by the browser smoke check.
+- Not yet exercised in a real browser: orbit controls (drag and scroll) and actual GPU device or context loss. Both are covered only by mock tests.
+- Still planned for `v0.5`: clustered Forward+ lighting, render-graph target aliasing, progressive glTF streaming, and KTX2 / Meshopt decoders. The glTF loader doesn't yet handle skins, animations, morph targets or extensions.
 - On the upstream track, `Object3D.tests.js` was only verified via our Node QUnit shim (`benchmarks/run_qunit.mjs`), not headless Chromium (`puppeteer`), because `--ignore-scripts` skipped the 300 MB browser binary download during setup. Running `npm run test-unit` in a Chromium-enabled CI runner is recommended before submitting the PRs upstream.

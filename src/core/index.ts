@@ -146,6 +146,21 @@ export class ResourceRegistry {
 	}
 }
 
+export type TextureFilter = 'nearest' | 'linear';
+export type TextureWrap = 'repeat' | 'clamp-to-edge' | 'mirrored-repeat';
+
+export interface TextureData {
+	readonly width: number;
+	readonly height: number;
+	readonly format: 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba16float';
+	readonly data: Uint8Array | Uint16Array | Float32Array;
+	readonly magFilter?: TextureFilter;
+	readonly minFilter?: TextureFilter;
+	readonly wrapS?: TextureWrap;
+	readonly wrapT?: TextureWrap;
+	readonly generateMipmaps?: boolean;
+}
+
 export interface GeometryData {
 	readonly positions: Float32Array;
 	readonly normals: Float32Array;
@@ -159,6 +174,14 @@ export interface MaterialData {
 	readonly metallic: number;
 	readonly roughness: number;
 	readonly castsShadow: boolean;
+	readonly baseColorTexture?: ResourceHandle<TextureData>;
+	readonly metallicRoughnessTexture?: ResourceHandle<TextureData>;
+	readonly normalTexture?: ResourceHandle<TextureData>;
+	readonly emissiveFactor?: [number, number, number];
+	readonly doubleSided?: boolean;
+	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
+	readonly alphaCutoff?: number;
+	readonly receiveShadows?: boolean;
 }
 
 export interface MeshAttachment {

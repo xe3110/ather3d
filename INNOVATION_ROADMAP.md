@@ -12,10 +12,11 @@ flowchart LR
     end
 
     subgraph T2["Track 2: ather3d Clean-Slate (Strict TS + SemVer)"]
-        A1["v0.1 Prototype (Now)\nZero-dep Core, Dirty-Epoch Graph,\nRef-Count + Symbol.dispose, SAH BVH,\nWGSL+GLSL AST, <35 KB gz"]
-        A2["v0.5 Production Beta\nClustered Forward+, RenderGraph Aliasing,\nProgressive glTF + OPFS Cache,\nWebGPU Device-Loss Replay"]
+        A1["v0.1 Prototype (Done)\nZero-dep Core, Dirty-Epoch Graph,\nRef-Count + Symbol.dispose, SAH BVH,\nWGSL+GLSL AST, <35 KB gz"]
+        A15["v0.2 Browser Rendering (Now)\nWebGPU + WebGL2 Executors, Textures + Mips,\nglTF Scene Loading,\nAutomatic Device-Loss Replay"]
+        A2["v0.5 Production Beta\nClustered Forward+, RenderGraph Aliasing,\nProgressive glTF + OPFS Cache"]
         A3["v1.0 LTS\nGPU-Driven Hi-Z Culling, Animation Graphs,\nPhysicsAdapter, MSDF UI, WebXR Layers,\nToggleable Inspector"]
-        A1 --> A2 --> A3
+        A1 --> A15 --> A2 --> A3
     end
 
     I["Interop Bridge\n(ather3d/interop-three + glTF 2.0)"]
@@ -54,15 +55,21 @@ flowchart LR
 ### Concrete Quantitative Targets
 | Metric | Three.js `r188` Baseline | `ather3d` v0.1 Target | `ather3d` v1.0 Target |
 | --- | ---: | ---: | ---: |
-| Minimal Shadowed PBR Cube (gzip lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`< 35 KB`** | **`< 45 KB`** (w/ Forward+) |
+| Minimal Shadowed PBR Cube (gzip lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`< 35 KB`** (v0.2 measures `11.54 KB`) | **`< 45 KB`** (w/ Forward+) |
 | Runtime Dependencies | `0` | **`0`** | **`0`** |
 | TypeScript Strictness | External `@types/three` | First-party `strict` + `noUncheckedIndexedAccess` + `exactOptionalPropertyTypes` | Same + full API stability (SemVer 1.x) |
 | 100k-tri Raycast Latency | `4.824 ms` (brute force) | **`< 0.05 ms`** (native SAH BVH) | **`< 0.02 ms`** (WASM SIMD opt-in) |
 | 10k-node Matrix Update (10 dirty) | `0.311 ms` ($O(N)$) | **`< 0.02 ms`** ($O(\text{dirty})$) | **`< 0.01 ms`** (SoA TypedArrays) |
 | SPA Unmount GPU Memory Leaks | Manual (easy to leak) | **0 bytes** (`using` / ref-counted handles) | **0 bytes** + LRU budget eviction |
-| Device-Loss Recovery | WebGL only (WebGPU manual) | Descriptor-replay HAL hook | Full transparent async replay |
+| Device-Loss Recovery | WebGL only (WebGPU manual) | Descriptor-replay HAL hook (v0.2: automatic on both GPU backends) | Full transparent async replay |
 
 ### Milestone Phases
 - **v0.1 (Completed Prototype in This Repo):** Zero-dep strict TS monorepo subpaths, dirty-epoch `SceneNode`, ref-counted `ResourceHandle` (`Symbol.dispose`), explicit `'webgpu'` / `'webgl2'` / `'headless'` HAL, typed `MaterialGraph` → WGSL + GLSL 300 es, flat-array SAH `MeshBVH` + `SceneBVH`, `OrbitController`, glTF `.glb` chunk parser, zero-copy `importThreeScene`, verified `minimal-pbr-cube.ts`.
-- **v0.5 (Production Beta):** Full browser WebGPU + WebGL2 pass executors, clustered Forward+ lighting, transient render-target aliasing `RenderGraph`, HTTP Range progressive glTF streaming + unified worker pool + OPFS cache, production KTX2/Meshopt decoder plugins.
+- **v0.2 (Current):**
+  - **Browser backends:** WebGPU and WebGL 2 pass executors with per-draw uniforms, shadow maps and instancing.
+  - **Textures:** sRGB and linear textures with mipmaps and per-texture samplers.
+  - **glTF loading:** `loadGLB` / `loadGLTF` build hierarchies, PBR materials and textures (embedded, data-URI or external).
+  - **Device-loss recovery:** automatic on both GPU backends.
+  - **Verification:** a browser demo checked in headless Chrome on both backends.
+- **v0.5 (Production Beta):** Clustered Forward+ lighting, transient render-target aliasing `RenderGraph`, HTTP Range progressive glTF streaming + unified worker pool + OPFS cache, production KTX2/Meshopt decoder plugins.
 - **v1.0 (LTS Release):** GPU-driven frustum + Hi-Z occlusion culling, meshlet visibility buffer path, animation state machine + IK + GPU crowd skinning, `PhysicsAdapter` (Rapier/Jolt), MSDF spatial UI, WebXR composition layers/anchors/depth-occlusion, DOM/ARIA accessibility bridge, and standalone virtualized Inspector/Editor.

@@ -1,6 +1,6 @@
 {
   "name": "ather3d",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
   "type": "module",
   "sideEffects": false,
@@ -77,6 +77,7 @@
     "test:core": "esbuild tests/ather3d.test.ts --bundle --platform=node --format=esm --outfile=dist/ather3d.test.mjs && node --test dist/ather3d.test.mjs",
     "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/companions.test.mjs --log-level=warning && node --test --test-concurrency=1 dist/companions.test.mjs",
     "bundle:cube": "esbuild examples/minimal-pbr-cube.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/minimal-pbr-cube.min.js",
+    "build:demo": "esbuild examples/browser-demo.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/browser-demo.js",
     "example:agent": "esbuild examples/agent-codemode-grid.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/agent-codemode-grid.mjs --log-level=warning && node dist/agent-codemode-grid.mjs",
     "mcp": "npm run build:mcp && node packages/mcp/dist/cli.mjs",
     "audit:bench-vs-three": "node benchmarks/ather3d_vs_three.mjs",
