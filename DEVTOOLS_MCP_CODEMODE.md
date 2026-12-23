@@ -46,7 +46,7 @@ Dependency direction is one-way: `mcp → codemode → bridge(protocol types) �
 2. The core `package.json` has zero runtime dependencies and lists no `@ather3d/*` package.
 3. Every companion lists `ather3d` / `@ather3d/*` **only** in `peerDependencies` and declares `"sideEffects": false`.
 4. The bridge imports no `node:*` module and no server package, so it is browser-safe.
-5. The core example bundle contains no devtools code (49.8 KiB minified).
+5. The core example bundle contains no devtools code (51.8 KiB minified).
 6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 32.8 KiB vs 69.3 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
 
 ```ts
@@ -57,7 +57,7 @@ if (import.meta.env.DEV) {
 }
 ```
 
-**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). It reached 36.01 KB after the browser backends and texture support were added in v0.2 and 40.97 KB with the additional shading models (unused ones are tree-shaken out). It reached 46.13 KB with multiple light kinds and is now 49.76 KB with the shadow atlas and point-light shadows. The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the current figures.
+**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). It reached 36.01 KB after the browser backends and texture support were added in v0.2 and 40.97 KB with the additional shading models (unused ones are tree-shaken out). It reached 46.13 KB with multiple light kinds and reached 49.76 KB with the shadow atlas and point-light shadows, and is now 51.75 KB with support for skinned and morphed meshes. The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the current figures.
 
 ---
 

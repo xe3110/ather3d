@@ -61,6 +61,7 @@ import {
 	uploadTexture,
 } from '../src/renderer/index.ts';
 import { OrbitController } from '../src/controls/index.ts';
+import { AnimationMixer, deformGeometry, evaluateTrack, useMeshDeformation, type AnimationClip, type KeyframeTrack } from '../src/animation/index.ts';
 import { loadGLB, loadGLTF, parseGLB } from '../src/gltf/index.ts';
 import { importThreeLight, importThreeMaterial, importThreeScene } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
@@ -1550,4 +1551,318 @@ test('importThreeMaterial maps Basic/Lambert/Phong/Toon/Standard/Physical to mat
 	assert.equal(phys.ior, 1.45);
 	assert.equal(phys.transmission, 0.7);
 	assert.equal(phys.iridescence, 0.3);
+});
+
+test('AnimationMixer evaluates STEP, LINEAR (with quaternion slerp), CUBICSPLINE, loop modes, and weighted blending', () => {
+	const node = new SceneNode({ name: 'Rig' });
+	const out = new Float32Array(4);
+
+	// 1. STEP interpolation holds previous key until exact timestamp
+	const stepTrack: KeyframeTrack = {
+		target: node,
+		path: 'translation',
+		times: new Float32Array([0, 1]),
+		values: new Float32Array([0, 0, 0, 10, 0, 0]),
+		interpolation: 'STEP',
+	};
+	evaluateTrack(stepTrack, 0.9, out);
+	assert.deepEqual([out[0], out[1], out[2]], [0, 0, 0]);
+	evaluateTrack(stepTrack, 1.0, out);
+	assert.deepEqual([out[0], out[1], out[2]], [10, 0, 0]);
+
+	// 2. LINEAR rotation uses shortest-arc slerp (identity -> 90deg Y -> at t=0.5 is 45deg Y)
+	const s45 = Math.sin(Math.PI / 4);
+	const c45 = Math.cos(Math.PI / 4);
+	const rotTrack: KeyframeTrack = {
+		target: node,
+		path: 'rotation',
+		times: new Float32Array([0, 1]),
+		// Negated target quaternion tests shortest-arc hemisphere flip
+		values: new Float32Array([0, 0, 0, 1, 0, -s45, 0, -c45]),
+		interpolation: 'LINEAR',
+	};
+	evaluateTrack(rotTrack, 0.5, out);
+	const expectedSin = Math.sin(Math.PI / 8);
+	const expectedCos = Math.cos(Math.PI / 8);
+	assert.ok(Math.abs(Math.abs(out[1]!) - expectedSin) < 1e-5, `expected sin(22.5°), got ${out[1]}`);
+	assert.ok(Math.abs(Math.abs(out[3]!) - expectedCos) < 1e-5, `expected cos(22.5°), got ${out[3]}`);
+
+	// 3. CUBICSPLINE with zero tangents matches smoothstep (3s^2 - 2s^3) -> at s=0.5 is 0.5
+	const cubicTrack: KeyframeTrack = {
+		target: node,
+		path: 'scale',
+		times: new Float32Array([0, 2]),
+		values: new Float32Array([
+			0, 0, 0, 1, 1, 1, 0, 0, 0, // key 0: [in, val, out]
+			0, 0, 0, 3, 3, 3, 0, 0, 0, // key 1: [in, val, out]
+		]),
+		interpolation: 'CUBICSPLINE',
+	};
+	evaluateTrack(cubicTrack, 1.0, out);
+	assert.ok(Math.abs(out[0]! - 2.0) < 1e-5, `cubic midpoint should be 2.0, got ${out[0]}`);
+
+	// 4. AnimationMixer weighted blend + pingpong + once loop
+	const clipA: AnimationClip = {
+		name: 'A',
+		duration: 1,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 10, 0, 0]), interpolation: 'LINEAR' }],
+	};
+	const clipB: AnimationClip = {
+		name: 'B',
+		duration: 1,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 0, 10, 0]), interpolation: 'LINEAR' }],
+	};
+	const mixer = new AnimationMixer();
+	const actA = mixer.clipAction(clipA).play();
+	const actB = mixer.clipAction(clipB).play();
+	actA.weight = 0.75;
+	actB.weight = 0.25;
+	actA.loop = 'once';
+	actB.loop = 'pingpong';
+	mixer.update(0.5);
+	node.updateWorldMatrices();
+	assert.ok(Math.abs(node.localMatrix[12]! - 3.75) < 1e-5, 'blended X = 0.75 * 5');
+	assert.ok(Math.abs(node.localMatrix[13]! - 1.25) < 1e-5, 'blended Y = 0.25 * 5');
+	mixer.update(1.0); // actA clamps at 1.0 (once), actB bounces to 0.5 (pingpong)
+	assert.equal(actA.time, 1.0);
+	assert.equal(actA.paused, true);
+	assert.ok(Math.abs(actB.time - 0.5) < 1e-5);
+});
+
+test('Skinned meshes and morph targets deform vertices, cast deformed shadows, and load from glTF 2.0', async () => {
+	// Build a minimal glTF 2.0 document with a 2-joint skin, 1 morph target, and 1 animation clip
+	const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+	const indices = new Uint16Array([0, 1, 2]);
+	// Vertex 0 & 1 bound 100% to joint 0; vertex 2 bound 100% to joint 1
+	const joints0 = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+	const weights0 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+	// Morph target 0 shifts vertex 1 by +2 on Y
+	const morphPos = new Float32Array([0, 0, 0, 0, 2, 0, 0, 0, 0]);
+	// 2 identity inverse bind matrices
+	const ibms = new Float32Array([
+		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+	]);
+	// Animation: joint 1 translates from (0,0,0) to (0,4,0) over 1s; morph weight 0 goes 0 -> 1 over 1s
+	const times = new Float32Array([0, 1]);
+	const jointTrans = new Float32Array([0, 0, 0, 0, 4, 0]);
+	const morphAnim = new Float32Array([0, 1]);
+
+	const chunks: Uint8Array[] = [
+		new Uint8Array(positions.buffer),
+		new Uint8Array(normals.buffer),
+		new Uint8Array(indices.buffer),
+		joints0,
+		new Uint8Array(weights0.buffer),
+		new Uint8Array(morphPos.buffer),
+		new Uint8Array(ibms.buffer),
+		new Uint8Array(times.buffer),
+		new Uint8Array(jointTrans.buffer),
+		new Uint8Array(morphAnim.buffer),
+	];
+	let totalBytes = 0;
+	const offsets: number[] = [];
+	for (const c of chunks) {
+		const aligned = (totalBytes + 3) & ~3;
+		offsets.push(aligned);
+		totalBytes = aligned + c.byteLength;
+	}
+	const bin = new Uint8Array(totalBytes);
+	chunks.forEach((c, i) => bin.set(c, offsets[i]!));
+
+	const gltfJson: Record<string, unknown> = {
+		asset: { version: '2.0' },
+		scene: 0,
+		scenes: [{ nodes: [0, 1] }],
+		nodes: [
+			{ name: 'SkinnedTri', mesh: 0, skin: 0 },
+			{ name: 'Joint0', children: [2] },
+			{ name: 'Joint1' },
+		],
+		skins: [{ name: 'Arm', joints: [1, 2], inverseBindMatrices: 6 }],
+		meshes: [
+			{
+				name: 'Tri',
+				weights: [0],
+				primitives: [
+					{
+						attributes: { POSITION: 0, NORMAL: 1, JOINTS_0: 3, WEIGHTS_0: 4 },
+						indices: 2,
+						targets: [{ POSITION: 5 }],
+					},
+				],
+			},
+		],
+		animations: [
+			{
+				name: 'Stretch',
+				samplers: [
+					{ input: 7, output: 8, interpolation: 'LINEAR' },
+					{ input: 7, output: 9, interpolation: 'LINEAR' },
+				],
+				channels: [
+					{ sampler: 0, target: { node: 2, path: 'translation' } },
+					{ sampler: 1, target: { node: 0, path: 'weights' } },
+				],
+			},
+		],
+		bufferViews: chunks.map((c, i) => ({ buffer: 0, byteOffset: offsets[i]!, byteLength: c.byteLength })),
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+			{ bufferView: 3, componentType: 5121, count: 3, type: 'VEC4' },
+			{ bufferView: 4, componentType: 5126, count: 3, type: 'VEC4' },
+			{ bufferView: 5, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 6, componentType: 5126, count: 2, type: 'MAT4' },
+			{ bufferView: 7, componentType: 5126, count: 2, type: 'SCALAR' },
+			{ bufferView: 8, componentType: 5126, count: 2, type: 'VEC3' },
+			{ bufferView: 9, componentType: 5126, count: 2, type: 'SCALAR' },
+		],
+	};
+
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const loaded = await loadGLTF(gltfJson, [bin], scene, renderer);
+
+	assert.equal(loaded.skins.length, 1, '1 skin loaded');
+	assert.equal(loaded.skins[0]!.joints.length, 2, '2 joints resolved');
+	assert.equal(loaded.animations.length, 1, '1 animation clip loaded');
+	assert.equal(loaded.animations[0]!.name, 'Stretch');
+	assert.equal(loaded.animations[0]!.tracks.length, 2);
+
+	const meshNode = loaded.root.children[0]!;
+	assert.equal(meshNode.attachment?.kind, 'mesh');
+	if (meshNode.attachment?.kind !== 'mesh') throw new Error('expected mesh');
+	assert.ok(meshNode.attachment.skin !== undefined, 'skin attached');
+	assert.ok(meshNode.attachment.morphWeights !== undefined, 'morphWeights attached');
+
+	// Play animation halfway (t = 0.5): Joint1 moves to Y=2, morph weight becomes 0.5
+	const mixer = new AnimationMixer();
+	mixer.clipAction(loaded.animations[0]!).play();
+	mixer.update(0.5);
+	scene.update();
+
+	const outPos = new Float32Array(9);
+	const outNrm = new Float32Array(9);
+	deformGeometry(
+		meshNode.attachment.geometry.value,
+		meshNode.attachment.morphWeights,
+		meshNode.attachment.skin,
+		meshNode.worldMatrix,
+		outPos,
+		outNrm,
+	);
+	// Vertex 0: unaffected -> (0, 0, 0)
+	assert.deepEqual([outPos[0], outPos[1], outPos[2]], [0, 0, 0]);
+	// Vertex 1: morphed by 0.5 * (0, 2, 0) -> (1, 1, 0)
+	assert.ok(Math.abs(outPos[3]! - 1) < 1e-5 && Math.abs(outPos[4]! - 1) < 1e-5, `vertex 1 morphed to (1, 1, 0), got (${outPos[3]}, ${outPos[4]})`);
+	// Vertex 2: skinned by Joint1 (+2 on Y) -> (0, 3, 0)
+	assert.ok(Math.abs(outPos[6]! - 0) < 1e-5 && Math.abs(outPos[7]! - 3) < 1e-5, `vertex 2 skinned to (0, 3, 0), got (${outPos[6]}, ${outPos[7]})`);
+
+	// Render with directional shadow + main pass and verify deformed buffer executes cleanly and leaks 0 bytes
+	scene.add(new SceneNode({ name: 'Sun', position: [5, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 1, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.shadowDrawCalls, 1);
+	assert.equal(stats.drawCalls, 1);
+
+	loaded.dispose();
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0, 'all deformed + static GPU buffers freed cleanly');
+});
+
+test('Deformed-mesh vertex buffers are freed when the mesh leaves the scene', async () => {
+	useMeshDeformation();
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const base = createBoxGeometry(1);
+	using geometry = uploadGeometry(scene, renderer, 'Morph', { ...base, morphTargets: [{ positions: new Float32Array(base.positions.length).fill(0.5) }] });
+	using material = registerMaterial(scene, 'M', lambertMaterial());
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const baseline = { buffers: backend.liveBufferCount, bytes: backend.allocatedBytes };
+
+	for (let i = 0; i < 5; i++) {
+		const node = new SceneNode({ name: `Morph${i}`, attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false, morphWeights: new Float32Array([1]) } });
+		scene.add(node);
+		renderer.render(scene, cam, 1);
+		assert.equal(backend.liveBufferCount, baseline.buffers + 1, 'one dynamic vertex buffer while the morphed mesh is in the scene');
+		node.dispose();
+		renderer.render(scene, cam, 1);
+		assert.deepEqual({ buffers: backend.liveBufferCount, bytes: backend.allocatedBytes }, baseline, 'freed once the mesh is gone');
+	}
+});
+
+test('AnimationMixer blends toward the rest pose below full weight, averages actions, and restores rest when stopped', () => {
+	const node = new SceneNode({ name: 'T', position: [1, 0, 0] });
+	const clipTo = (name: string, x: number): AnimationClip => ({
+		name,
+		duration: 1,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([x, 0, 0, x, 0, 0]), interpolation: 'LINEAR' }],
+	});
+	const a = clipTo('A', 11);
+	const b = clipTo('B', 21);
+	const mixer = new AnimationMixer();
+
+	const actionA = mixer.clipAction(a).play();
+	actionA.weight = 0.5;
+	mixer.update(0.1);
+	assert.ok(Math.abs(node.position[0] - 6) < 1e-5, `weight 0.5 is halfway between rest (1) and the clip (11); got ${node.position[0]}`);
+
+	actionA.weight = 1;
+	mixer.clipAction(b).play();
+	mixer.update(0.1);
+	assert.ok(Math.abs(node.position[0] - 16) < 1e-5, `two full-weight actions average; got ${node.position[0]}`);
+
+	mixer.stopAll();
+	mixer.update(0.1);
+	assert.deepEqual([...node.position], [1, 0, 0], 'the rest pose returns when no action drives the node');
+});
+
+test('glTF: sparse morph targets load, and a skin with a missing joint is rejected', async () => {
+	// A triangle whose morph target is stored sparsely: only vertex 1 moves, by (0, 2, 0).
+	const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const indices = new Uint16Array([0, 1, 2]);
+	const sparseIndices = new Uint16Array([1, 0]); // padded to 4 bytes
+	const sparseValues = new Float32Array([0, 2, 0]);
+	const chunks = [positions, indices, sparseIndices, sparseValues].map((a) => new Uint8Array(a.buffer));
+	const offsets: number[] = [];
+	let total = 0;
+	for (const c of chunks) {
+		offsets.push(total);
+		total = (total + c.byteLength + 3) & ~3;
+	}
+	const bin = new Uint8Array(total);
+	chunks.forEach((c, i) => bin.set(c, offsets[i]!));
+	const doc = (skin: boolean): Record<string, unknown> => ({
+		asset: { version: '2.0' },
+		scenes: [{ nodes: [0] }],
+		nodes: [{ name: 'Tri', mesh: 0, ...(skin ? { skin: 0 } : {}) }],
+		...(skin ? { skins: [{ name: 'Broken', joints: [0, 99] }] } : {}),
+		meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, targets: [{ POSITION: 2 }] }] }],
+		bufferViews: chunks.map((c, i) => ({ buffer: 0, byteOffset: offsets[i]!, byteLength: c.byteLength })),
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+			{ componentType: 5126, count: 3, type: 'VEC3', sparse: { count: 1, indices: { bufferView: 2, componentType: 5123 }, values: { bufferView: 3 } } },
+		],
+	});
+
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using loaded = await loadGLTF(doc(false), [bin], scene, renderer);
+	const target = loaded.geometries[0]!.value.morphTargets?.[0]?.positions;
+	assert.deepEqual(target ? [...target] : null, [0, 0, 0, 0, 2, 0, 0, 0, 0], 'sparse values land on vertex 1; the rest stay zero');
+
+	await assert.rejects(() => loadGLTF(doc(true), [bin], scene, renderer), /missing joint node 99/);
 });

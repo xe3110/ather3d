@@ -25,6 +25,7 @@ import type {
 	SceneNode,
 	TextureData,
 } from '../core/index.ts';
+import type { deformGeometry } from '../animation/index.ts';
 import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend } from '../hal/index.ts';
 import {
 	compileShadowToGLSL300,
@@ -84,24 +85,46 @@ interface UploadedGeometry {
 	readonly indexFormat: 'uint16' | 'uint32';
 }
 
+interface DeformedBufferEntry {
+	readonly geometry: GeometryData;
+	readonly vertexBuffer: GPUBufferRef;
+	readonly positions: Float32Array;
+	readonly normals: Float32Array;
+	readonly interleaved: Float32Array;
+	jointMatrices: Float32Array;
+	bounds: AABB;
+	/** Last frame this mesh was drawn; entries not drawn in the current frame are freed. */
+	frame: number;
+}
+
+/** Morph + skinning deformer. Registered by `useMeshDeformation()` in `ather3d/animation`, so apps without animation don't bundle it. */
+let _meshDeformer: typeof deformGeometry | null = null;
+let _warnedNoDeformer = false;
+
+/** @internal Called by `useMeshDeformation()` in `ather3d/animation`. */
+export function registerMeshDeformer(deformer: typeof deformGeometry): void {
+	_meshDeformer = deformer;
+}
+
 const _uploadedGeometries = new WeakMap<GeometryData, UploadedGeometry>();
 const _uploadedTextures = new WeakMap<TextureData, GPUTextureRef>();
 
-function interleaveVertices(geometry: GeometryData): Float32Array {
-	const vertCount = Math.floor(geometry.positions.length / 3);
-	const out = new Float32Array(vertCount * 8);
-	const pos = geometry.positions;
-	const nrm = geometry.normals;
-	const uvs = geometry.uvs;
+function packInterleaved(
+	positions: Float32Array,
+	normals: Float32Array,
+	uvs: Float32Array | undefined,
+	out: Float32Array,
+): Float32Array {
+	const vertCount = Math.floor(positions.length / 3);
 	for (let i = 0; i < vertCount; i++) {
 		const o = i * 8;
 		const p = i * 3;
-		out[o] = pos[p] ?? 0;
-		out[o + 1] = pos[p + 1] ?? 0;
-		out[o + 2] = pos[p + 2] ?? 0;
-		out[o + 3] = nrm[p] ?? 0;
-		out[o + 4] = nrm[p + 1] ?? 1;
-		out[o + 5] = nrm[p + 2] ?? 0;
+		out[o] = positions[p] ?? 0;
+		out[o + 1] = positions[p + 1] ?? 0;
+		out[o + 2] = positions[p + 2] ?? 0;
+		out[o + 3] = normals[p] ?? 0;
+		out[o + 4] = normals[p + 1] ?? 1;
+		out[o + 5] = normals[p + 2] ?? 0;
 		if (uvs) {
 			const u = i * 2;
 			out[o + 6] = uvs[u] ?? 0;
@@ -109,6 +132,11 @@ function interleaveVertices(geometry: GeometryData): Float32Array {
 		}
 	}
 	return out;
+}
+
+function interleaveVertices(geometry: GeometryData): Float32Array {
+	const vertCount = Math.floor(geometry.positions.length / 3);
+	return packInterleaved(geometry.positions, geometry.normals, geometry.uvs, new Float32Array(vertCount * 8));
 }
 
 export class Renderer implements Disposable {
@@ -119,6 +147,8 @@ export class Renderer implements Disposable {
 	private _shadowPipeline: GPUPipelineRef | null = null;
 	private readonly _pipelineCache = new Map<string, GPUPipelineRef>();
 	private readonly _instanceBuffers = new Map<Float32Array, GPUBufferRef>();
+	private readonly _deformedBuffers = new Map<SceneNode, DeformedBufferEntry>();
+	private _frameNumber = 0;
 	private _disposed = false;
 	private readonly _shadowMapSize: number;
 	private _shadowAtlasCols = 1;
@@ -311,6 +341,64 @@ export class Renderer implements Disposable {
 			this._instanceBuffers.set(instances, ref);
 		}
 		return ref;
+	}
+
+	private _updateDeformedMesh(node: SceneNode, attachment: MeshAttachment): DeformedBufferEntry | null {
+		const geom = attachment.geometry.value;
+		const hasSkin = attachment.skin !== undefined && attachment.skin.joints.length > 0 && geom.joints !== undefined && geom.weights !== undefined;
+		const hasMorph = geom.morphTargets !== undefined && geom.morphTargets.length > 0 && attachment.morphWeights !== undefined && attachment.morphWeights.length > 0;
+		if (!hasSkin && !hasMorph) return null;
+		const deform = _meshDeformer;
+		if (!deform) {
+			if (!_warnedNoDeformer) {
+				_warnedNoDeformer = true;
+				console.warn(
+					`ather3d: mesh "${node.name}" has a skin or morph weights, but mesh deformation is off, so it renders undeformed. ` +
+						"Call useMeshDeformation() from 'ather3d/animation' (AnimationMixer and the glTF loader do this for you).",
+				);
+			}
+			return null;
+		}
+
+		let entry = this._deformedBuffers.get(node);
+		const vertCount = Math.floor(geom.positions.length / 3);
+		if (!entry || entry.geometry !== geom) {
+			if (entry) this.backend.destroyBuffer(entry.vertexBuffer);
+			const interleaved = new Float32Array(vertCount * 8);
+			const vertexBuffer = this.backend.createBuffer({
+				label: `ather3d:deformed:${node.name || 'mesh'}`,
+				byteLength: interleaved.byteLength,
+				usage: 'vertex',
+			});
+			entry = {
+				geometry: geom,
+				vertexBuffer,
+				positions: new Float32Array(geom.positions.length),
+				normals: new Float32Array(geom.normals.length),
+				interleaved,
+				jointMatrices: new Float32Array(hasSkin ? attachment.skin!.joints.length * 16 : 0),
+				bounds: geom.bounds,
+				frame: this._frameNumber,
+			};
+			this._deformedBuffers.set(node, entry);
+		} else if (hasSkin && entry.jointMatrices.length < attachment.skin!.joints.length * 16) {
+			entry.jointMatrices = new Float32Array(attachment.skin!.joints.length * 16);
+		}
+
+		entry.frame = this._frameNumber;
+		deform(
+			geom,
+			attachment.morphWeights,
+			attachment.skin,
+			node.worldMatrix,
+			entry.positions,
+			entry.normals,
+			entry.jointMatrices,
+		);
+		entry.bounds = computeAABBFromPositions(entry.positions);
+		packInterleaved(entry.positions, entry.normals, geom.uvs, entry.interleaved);
+		this.backend.writeBuffer(entry.vertexBuffer, entry.interleaved, 0);
+		return entry;
 	}
 
 	render(scene: SceneGraph, cameraNode: SceneNode, aspect: number): FrameStats {
@@ -532,6 +620,19 @@ export class Renderer implements Disposable {
 		fu[FRAME_LAYOUT.shadowParams + 2] = tilePasses.length;
 		fu[FRAME_LAYOUT.shadowParams + 3] = 0;
 
+		// Deform skinned / morphed meshes once, before the shadow and main passes.
+		const frame = ++this._frameNumber;
+		for (let i = 0; i < meshes.length; i++) this._updateDeformedMesh(meshes[i]!.node, meshes[i]!.attachment);
+		// Free the vertex buffers of deformed meshes that left the scene, were hidden or stopped deforming.
+		if (this._deformedBuffers.size > 0) {
+			for (const [node, d] of this._deformedBuffers) {
+				if (d.frame === frame) continue;
+				this.backend.destroyBuffer(d.vertexBuffer);
+				this._deformedBuffers.delete(node);
+			}
+		}
+		const deformed = this._deformedBuffers;
+
 		let shadowDrawCalls = 0;
 		const hasShadowLight = tilePasses.length > 0;
 		if (hasShadowLight && this._shadowPipeline !== null) {
@@ -560,8 +661,9 @@ export class Renderer implements Disposable {
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
 					const uploaded = _uploadedGeometries.get(geom);
 					if (uploaded) {
+						const vBuf = deformed.get(entry.node)?.vertexBuffer ?? uploaded.vertexBuffer;
 						const instBuf = entry.attachment.instances ? this._getOrCreateInstanceBuffer(entry.attachment.instances) : null;
-						this.backend.bindGeometry(uploaded.vertexBuffer, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+						this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
 					}
 					this.backend.drawIndexed(geom.indices.length, instanceCount);
 					shadowDrawCalls += 1;
@@ -591,8 +693,9 @@ export class Renderer implements Disposable {
 			const instances = entry.attachment.instances;
 			const instanceCount = instanceCountOf(entry.attachment);
 			if (instanceCount === 0) continue;
-			if (instances) instancedBoundsAABB(this._worldAABB, geom.bounds, entry.node.worldMatrix, instances);
-			else transformAABB(this._worldAABB, geom.bounds, entry.node.worldMatrix);
+			const localBounds = deformed.get(entry.node)?.bounds ?? geom.bounds;
+			if (instances) instancedBoundsAABB(this._worldAABB, localBounds, entry.node.worldMatrix, instances);
+			else transformAABB(this._worldAABB, localBounds, entry.node.worldMatrix);
 			if (!this._frustum.intersectsAABB(this._worldAABB)) {
 				culledNodes += 1;
 				continue;
@@ -677,8 +780,9 @@ export class Renderer implements Disposable {
 				const geom = item.attachment.geometry.value;
 				const uploaded = _uploadedGeometries.get(geom);
 				if (uploaded) {
+					const vBuf = deformed.get(item.node)?.vertexBuffer ?? uploaded.vertexBuffer;
 					const instBuf = item.attachment.instances ? this._getOrCreateInstanceBuffer(item.attachment.instances) : null;
-					this.backend.bindGeometry(uploaded.vertexBuffer, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
 				}
 				this.backend.drawIndexed(geom.indices.length, item.instanceCount);
 				drawCalls += 1;
@@ -707,8 +811,10 @@ export class Renderer implements Disposable {
 		if (this._shadowPipeline) this.backend.destroyPipeline(this._shadowPipeline);
 		for (const p of this._pipelineCache.values()) this.backend.destroyPipeline(p);
 		for (const b of this._instanceBuffers.values()) this.backend.destroyBuffer(b);
+		for (const d of this._deformedBuffers.values()) this.backend.destroyBuffer(d.vertexBuffer);
 		this._pipelineCache.clear();
 		this._instanceBuffers.clear();
+		this._deformedBuffers.clear();
 		this._shadowMap = null;
 		this._shadowPipeline = null;
 		this.backend.dispose();

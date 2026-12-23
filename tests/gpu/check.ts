@@ -2,8 +2,9 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, lambertMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type NodeAttachment, type ResourceHandle } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type NodeAttachment, type ResourceHandle } from '../../src/core/index.ts';
 import { WebGL2Backend, WebGPUBackend, type GraphicsBackend } from '../../src/hal/index.ts';
+import { useMeshDeformation } from '../../src/animation/index.ts';
 import { quatFromAxisAngle } from '../../src/math/index.ts';
 import { Renderer, createBoxGeometry, registerMaterial, uploadGeometry, type ShadowType } from '../../src/renderer/index.ts';
 import {
@@ -16,6 +17,7 @@ type Backend = 'webgpu' | 'webgl2';
 type Vec3 = [number, number, number];
 type Box = ReturnType<typeof uploadGeometry>;
 type MatFn = (m: MaterialData) => ResourceHandle<MaterialData>;
+type UploadFn = (name: string, geometry: GeometryData) => Box;
 type AddFn = (name: string, attachment: NodeAttachment, position?: Vec3) => void;
 /** Luminance (0–255) at normalized screen coordinates. */
 type Probe = (x: number, y: number) => number;
@@ -82,7 +84,7 @@ async function compileCheck(device: GPUDevice): Promise<void> {
 	report.compiledVariants = graphs.length + 1;
 }
 
-async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn, mat: MatFn, box: Box) => void, shadowType?: ShadowType): Promise<Probe> {
+async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn) => void, shadowType?: ShadowType): Promise<Probe> {
 	const canvas = document.createElement('canvas');
 	canvas.width = canvas.height = SIZE;
 	document.body.appendChild(canvas);
@@ -104,7 +106,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 	const scene = new SceneGraph();
 	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
 	const mat: MatFn = (m) => registerMaterial(scene, 'M', m);
-	build(scene, (name, attachment, position) => scene.add(new SceneNode({ name, attachment, ...(position ? { position } : {}) })), mat, box);
+	build(scene, (name, attachment, position) => scene.add(new SceneNode({ name, attachment, ...(position ? { position } : {}) })), mat, box, (name, g) => uploadGeometry(scene, renderer, name, g));
 	const cam = new SceneNode({
 		name: 'Camera',
 		position: [0, 14, 0],
@@ -172,7 +174,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 		errors.push(`${kind}: ${name} failed: ${JSON.stringify(detail)}`);
 		report.maps[`${kind}/${scene}`] ??= asciiMap(p);
 	};
-	const render = async (name: string, build: (scene: SceneGraph, add: AddFn, mat: MatFn, box: Box) => void, shadowType?: ShadowType): Promise<void> => {
+	const render = async (name: string, build: (scene: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn) => void, shadowType?: ShadowType): Promise<void> => {
 		scene = name;
 		p = await renderScene(kind, build, shadowType);
 	};
@@ -239,6 +241,29 @@ async function lightChecks(kind: Backend): Promise<void> {
 	expect('atlas: point shadow', Math.abs(at(-4, -2) - sunOnly) < 12 && at(-4, -6) - at(-4, -2) > 30, { shadowed: at(-4, -2), lit: at(-4, -6), sunOnly });
 	expect('atlas: spot shadow', Math.abs(at(3, 3) - sunOnly) < 12 && at(3, 1.9) - at(3, 3) > 30, { shadowed: at(3, 3), lit: at(3, 1.9), sunOnly });
 	expect('atlas: directional shadow', at(4, -6) < sunOnly * 0.6, { shadowed: at(4, -6), lit: sunOnly });
+
+	// Deformation: a morph target and a one-joint skin each move a box 4 units along +X on the CPU.
+	// The box must be drawn (and shadowed) where it ended up, not where its geometry started.
+	useMeshDeformation();
+	for (const mode of ['morph', 'skin'] as const) {
+		await render(`${mode} deformation`, (s, add, mat, _box, upload) => {
+			floor(s, mat, upload('Floor', createBoxGeometry(1)));
+			const g = createBoxGeometry(1.5);
+			const n = g.positions.length / 3;
+			const geometry: GeometryData =
+				mode === 'morph'
+					? { ...g, morphTargets: [{ positions: new Float32Array(n * 3).map((_, i) => (i % 3 === 0 ? 4 : 0)) }] }
+					: { ...g, joints: new Uint16Array(n * 4), weights: new Float32Array(n * 4).map((_, i) => (i % 4 === 0 ? 1 : 0)) };
+			const joint = new SceneNode({ name: 'Joint', position: [4, 1, 0] });
+			s.add(joint);
+			const deform = mode === 'morph' ? { morphWeights: new Float32Array([1]) } : { skin: { joints: [joint] } };
+			s.add(new SceneNode({ name: 'Deformed', position: [0, 1, 0], attachment: { kind: 'mesh', geometry: upload('Deform', geometry), material: mat(unlitMaterial({ baseColor: [1, 1, 1, 1] })), castShadow: true, receiveShadow: false, ...deform } }));
+			// A light straight above the origin: the moved box throws a thin shadow just beyond it, at x ≈ 5.8.
+			add('Spot', { kind: 'spot-light', color: [1, 1, 1], intensity: 60, castShadow: true, angle: 1.2, target: [0, 0, 0], shadow: { intensity: 1 } }, [0, 9, 0.001]);
+		});
+		expect(`${mode}: drawn at the deformed position`, at(4, 0) > 200 && at(0, 0) < 200, { moved: at(4, 0), original: at(0, 0) });
+		expect(`${mode}: shadow follows the deformed mesh`, at(5.8, 0) < at(-5.8, 0) * 0.5 && at(-5.8, 0) > 30, { shadowed: at(5.8, 0), mirrored: at(-5.8, 0) });
+	}
 
 	await render('hemisphere sky', (s, add, mat, box) => {
 		floor(s, mat, box);

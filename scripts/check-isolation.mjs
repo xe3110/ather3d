@@ -80,6 +80,10 @@ ok.push(`core example bundle: ${(cube.length / 1024).toFixed(1)} KiB, devtools m
 const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + mat.u_emissive'].filter((m) => cube.includes(m));
 if (unusedModelMarkers.length) errors.push(`PBR-only example bundle contains unused shading models: ${unusedModelMarkers.join(', ')}`);
 else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, physical) tree-shaken out');
+// Animation and CPU mesh deformation must tree-shake out of an app that never animates.
+const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong'].filter((m) => cube.includes(m));
+if (animationMarkers.length) errors.push(`PBR-only example bundle contains animation / deformation code: ${animationMarkers.join(', ')}`);
+else ok.push('PBR-only example bundle: animation and mesh deformation tree-shaken out');
 
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });

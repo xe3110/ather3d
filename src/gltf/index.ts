@@ -9,12 +9,15 @@ import {
 	SceneNode,
 	type GeometryData,
 	type MaterialData,
+	type MorphTarget,
 	type ResourceHandle,
 	type SceneGraph,
+	type SkeletonData,
 	type TextureData,
 	type TextureFilter,
 	type TextureWrap,
 } from '../core/index.ts';
+import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type TrackPath } from '../animation/index.ts';
 import { registerMaterial, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
@@ -45,6 +48,8 @@ export interface LoadedGLTFScene extends Disposable {
 	readonly geometries: readonly ResourceHandle<GeometryData>[];
 	readonly materials: readonly ResourceHandle<MaterialData>[];
 	readonly textures: readonly ResourceHandle<TextureData>[];
+	readonly skins: readonly SkeletonData[];
+	readonly animations: readonly AnimationClip[];
 	dispose(): void;
 }
 
@@ -118,6 +123,11 @@ interface GLTFAccessor {
 	readonly normalized?: boolean;
 	readonly count: number;
 	readonly type: 'SCALAR' | 'VEC2' | 'VEC3' | 'VEC4' | 'MAT4';
+	readonly sparse?: {
+		readonly count: number;
+		readonly indices: { readonly bufferView: number; readonly byteOffset?: number; readonly componentType: number };
+		readonly values: { readonly bufferView: number; readonly byteOffset?: number };
+	};
 }
 
 interface GLTFSampler {
@@ -158,21 +168,52 @@ interface GLTFPrimitive {
 	readonly indices?: number;
 	readonly material?: number;
 	readonly mode?: number;
+	readonly targets?: readonly Record<string, number>[];
 }
 
 interface GLTFMesh {
 	readonly name?: string;
 	readonly primitives: readonly GLTFPrimitive[];
+	readonly weights?: readonly number[];
 }
 
 interface GLTFNode {
 	readonly name?: string;
 	readonly mesh?: number;
+	readonly skin?: number;
+	readonly weights?: readonly number[];
 	readonly children?: readonly number[];
 	readonly translation?: [number, number, number];
 	readonly rotation?: [number, number, number, number];
 	readonly scale?: [number, number, number];
 	readonly matrix?: readonly number[];
+}
+
+interface GLTFSkin {
+	readonly name?: string;
+	readonly inverseBindMatrices?: number;
+	readonly skeleton?: number;
+	readonly joints: readonly number[];
+}
+
+interface GLTFAnimationSampler {
+	readonly input: number;
+	readonly output: number;
+	readonly interpolation?: InterpolationMode;
+}
+
+interface GLTFAnimationChannel {
+	readonly sampler: number;
+	readonly target: {
+		readonly node?: number;
+		readonly path: string;
+	};
+}
+
+interface GLTFAnimation {
+	readonly name?: string;
+	readonly channels: readonly GLTFAnimationChannel[];
+	readonly samplers: readonly GLTFAnimationSampler[];
 }
 
 interface GLTFDocument {
@@ -186,6 +227,8 @@ interface GLTFDocument {
 	readonly samplers?: readonly GLTFSampler[];
 	readonly accessors?: readonly GLTFAccessor[];
 	readonly bufferViews?: readonly GLTFBufferView[];
+	readonly skins?: readonly GLTFSkin[];
+	readonly animations?: readonly GLTFAnimation[];
 }
 
 const TYPE_COMPONENTS: Record<GLTFAccessor['type'], number> = {
@@ -239,30 +282,73 @@ function readComponent(view: DataView, byteOffset: number, componentType: number
 	}
 }
 
-function readAccessorAsFloat32(doc: GLTFDocument, buffers: readonly Uint8Array[], index: number): Float32Array {
-	const acc = doc.accessors?.[index];
-	if (!acc) throw new Error(`ather3d/gltf: missing accessor ${index}`);
-	const comps = TYPE_COMPONENTS[acc.type];
-	const out = new Float32Array(acc.count * comps);
-	if (acc.bufferView === undefined) return out;
-	const bv = doc.bufferViews?.[acc.bufferView];
-	if (!bv) throw new Error(`ather3d/gltf: missing bufferView ${acc.bufferView}`);
+function bufferViewData(
+	doc: GLTFDocument,
+	buffers: readonly Uint8Array[],
+	viewIndex: number,
+	byteOffset: number,
+): { readonly dv: DataView; readonly byteStride: number | undefined } {
+	const bv = doc.bufferViews?.[viewIndex];
+	if (!bv) throw new Error(`ather3d/gltf: missing bufferView ${viewIndex}`);
 	const buf = buffers[bv.buffer];
 	if (!buf) throw new Error(`ather3d/gltf: missing binary buffer ${bv.buffer}`);
+	const start = (bv.byteOffset ?? 0) + byteOffset;
+	return { dv: new DataView(buf.buffer, buf.byteOffset + start, Math.max(0, buf.byteLength - start)), byteStride: bv.byteStride };
+}
 
+/**
+ * Reads an accessor into `out`: the dense data (or zeros when it has no bufferView), then any
+ * sparse substitutions on top. Exporters often store morph targets as sparse accessors.
+ */
+function readAccessorInto(
+	doc: GLTFDocument,
+	buffers: readonly Uint8Array[],
+	acc: GLTFAccessor,
+	out: Float32Array | Uint16Array | Uint32Array,
+	normalized: boolean,
+): void {
+	const comps = TYPE_COMPONENTS[acc.type];
 	const elemSize = componentByteSize(acc.componentType);
-	const stride = bv.byteStride ?? comps * elemSize;
-	const baseOffset = buf.byteOffset + (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
-	const dv = new DataView(buf.buffer, baseOffset, Math.max(0, buf.byteLength - (bv.byteOffset ?? 0) - (acc.byteOffset ?? 0)));
-	const norm = acc.normalized === true;
-
-	for (let i = 0; i < acc.count; i++) {
-		const row = i * stride;
-		const dst = i * comps;
-		for (let c = 0; c < comps; c++) {
-			out[dst + c] = readComponent(dv, row + c * elemSize, acc.componentType, norm);
+	if (acc.bufferView !== undefined) {
+		const { dv, byteStride } = bufferViewData(doc, buffers, acc.bufferView, acc.byteOffset ?? 0);
+		const stride = byteStride ?? comps * elemSize;
+		for (let i = 0; i < acc.count; i++) {
+			const row = i * stride;
+			const dst = i * comps;
+			for (let c = 0; c < comps; c++) out[dst + c] = readComponent(dv, row + c * elemSize, acc.componentType, normalized);
 		}
 	}
+	const sparse = acc.sparse;
+	if (sparse && sparse.count > 0) {
+		const idx = bufferViewData(doc, buffers, sparse.indices.bufferView, sparse.indices.byteOffset ?? 0).dv;
+		const idxSize = componentByteSize(sparse.indices.componentType);
+		const vals = bufferViewData(doc, buffers, sparse.values.bufferView, sparse.values.byteOffset ?? 0).dv;
+		for (let k = 0; k < sparse.count; k++) {
+			const target = readComponent(idx, k * idxSize, sparse.indices.componentType, false);
+			if (target >= acc.count) throw new Error(`ather3d/gltf: sparse index ${target} is out of range for an accessor of ${acc.count} elements`);
+			for (let c = 0; c < comps; c++) out[target * comps + c] = readComponent(vals, (k * comps + c) * elemSize, acc.componentType, normalized);
+		}
+	}
+}
+
+function readAccessorAsFloat32(
+	doc: GLTFDocument,
+	buffers: readonly Uint8Array[],
+	index: number,
+	forceNormalized = false,
+): Float32Array {
+	const acc = doc.accessors?.[index];
+	if (!acc) throw new Error(`ather3d/gltf: missing accessor ${index}`);
+	const out = new Float32Array(acc.count * TYPE_COMPONENTS[acc.type]);
+	readAccessorInto(doc, buffers, acc, out, acc.normalized === true || (forceNormalized && acc.componentType !== 5126));
+	return out;
+}
+
+function readAccessorAsUint16(doc: GLTFDocument, buffers: readonly Uint8Array[], index: number): Uint16Array {
+	const acc = doc.accessors?.[index];
+	if (!acc) throw new Error(`ather3d/gltf: missing accessor ${index}`);
+	const out = new Uint16Array(acc.count * TYPE_COMPONENTS[acc.type]);
+	readAccessorInto(doc, buffers, acc, out, false);
 	return out;
 }
 
@@ -271,20 +357,7 @@ function readAccessorAsIndices(doc: GLTFDocument, buffers: readonly Uint8Array[]
 	if (!acc) throw new Error(`ather3d/gltf: missing index accessor ${index}`);
 	const use32 = acc.componentType === 5125 || acc.count > 65535;
 	const out = use32 ? new Uint32Array(acc.count) : new Uint16Array(acc.count);
-	if (acc.bufferView === undefined) return out;
-	const bv = doc.bufferViews?.[acc.bufferView];
-	if (!bv) throw new Error(`ather3d/gltf: missing bufferView ${acc.bufferView}`);
-	const buf = buffers[bv.buffer];
-	if (!buf) throw new Error(`ather3d/gltf: missing binary buffer ${bv.buffer}`);
-
-	const elemSize = componentByteSize(acc.componentType);
-	const stride = bv.byteStride ?? elemSize;
-	const baseOffset = buf.byteOffset + (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
-	const dv = new DataView(buf.buffer, baseOffset, Math.max(0, buf.byteLength - (bv.byteOffset ?? 0) - (acc.byteOffset ?? 0)));
-
-	for (let i = 0; i < acc.count; i++) {
-		out[i] = readComponent(dv, i * stride, acc.componentType, false);
-	}
+	readAccessorInto(doc, buffers, acc, out, false);
 	return out;
 }
 
@@ -616,6 +689,21 @@ export async function loadGLTF(
 					prim.attributes['TEXCOORD_0'] !== undefined
 						? readAccessorAsFloat32(doc, buffers, prim.attributes['TEXCOORD_0']!)
 						: undefined;
+				const joints =
+					prim.attributes['JOINTS_0'] !== undefined
+						? readAccessorAsUint16(doc, buffers, prim.attributes['JOINTS_0']!)
+						: undefined;
+				const weights =
+					prim.attributes['WEIGHTS_0'] !== undefined
+						? readAccessorAsFloat32(doc, buffers, prim.attributes['WEIGHTS_0']!, true)
+						: undefined;
+				let morphTargets: MorphTarget[] | undefined;
+				if (prim.targets && prim.targets.length > 0) {
+					morphTargets = prim.targets.map((t) => ({
+						...(t['POSITION'] !== undefined ? { positions: readAccessorAsFloat32(doc, buffers, t['POSITION']!) } : {}),
+						...(t['NORMAL'] !== undefined ? { normals: readAccessorAsFloat32(doc, buffers, t['NORMAL']!) } : {}),
+					}));
+				}
 
 				const geomData: GeometryData = {
 					positions,
@@ -623,6 +711,9 @@ export async function loadGLTF(
 					...(uvs !== undefined ? { uvs } : {}),
 					indices,
 					bounds: computeAABBFromPositions(positions),
+					...(joints !== undefined ? { joints } : {}),
+					...(weights !== undefined ? { weights } : {}),
+					...(morphTargets !== undefined ? { morphTargets } : {}),
 				};
 				const gHandle = uploadGeometry(scene, renderer, `${meshDef.name ?? `gltf:mesh:${mi}`}:p${pi}`, geomData);
 				geometries.push(gHandle);
@@ -632,11 +723,11 @@ export async function loadGLTF(
 			meshPrimitives.set(mi, list);
 		}
 
-		// 4. Reconstruct node hierarchy
+		// 4. Reconstruct all nodes in two passes so skins and animations can resolve any node index
 		const gltfNodes = doc.nodes ?? [];
-		const buildNode = (nodeIdx: number): SceneNode => {
-			const nDef = gltfNodes[nodeIdx];
-			if (!nDef) return new SceneNode({ name: `gltf:node:${nodeIdx}` });
+		const nodeByIndex = new Map<number, SceneNode>();
+		for (let ni = 0; ni < gltfNodes.length; ni++) {
+			const nDef = gltfNodes[ni]!;
 			const pos: Vec3 = [0, 0, 0];
 			const quat: Quat = [0, 0, 0, 1];
 			const scale: Vec3 = [1, 1, 1];
@@ -649,28 +740,71 @@ export async function loadGLTF(
 				if (nDef.rotation) { quat[0] = nDef.rotation[0]; quat[1] = nDef.rotation[1]; quat[2] = nDef.rotation[2]; quat[3] = nDef.rotation[3]; }
 				if (nDef.scale) { scale[0] = nDef.scale[0]; scale[1] = nDef.scale[1]; scale[2] = nDef.scale[2]; }
 			}
-
-			const node = new SceneNode({
-				name: nDef.name ?? `gltf:node:${nodeIdx}`,
+			nodeByIndex.set(ni, new SceneNode({
+				name: nDef.name ?? `gltf:node:${ni}`,
 				position: pos,
 				quaternion: quat,
 				scale,
-			});
+			}));
+		}
 
+		if ((doc.skins?.length ?? 0) > 0 || gltfMeshes.some((m) => m.primitives.some((p) => (p.targets?.length ?? 0) > 0))) useMeshDeformation();
+
+		// 5. Build skins
+		const skins: SkeletonData[] = [];
+		for (const sDef of doc.skins ?? []) {
+			// JOINTS_0 values index this list by position, so a missing joint must fail loudly rather than shift the rest.
+			const joints = sDef.joints.map((ji) => {
+				const joint = nodeByIndex.get(ji);
+				if (!joint) throw new Error(`ather3d/gltf: skin "${sDef.name ?? skins.length}" references missing joint node ${ji}`);
+				return joint;
+			});
+			const inverseBindMatrices =
+				sDef.inverseBindMatrices !== undefined
+					? readAccessorAsFloat32(doc, buffers, sDef.inverseBindMatrices)
+					: undefined;
+			const skeletonRoot = sDef.skeleton !== undefined ? nodeByIndex.get(sDef.skeleton) : undefined;
+			skins.push({
+				joints,
+				...(inverseBindMatrices !== undefined ? { inverseBindMatrices } : {}),
+				...(skeletonRoot !== undefined ? { skeletonRoot } : {}),
+			});
+		}
+
+		// Wire node children, meshes, skins, and initial morph weights
+		for (let ni = 0; ni < gltfNodes.length; ni++) {
+			const nDef = gltfNodes[ni]!;
+			const node = nodeByIndex.get(ni)!;
 			if (nDef.mesh !== undefined) {
+				const meshDef = gltfMeshes[nDef.mesh];
 				const prims = meshPrimitives.get(nDef.mesh) ?? [];
+				const skin = nDef.skin !== undefined ? skins[nDef.skin] : undefined;
+				const defaultWeights = nDef.weights ?? meshDef?.weights;
+				const makeWeights = (g: GeometryData): Float32Array | undefined => {
+					const count = g.morphTargets?.length ?? 0;
+					if (count === 0) return undefined;
+					const arr = new Float32Array(count);
+					if (defaultWeights) {
+						for (let wi = 0; wi < Math.min(count, defaultWeights.length); wi++) arr[wi] = defaultWeights[wi]!;
+					}
+					return arr;
+				};
 				if (prims.length === 1) {
 					const p0 = prims[0]!;
+					const morphWeights = makeWeights(p0.geometry.value);
 					node.attach({
 						kind: 'mesh',
 						geometry: p0.geometry,
 						material: p0.material,
 						castShadow,
 						receiveShadow,
+						...(skin !== undefined ? { skin } : {}),
+						...(morphWeights !== undefined ? { morphWeights } : {}),
 					});
 				} else {
 					for (let pi = 0; pi < prims.length; pi++) {
 						const p = prims[pi]!;
+						const morphWeights = makeWeights(p.geometry.value);
 						node.add(new SceneNode({
 							name: `${node.name}:prim${pi}`,
 							attachment: {
@@ -679,24 +813,52 @@ export async function loadGLTF(
 								material: p.material,
 								castShadow,
 								receiveShadow,
+								...(skin !== undefined ? { skin } : {}),
+								...(morphWeights !== undefined ? { morphWeights } : {}),
 							},
 						}));
 					}
 				}
 			}
-
 			if (nDef.children) {
 				for (let ci = 0; ci < nDef.children.length; ci++) {
-					node.add(buildNode(nDef.children[ci]!));
+					const child = nodeByIndex.get(nDef.children[ci]!);
+					if (child) node.add(child);
 				}
 			}
-			return node;
-		};
+		}
+
+		// 6. Build animation clips
+		const animations: AnimationClip[] = [];
+		const VALID_PATHS = new Set<TrackPath>(['translation', 'rotation', 'scale', 'weights']);
+		for (let ai = 0; ai < (doc.animations ?? []).length; ai++) {
+			const aDef = doc.animations![ai]!;
+			const tracks: KeyframeTrack[] = [];
+			let duration = 0;
+			for (const ch of aDef.channels) {
+				if (ch.target.node === undefined) continue;
+				if (!VALID_PATHS.has(ch.target.path as TrackPath)) continue;
+				const target = nodeByIndex.get(ch.target.node);
+				const sampler = aDef.samplers[ch.sampler];
+				if (!target || !sampler) continue;
+				const path = ch.target.path as TrackPath;
+				const times = readAccessorAsFloat32(doc, buffers, sampler.input);
+				const values = readAccessorAsFloat32(doc, buffers, sampler.output, path === 'rotation' || path === 'weights');
+				const interpolation: InterpolationMode = sampler.interpolation ?? 'LINEAR';
+				if (times.length > 0) {
+					const end = times[times.length - 1]!;
+					if (end > duration) duration = end;
+				}
+				tracks.push({ target, path, times, values, interpolation });
+			}
+			animations.push({ name: aDef.name ?? `gltf:anim:${ai}`, duration, tracks });
+		}
 
 		const defaultSceneIdx = doc.scene ?? 0;
 		const rootIndices = doc.scenes?.[defaultSceneIdx]?.nodes ?? (gltfNodes.length > 0 ? [0] : []);
 		for (let i = 0; i < rootIndices.length; i++) {
-			root.add(buildNode(rootIndices[i]!));
+			const child = nodeByIndex.get(rootIndices[i]!);
+			if (child) root.add(child);
 		}
 
 		scene.add(root);
@@ -713,6 +875,8 @@ export async function loadGLTF(
 			geometries,
 			materials,
 			textures,
+			skins,
+			animations,
 			dispose,
 			[DISPOSE_SYMBOL](): void {
 				dispose();

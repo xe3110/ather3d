@@ -9,7 +9,7 @@
 
 `ather3d` distills every lesson from our `three@0.188.0` (`r188`) engineering audit into a clean-slate engine built for the next 5–10 years of web graphics:
 
-1. **Zero Runtime Dependencies & Pure ES Subpaths (`"sideEffects": false`):** Every subsystem is an independently tree-shakeable entry point (`15.93 KB` gzipped for a shadowed PBR cube with `OrbitController` + `using` disposal + dual WGSL/GLSL compiler).
+1. **Zero Runtime Dependencies & Pure ES Subpaths (`"sideEffects": false`):** Every subsystem is an independently tree-shakeable entry point (`16.53 KB` gzipped for a shadowed PBR cube with `OrbitController` + `using` disposal + dual WGSL/GLSL compiler).
 2. **Explicit Backend HAL (`webgpu` / `webgl2` / `headless`):** No silent `ShaderMaterial` breakage or hidden fallback divergence. All backends implement the exact `GraphicsBackend` contract and retain lightweight creation descriptors. After a loss, `WebGPUBackend` acquires a fresh `GPUDevice` and `WebGL2Backend` waits for `webglcontextrestored`; both then replay every buffer, texture, shader and pipeline automatically.
 3. **Deterministic GPU Memory Safety:** Every buffer/texture/material is wrapped in a reference-counted `ResourceHandle<T>` implementing TC39 Explicit Resource Management (`Symbol.dispose` / `using`) plus opt-in `FinalizationRegistry` leak warnings and byte-budget tracking.
 4. **Dirty-Epoch Scene Graph ($O(\text{dirty})$) & 64-Bit Layers:** Mutations bubble `_dirtySubtree` upward so clean subtrees are skipped in $O(1)$, and `bigint` layer masks eliminate Three.js's silent 32-bit wraparound at bit 32.
@@ -220,8 +220,8 @@ _`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after th
 
 | Metric | Three.js `r188` (`WebGLRenderer` / `WebGPURenderer`) | `ather3d` `0.2.0` | Advantage |
 | --- | ---: | ---: | --- |
-| Minimal Shadowed PBR Cube (Minified) | `522.53 KB` / `800.54 KB` | **`49.76 KB`** | **10.5× / 16.1× smaller** |
-| Minimal Shadowed PBR Cube (Gzip lvl 9) | `125.61 KB` / `215.06 KB` | **`15.93 KB`** | **7.9× / 13.5× smaller** |
+| Minimal Shadowed PBR Cube (Minified) | `522.53 KB` / `800.54 KB` | **`51.75 KB`** | **10.1× / 15.5× smaller** |
+| Minimal Shadowed PBR Cube (Gzip lvl 9) | `125.61 KB` / `215.06 KB` | **`16.53 KB`** | **7.6× / 13.0× smaller** |
 | Minimal Shadowed PBR Cube (Brotli) | `102.50 KB` / `173.65 KB` | **`10.30 KB`** | **10.0× / 16.9× smaller** |
 | 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.2–1.4) | **`~1.0 µs`** (0.8–1.0) | **1.1–1.7× faster**, 0 nearest-hit mismatches |
 | BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~61 ms` (60–66) | **`~46 ms`** (45–48) | **~1.3× faster** |
@@ -230,7 +230,7 @@ _`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after th
 | GPU Memory Leaks on Scope Exit | Manual `.dispose()` required | **`0` bytes** (`using` + ref-count) | Deterministic |
 | Device-Loss Recovery | WebGL only (WebGPU manual) | **Automatic on both GPU backends** (descriptor replay) | Unified HAL |
 
-*(Note: `three-mesh-bvh` is the fair raycasting baseline, since production Three.js apps use it; the brute-force row shows Three.js's default. `updateMatrixWorld()` visits every node by design. Bundle sizes compare the same scene, not the same feature set: ather3d does less than Three.js (see "Not supported yet" in the README). The cube bundle grew from `8.39 KB` to `11.54 KB` gzipped mostly because the renderer and shader compiler gained per-object uniforms, texture support and more shader permutations, then to `12.98 KB` when the Unlit, Lambert, Phong, Toon, Physical and custom shading models were added. Each model's shader code is tree-shaken out unless the app creates that kind of material; the growth is the shared 128-byte material uniform block, the custom-graph expression ops and uniform validation. Multiple lights (directional, point, spot, ambient, hemisphere) and selectable shadow filtering then brought it to `14.94 KB`, and the shadow atlas with point-light (cube-face) shadows and several shadow-casting lights per frame to `15.93 KB`. Clustered Forward+ lighting is still planned for v0.5, with a `< 45 KB` gzipped target.)*
+*(Note: `three-mesh-bvh` is the fair raycasting baseline, since production Three.js apps use it; the brute-force row shows Three.js's default. `updateMatrixWorld()` visits every node by design. Bundle sizes compare the same scene, not the same feature set: ather3d does less than Three.js (see "Not supported yet" in the README). The cube bundle grew from `8.39 KB` to `11.54 KB` gzipped mostly because the renderer and shader compiler gained per-object uniforms, texture support and more shader permutations, then to `12.98 KB` when the Unlit, Lambert, Phong, Toon, Physical and custom shading models were added. Each model's shader code is tree-shaken out unless the app creates that kind of material; the growth is the shared 128-byte material uniform block, the custom-graph expression ops and uniform validation. Multiple lights (directional, point, spot, ambient, hemisphere) and selectable shadow filtering then brought it to `14.94 KB`, and the shadow atlas with point-light (cube-face) shadows and several shadow-casting lights per frame to `15.93 KB`. Support for skinned and morphed meshes brought it to `16.53 KB`; that growth is the renderer's per-mesh dynamic vertex buffers, since the animation module and the CPU deformer are tree-shaken out unless the app animates. Clustered Forward+ lighting is still planned for v0.5, with a `< 45 KB` gzipped target.)*
 
 ---
 

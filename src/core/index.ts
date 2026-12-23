@@ -172,12 +172,24 @@ export interface TextureData {
 	readonly generateMipmaps?: boolean;
 }
 
+/** Vertex delta for a single morph target (blend shape). */
+export interface MorphTarget {
+	readonly positions?: Float32Array;
+	readonly normals?: Float32Array;
+}
+
 export interface GeometryData {
 	readonly positions: Float32Array;
 	readonly normals: Float32Array;
 	readonly uvs?: Float32Array;
 	readonly indices: Uint16Array | Uint32Array;
 	readonly bounds: AABB;
+	/** Per-vertex joint indices (`JOINTS_0`, 4 `uint16` indices per vertex) for skinned meshes. */
+	readonly joints?: Uint16Array;
+	/** Per-vertex joint weights (`WEIGHTS_0`, 4 `float32` weights per vertex) for skinned meshes. */
+	readonly weights?: Float32Array;
+	/** Morph target (blend shape) position/normal deltas. */
+	readonly morphTargets?: readonly MorphTarget[];
 }
 
 export interface MaterialData {
@@ -377,6 +389,14 @@ export function customMaterial(
 	};
 }
 
+/** Skeleton binding a skinned mesh to its joint `SceneNode`s and inverse bind matrices. */
+export interface SkeletonData {
+	readonly joints: readonly SceneNode[];
+	/** Packed column-major `mat4` per joint (16 floats each). Identity matrices are used if omitted. */
+	readonly inverseBindMatrices?: Float32Array;
+	readonly skeletonRoot?: SceneNode;
+}
+
 export interface MeshAttachment {
 	readonly kind: 'mesh';
 	readonly geometry: ResourceHandle<GeometryData>;
@@ -388,6 +408,10 @@ export interface MeshAttachment {
 	 * One draw call renders every instance (`drawIndexed(indexCount, instanceCount)`).
 	 */
 	readonly instances?: Float32Array;
+	/** Optional skeleton for skinned mesh deformation (linear blend skinning). */
+	readonly skin?: SkeletonData;
+	/** Optional mutable morph target weights (one float per target in `geometry.morphTargets`). */
+	readonly morphWeights?: Float32Array;
 }
 
 /** Shadow-map settings for a shadow-casting directional or spot light. */

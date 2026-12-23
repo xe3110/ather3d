@@ -4,13 +4,13 @@
 
 **[Live demo](https://xe3110.github.io/ather3d/)**: WebGPU in your browser, with a one-click switch to WebGL 2.
 
-A strictly typed, tree-shakeable 3D engine for the web, written in TypeScript and designed for WebGPU first. It has **zero runtime dependencies**, and a shadowed PBR cube bundles to **49.8 KB minified, 15.9 KB gzipped**. Shading models you never create are left out of your bundle.
+A strictly typed, tree-shakeable 3D engine for the web, written in TypeScript and designed for WebGPU first. It has **zero runtime dependencies**, and a shadowed PBR cube bundles to **51.8 KB minified, 16.5 KB gzipped**. Shading models you never create are left out of your bundle.
 
 ```bash
 npm install ather3d
 ```
 
-> **Status: early `0.x` engine.** It renders in the browser with WebGPU or WebGL 2: seven material models, five kinds of light with shadows, textures with mipmaps, instancing, and automatic recovery from GPU device or context loss. It also loads glTF 2.0 scenes (`.glb` and `.gltf`). A headless backend runs the same renderer in Node for tests, SSR and tooling. The API may still change between `0.x` releases.
+> **Status: early `0.x` engine.** It renders in the browser with WebGPU or WebGL 2: seven material models, five kinds of light with shadows, skinned and morphed meshes with keyframe animation, textures with mipmaps, instancing, and automatic recovery from GPU device or context loss. It also loads glTF 2.0 scenes (`.glb` and `.gltf`). A headless backend runs the same renderer in Node for tests, SSR and tooling. The API may still change between `0.x` releases.
 
 ## Why ather3d
 
@@ -21,6 +21,7 @@ npm install ather3d
 - **One material & shader system, two outputs.** Unlit, Lambert, Blinn-Phong, Toon (with built-in quantized steps and Fresnel rim), PBR, Physical (clearcoat, sheen, IOR, iridescence, transmission), and typed custom shader graphs all compile to both WGSL and GLSL 300 es. There is no WebGL-only `ShaderMaterial` / `onBeforeCompile` split. Custom graphs take per-material values through one `vec4` (`customParams()`). Physical transmission and iridescence are cheap approximations: transmission lowers opacity and blends, with no refraction or background sampling, and iridescence is an angle-dependent color tint, not a thin-film model.
 - **Five kinds of light.** Directional, point, spot, ambient and hemisphere lights, with up to 8 directional, point and spot lights per frame. Directional, spot and point lights can all cast shadows, several at once, with `basic`, `pcf` or `pcf-soft` filtering.
 - **GPU instancing.** One draw call per pass renders N copies of a mesh.
+- **Skinning, morph targets and animation.** glTF skins, morph targets and animation clips load and play through an `AnimationMixer` with step, linear and cubic-spline keyframes. Apps that never animate don't bundle any of it.
 - **Explicit backends.** You choose `webgpu`, `webgl2` or `headless`. There are no silent fallbacks. Both GPU backends rebuild their resources automatically after a device or context loss.
 - **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`.
 - **Import only what you use.** Every subsystem is its own ES module subpath, and the package sets `"sideEffects": false`.
@@ -105,7 +106,7 @@ const bin = new Uint8Array(await (await fetch(new URL(json.buffers[0].uri, url))
 using box = await loadGLTF(json, [bin], scene, renderer, { baseUri: url });
 ```
 
-The loaded root node is added to `scene`, and disposing the result releases its geometries, materials and textures. Base-color textures are sampled as sRGB, and metallic-roughness textures as linear data. Images can be embedded, data URIs or external files.
+The loaded root node is added to `scene`, and disposing the result releases its geometries, materials and textures. Skins, morph targets and animation clips load too (`loaded.skins`, `loaded.animations`); see [Animation](#animation). Base-color textures are sampled as sRGB, and metallic-roughness textures as linear data. Images can be embedded, data URIs or external files.
 
 ### Instancing
 
@@ -159,6 +160,31 @@ const renderer = new Renderer({ backend, shadowType: 'pcf-soft' }); // 'basic' |
 - **Shadows:** directional, spot and point lights can all set `castShadow: true`. A directional or spot light takes one shadow-map tile and a point light takes six (one per cube face). Up to 8 tiles fit per frame, for example 8 directional or spot casters, or 1 point light plus 2 others; casters past that render unshadowed. With one caster it gets the full `shadowMapSize`. With more, they share a 4×2 atlas of tiles at half that size. Tune each light with `shadow: { bias, normalBias, intensity, extent, near, far }`.
 - **Light limit:** past 8 directional, point and spot lights, the extra ones are skipped. Shadow-casting lights are kept first.
 
+### Animation
+
+```ts
+import { AnimationMixer } from 'ather3d/animation';
+
+using character = await loadGLB(glb, scene, renderer);
+const mixer = new AnimationMixer();
+const walk = mixer.clipAction(character.animations[0]!).play();
+walk.loop = 'repeat'; // 'repeat' | 'once' | 'pingpong'
+
+let last = performance.now();
+const frame = (now: number) => {
+	mixer.update((now - last) / 1000); // seconds
+	last = now;
+	renderer.render(scene, camera, canvas.width / canvas.height);
+	requestAnimationFrame(frame);
+};
+requestAnimationFrame(frame);
+```
+
+- **Blending:** each action has a `weight` and `timeScale`. Actions animating the same property are averaged by weight. A total weight below 1 blends toward the pose the node had before the mixer touched it, and a property no action drives returns to that pose, as in Three.js. To crossfade, change two actions' weights over time.
+- **Skinning runs on the CPU.** Each frame the renderer deforms every skinned or morphed mesh that isn't hidden, including off-screen ones, and uploads its vertices. Budget roughly 2 ms per frame for a 50,000-vertex mesh with 60 joints. Each vertex follows at most 4 joints.
+- **Morph targets** can be any number per mesh. Set `morphWeights` on the mesh attachment yourself, or animate them with a `weights` track.
+- **Your own meshes:** you can set `skin` or `morphWeights` on a mesh attachment by hand. If you do that without an `AnimationMixer` or the glTF loader, call `useMeshDeformation()` from `ather3d/animation` once, or the mesh renders undeformed (with a console warning).
+
 ### Raycasting
 
 ```ts
@@ -196,7 +222,8 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/spatial` | `MeshBVH`, `Raycaster` |
 | `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, up to 8 lights, `shadowType`), box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial` |
 | `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`) |
-| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
+| `ather3d/animation` | `AnimationMixer`, `AnimationAction`, `AnimationClip`, `KeyframeTrack` (`STEP`, `LINEAR` with quaternion slerp, `CUBICSPLINE`), `useMeshDeformation`, and the CPU `computeSkinMatrices` / `deformGeometry` |
+| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (including skins, morph targets, and animations) and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
 | `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes, the Basic / Lambert / Phong / Toon / Standard / Physical materials, and the five light kinds. It uses structural typing only and never imports `three`. |
 
 The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and works with any ESM bundler or with Node ≥ 20.
@@ -207,8 +234,8 @@ Compared with Three.js r188:
 
 | | Three.js r188 | ather3d |
 | --- | ---: | ---: |
-| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **49.8 KB** |
-| Same bundle, gzip level 9 | 125.6 KB | **15.9 KB** |
+| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **51.8 KB** |
+| Same bundle, gzip level 9 | 125.6 KB | **16.5 KB** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. `three-mesh-bvh`; both SAH BVHs)* | ~1.3 µs | **~1.0 µs** |
 | BVH build for a 100k-triangle mesh *(vs. `three-mesh-bvh`)* | ~61 ms | **~46 ms** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. the core `Raycaster`, which has no BVH)* | ~4.9 ms | **~1.0 µs** |
@@ -222,9 +249,9 @@ How to read these numbers:
 
 ## Not supported yet
 
-- Skinned meshes, animation and morph targets (glTF files load without them)
 - glTF extensions such as `KHR_draco_mesh_compression`, `KHR_texture_basisu`, `KHR_materials_*` and `KHR_lights_punctual` (lights in glTF files are not loaded)
 - Normal, occlusion and emissive texture maps (emissive color works)
+- GPU skinning (skinning runs on the CPU), more than 4 joints per vertex (`JOINTS_1` / `WEIGHTS_1`), and animation events or built-in crossfade helpers
 - VSM shadows, cascaded shadow maps, more than 8 shadow-map tiles per frame, and a shadow resolution per light (one `shadowMapSize` applies to all)
 - More than 8 directional, point and spot lights per frame (extra lights are skipped)
 - Light probes, area (rect) lights and light cookies

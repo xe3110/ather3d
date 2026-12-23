@@ -55,6 +55,10 @@
       "types": "./dist/lib/controls/index.d.ts",
       "import": "./dist/lib/controls/index.js"
     },
+    "./animation": {
+      "types": "./dist/lib/animation/index.d.ts",
+      "import": "./dist/lib/animation/index.js"
+    },
     "./gltf": {
       "types": "./dist/lib/gltf/index.d.ts",
       "import": "./dist/lib/gltf/index.js"
