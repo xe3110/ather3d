@@ -7,35 +7,51 @@ import {
 	SceneNode,
 	customMaterial,
 	lambertMaterial,
+	matcapMaterial,
 	pbrMaterial,
 	phongMaterial,
 	physicalMaterial,
 	toonMaterial,
 	unlitMaterial,
 } from '../src/core/index.ts';
+import type { MaterialData, TextureData, TextureTransform } from '../src/core/index.ts';
 import {
 	HeadlessMockBackend,
 	WebGL2Backend,
 	WebGPUBackend,
+	type CompressedTextureFormat,
 	type GPUCanvasContextLike,
 	type GPUDeviceLike,
+	type PipelineDescriptor,
+	type ShaderDescriptor,
 } from '../src/hal/index.ts';
 import {
 	clamp,
 	compileShadowToGLSL300,
 	compileShadowToWGSL,
+	compileShadowCasterToGLSL300,
+	compileShadowCasterToWGSL,
 	compileToGLSL300,
 	compileToWGSL,
 	createCustomMaterial,
 	createLambertMaterial,
+	createMatcapMaterial,
 	createPhongMaterial,
 	createPhysicalMaterial,
 	createStandardPBRMaterial,
 	createToonMaterial,
 	createUnlitMaterial,
 	customParams,
+	physicalShading,
 	FRAME_LAYOUT,
+	MATERIAL_TEXTURE_SLOTS,
+	textureSlotsOf,
+	materialTextureKey,
+	MATERIAL_UNIFORM_FLOATS,
 	MAX_LIGHTS,
+	createVSMShaders,
+	createBackgroundShaders,
+	useExtraMaps,
 	dot,
 	f32,
 	mix,
@@ -56,14 +72,40 @@ import {
 	createBoxGeometry,
 	createCheckerTexture,
 	createSphereGeometry,
+	decodeRGBE,
+	prefilterEnvironment,
 	registerMaterial,
+	registerMeshDeformer,
+	useBackgroundTextures,
+	useVSMShadows,
 	uploadGeometry,
 	uploadTexture,
+	type GpuMeshDeformer,
 } from '../src/renderer/index.ts';
 import { OrbitController } from '../src/controls/index.ts';
-import { AnimationMixer, deformGeometry, evaluateTrack, useMeshDeformation, type AnimationClip, type KeyframeTrack } from '../src/animation/index.ts';
-import { loadGLB, loadGLTF, parseGLB } from '../src/gltf/index.ts';
-import { importThreeLight, importThreeMaterial, importThreeScene } from '../src/interop-three/index.ts';
+import { deformedBounds } from '../src/animation/gpu-deform.ts';
+import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, quatFromAxisAngle, type Vec3 } from '../src/math/index.ts';
+import {
+	AnimationMixer,
+	computeSkinMatrices,
+	deformGeometry,
+	evaluateTrack,
+	jointInfluences,
+	makeClipAdditive,
+	scalarProperty,
+	useMeshDeformation,
+	vectorProperty,
+	type AnimationClip,
+	type AnimationFinishedEvent,
+	type AnimationLoopEvent,
+	type KeyframeTrack,
+} from '../src/animation/index.ts';
+import { loadGLB, loadGLTF, parseGLB, type DracoAttributeRequest, type KTX2Info } from '../src/gltf/index.ts';
+import { decodeMeshopt } from '../src/gltf/meshopt.ts';
+import { readKTX2 } from '../src/gltf/ktx2.ts';
+import { khrMeshoptBin, khrMeshoptExpected, khrMeshoptGLTF, meshoptBin, meshoptExpected, meshoptGLTF } from './fixtures/meshopt.ts';
+import { etc1sKTX2, opaqueKTX2, uastcKTX2 } from './fixtures/ktx2.ts';
+import { importThreeGeometry, importThreeLight, importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
 import type { ThreeGeometryLike, ThreeMaterialLike, ThreeObject3DLike } from '../src/interop-three/index.ts';
 
@@ -141,6 +183,63 @@ test('MaterialGraph compiles identical PBR + shadow AST to WGSL and GLSL 300 es'
 	assert.match(glsl.fragment, /^#version 300 es/);
 	assert.match(glsl.fragment, /sampler2DShadow u_shadowMap/);
 	assert.match(glsl.fragment, /uniform vec4 u_baseColor/);
+});
+
+test('Bump, displacement, light and environment maps are ignored, with one warning, until useExtraMaps()', async () => {
+	// Must run before any test that imports from Three.js: importThreeMaterial() and importThreeScene() turn them on.
+	const backend = new HeadlessMockBackend();
+	const shaders: ShaderDescriptor[] = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const solid = (n: number): TextureData => ({ width: 2, height: 2, format: 'rgba8unorm', data: new Uint8Array(16).fill(n) });
+	const t = (name: string) => uploadTexture(scene, renderer, name, solid(128));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const rich = registerMaterial(scene, 'Rich', pbrMaterial({
+		alphaTexture: t('A'), roughnessTexture: t('R'), bumpTexture: t('B'), displacementTexture: t('D'), lightMapTexture: t('L'), envMapTexture: t('E'),
+	}));
+	const envOnly = registerMaterial(scene, 'SceneEnv', lambertMaterial({ baseColor: [1, 1, 1, 1] }));
+	scene.environment = t('Sky');
+	scene.add(new SceneNode({ name: 'M1', attachment: { kind: 'mesh', geometry: box, material: rich, castShadow: false, receiveShadow: false } }));
+	scene.add(new SceneNode({ name: 'M2', attachment: { kind: 'mesh', geometry: box, material: envOnly, castShadow: false, receiveShadow: false } }));
+
+	const warn = console.warn;
+	const warnings: string[] = [];
+	console.warn = (m: string) => warnings.push(m);
+	try {
+		renderer.render(scene, cam, 1);
+		renderer.render(scene, cam, 1);
+		assert.equal(warnings.length, 1, 'warned once');
+		assert.match(warnings[0]!, /useExtraMaps\(\)/);
+		const before = shaders.map((d) => d.wgsl + d.glslVertex + d.glslFragment).join('\n');
+		for (const gone of ['perturbBump', 'displacementTex', 'lightMapTex', 'envMapTex', 'sampleEnv'])
+			assert.ok(!before.includes(gone), `${gone} is left out until useExtraMaps()`);
+		assert.match(before, /alphaTex[\s\S]*roughnessTex/, 'alpha and roughness maps need no registration');
+		// The compiler alone ignores them too.
+		const g = createStandardPBRMaterial({ textures: [{ slot: 'bump' }, { slot: 'envMap' }, { slot: 'displacement' }] });
+		assert.ok(!/perturbBump|sampleEnv|envMapTex|displacementTex/.test(compileToWGSL(g) + compileToGLSL300(g).vertex + compileToGLSL300(g).fragment));
+		assert.equal(warnings.length, 1, 'still warned once');
+
+		importThreeMaterial({ type: 'MeshStandardMaterial' }); // the Three.js importer turns them on
+		shaders.length = 0;
+		renderer.render(scene, cam, 1);
+		const after = shaders.map((d) => d.wgsl + d.glslVertex + d.glslFragment).join('\n');
+		for (const back of ['perturbBump', 'displacementTex', 'lightMapTex', 'envMapTex', 'fn sampleEnv', 'vec3 sampleEnv', 'fn envBRDF'])
+			assert.ok(after.includes(back), `${back} compiles after useExtraMaps()`);
+		assert.equal(shaders.length, 2, 'both materials get new pipelines (the lambert one samples scene.environment)');
+		assert.match(shaders[1]!.wgsl, /envDiffuse\(N\) \* ao \* mat\.u_envMapIntensity/);
+		assert.equal(warnings.length, 1, 'no further warnings');
+		useExtraMaps(); // calling it again changes nothing
+		shaders.length = 0;
+		renderer.render(scene, cam, 1);
+		assert.equal(shaders.length, 0, 'no new pipelines after a second useExtraMaps()');
+	} finally {
+		console.warn = warn;
+	}
 });
 
 test('MeshBVH matches brute-force Möller–Trumbore across 100 random rays', () => {
@@ -1185,7 +1284,7 @@ test('Unified material models (Unlit, Lambert, Phong, Toon, PBR, Physical, AST C
 	);
 
 	const cases = [
-		{ name: 'unlit', graph: createUnlitMaterial(), wgslRe: /albedo\.rgb \+ mat\.u_emissive/, glslRe: /albedo\.rgb \+ u_emissive/ },
+		{ name: 'unlit', graph: createUnlitMaterial(), wgslRe: /albedo\.rgb \+ emissive/, glslRe: /albedo\.rgb \+ emissive/ },
 		{ name: 'lambert', graph: createLambertMaterial(), wgslRe: /albedo\.rgb \/ 3\.14159265 \* radiance/, glslRe: /albedo\.rgb \/ 3\.14159265 \* radiance/ },
 		{ name: 'phong', graph: createPhongMaterial(), wgslRe: /mat\.u_shininess/, glslRe: /u_shininess/ },
 		{ name: 'toon', graph: createToonMaterial(), wgslRe: /mat\.u_toonSteps/, glslRe: /u_toonSteps/ },
@@ -1219,10 +1318,11 @@ test('Custom graphs may only reference MaterialUniforms fields (anything else wo
 	assert.throws(() => compileToWGSL(wrongType), /"u_custom0" as f32, but MaterialUniforms defines it as vec4f/);
 	const wgsl = compileToWGSL(createCustomMaterial(vec4FromVec3(uniform('u_emissive', 'vec3f', [0, 0, 0]), f32(1))));
 	const struct = wgsl.slice(wgsl.indexOf('struct MaterialUniforms'), wgsl.indexOf('}', wgsl.indexOf('struct MaterialUniforms')));
-	assert.match(struct, /u_custom0: vec4f,\s*$/, 'struct stays exactly 128 bytes');
+	assert.match(struct, /u_envMapRotation: f32,\s*u_reflectivity: f32,\s*u_refractionRatio: f32,\s*$/, 'struct ends at 216 bytes (224 with padding)');
+	assert.equal(MATERIAL_UNIFORM_FLOATS, 56, 'the renderer uploads the padded 224 bytes');
 });
 
-test('Renderer executes all 7 shading models + raw custom shader, auto-blends transmissive physical, and packs 128-byte uniforms', async () => {
+test('Renderer executes all 7 shading models + raw custom shader, auto-blends transmissive physical, and packs 224-byte uniforms', async () => {
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -1292,7 +1392,7 @@ test('Renderer executes all 7 shading models + raw custom shader, auto-blends tr
 
 	// Verify the last drawn item was the transmissive PhysicalGlass (auto-routed to transparent pass after opaques!)
 	const lastMat = backend.lastMaterialUniforms!;
-	assert.equal(lastMat.length, 32, '128-byte MaterialUniforms buffer uploaded');
+	assert.equal(lastMat.length, MATERIAL_UNIFORM_FLOATS, '224-byte MaterialUniforms buffer uploaded');
 	assert.ok(Math.abs(lastMat[6]! - 1.52) < 1e-5, 'u_ior packed at index 6');
 	assert.ok(Math.abs(lastMat[7]! - 0.85) < 1e-5, 'u_transmission packed at index 7');
 	assert.ok(Math.abs(lastMat[20]! - 1.0) < 1e-5, 'u_clearcoat packed at index 20');
@@ -1383,7 +1483,7 @@ test('Lights: directional, point, spot, ambient and hemisphere pack into the fra
 	assert.deepEqual([...fu.subarray(FRAME_LAYOUT.groundColor, FRAME_LAYOUT.groundColor + 3)], [0, 0.5, 0]);
 	// The spot light casts the shadow, with a perspective shadow camera.
 	assert.equal(fu[FRAME_LAYOUT.shadowLight], 1);
-	assert.equal(fu[FRAME_LAYOUT.shadowMeta + 2], 1, 'perspective shadow');
+	assert.equal(fu[FRAME_LAYOUT.shadowMeta + 2], Math.fround(1 / 60), 'perspective shadow stores 1 / far (default far 60)');
 	assert.ok(fu[FRAME_LAYOUT.shadowMeta + 1]! > 0, 'normal bias set');
 	assert.equal(backend.recordedPasses[passesBefore]!.label, 'SpotShadowPass');
 	mat.release();
@@ -1423,15 +1523,15 @@ test('Lit shaders loop over lights and sample shadows in the fragment shader on 
 		const glsl = compileToGLSL300(make({})).fragment;
 		assert.match(wgsl, /for \(var li = 0u; li < u32\(frame\.lightCount\)/);
 		assert.match(glsl, new RegExp(`for \\(int li = 0; li < ${MAX_LIGHTS}; li\\+\\+\\)`));
-		assert.match(wgsl, /shadowFactor\(li, in\.worldPos, N\)/);
-		assert.match(glsl, /shadowFactor\(li, v_worldPos, N\)/);
+		assert.match(wgsl, /shadowFactor\(li, in\.worldPos, Ng\)/);
+		assert.match(glsl, /shadowFactor\(li, v_worldPos, Ng\)/);
 		assert.match(wgsl, /ambientAt\(N\)/);
 		assert.match(glsl, /ambientAt\(N\)/);
 	}
 	const noShadow = compileToWGSL(createLambertMaterial({ receiveShadows: false }));
 	assert.ok(!/fn shadowFactor|shadowMap/.test(noShadow), 'no shadow code when shadows are off');
 	assert.match(compileToWGSL(createStandardPBRMaterial()), new RegExp(`lights: array<vec4f, ${MAX_LIGHTS * 4}>`));
-	assert.equal(FRAME_LAYOUT.size * 4, 1488, 'frame uniform block is 1488 bytes');
+	assert.equal(FRAME_LAYOUT.size * 4, 1520, 'frame uniform block is 1520 bytes');
 });
 
 test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube faces + extra casters with per-pass WebGPU frame slots', async () => {
@@ -1447,7 +1547,7 @@ test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube f
 		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
 		createBindGroup: ({ entries }) => {
 			const e0 = entries[0]?.resource as { offset?: number; size?: number } | undefined;
-			if (e0 && e0.size === 1488 && e0.offset !== undefined) frameOffsets.push(e0.offset);
+			if (e0 && e0.size === 1520 && e0.offset !== undefined) frameOffsets.push(e0.offset);
 			return {};
 		},
 		createCommandEncoder: () => ({
@@ -1802,6 +1902,189 @@ test('Deformed-mesh vertex buffers are freed when the mesh leaves the scene', as
 	}
 });
 
+test('GPU deformation bounds contain every deformed vertex (skin + morph, any pose)', () => {
+	// 3 x 40 vertices on a strip; joints 0..3, some weights unnormalized, some zero (unskinned), one index past the skin.
+	const vc = 120;
+	const positions = new Float32Array(vc * 3);
+	const joints = new Uint16Array(vc * 4);
+	const weights = new Float32Array(vc * 4);
+	const d0 = new Float32Array(vc * 3);
+	const d1 = new Float32Array(vc * 3);
+	let seed = 7;
+	const rnd = (): number => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+	for (let v = 0; v < vc; v++) {
+		positions.set([(v % 40) / 4 - 5, Math.floor(v / 40) - 1, rnd() * 0.3], v * 3);
+		const j = Math.min(3, Math.floor((v % 40) / 10));
+		if (v % 17 === 0) joints.set([0, 0, 0, 0], v * 4); // weights stay 0: not skinned
+		else {
+			joints.set([j, v % 23 === 0 ? 9 : Math.min(3, j + 1), 0, 0], v * 4);
+			weights.set([0.5 + 0.4 * rnd(), 0.3, 0, 0], v * 4);
+		}
+		d0.set([rnd(), rnd(), rnd()], v * 3);
+		d1.set([rnd() * 2, 0, rnd()], v * 3);
+	}
+	const geometry = {
+		positions,
+		normals: new Float32Array(vc * 3).fill(0.577),
+		indices: new Uint16Array([0, 1, 2]),
+		bounds: computeAABBFromPositions(positions),
+		joints,
+		weights,
+		morphTargets: [{ positions: d0 }, { positions: d1 }],
+	};
+	const outPos = new Float32Array(vc * 3);
+	const outNrm = new Float32Array(vc * 3);
+	const bounds = { min: [0, 0, 0] as Vec3, max: [0, 0, 0] as Vec3 };
+	for (let pose = 0; pose < 25; pose++) {
+		const nodes = [0, 1, 2, 3].map((k) => new SceneNode({
+			name: `J${k}`,
+			position: [rnd() * 3, rnd() * 3, rnd() * 3],
+			quaternion: quatFromAxisAngle([0, 0, 0, 1], normalizeVec3([0, 0, 0], [rnd(), rnd(), rnd()]), rnd() * Math.PI),
+			scale: [1 + rnd() * 0.5, 1 + rnd() * 0.5, 1 + rnd() * 0.5],
+		}));
+		nodes.forEach((n) => n.updateWorldMatrices(false));
+		const skin = { joints: nodes };
+		const mesh = createMat4();
+		const morphWeights = new Float32Array([rnd() * 1.5, pose % 3 === 0 ? 0 : rnd()]);
+		deformGeometry(geometry, morphWeights, skin, mesh, outPos, outNrm);
+		const jm = computeSkinMatrices(skin, mesh, new Float32Array(64));
+		const active = [0, 1].filter((t) => Math.abs(morphWeights[t]!) >= 1e-6);
+		deformedBounds(geometry, new Uint32Array(active), new Float32Array(active.map((t) => morphWeights[t]!)), active.length, jm, 4, bounds);
+		for (let v = 0; v < vc; v++) {
+			for (let c = 0; c < 3; c++) {
+				const x = outPos[v * 3 + c]!;
+				assert.ok(x >= bounds.min[c]! - 1e-4 && x <= bounds.max[c]! + 1e-4, `pose ${pose}: vertex ${v} axis ${c} = ${x} outside [${bounds.min[c]}, ${bounds.max[c]}]`);
+			}
+		}
+	}
+	// A joint index past the skin uses its last joint, as the CPU and GPU paths do.
+	const pair = { positions: new Float32Array([0, 0, 0, 1, 0, 0]), normals: new Float32Array(6), indices: new Uint16Array([0, 1, 0]), bounds: { min: [0, 0, 0] as Vec3, max: [1, 0, 0] as Vec3 }, joints: new Uint16Array([0, 0, 0, 0, 5, 0, 0, 0]), weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0]) };
+	const far = new SceneNode({ name: 'Far', position: [100, 0, 0] });
+	far.updateWorldMatrices(false);
+	const pairSkin = { joints: [new SceneNode({ name: 'Near' }), far] };
+	pairSkin.joints[0]!.updateWorldMatrices(false);
+	deformGeometry(pair, undefined, pairSkin, createMat4(), outPos, outNrm);
+	assert.equal(outPos[3], 101, 'joint 5 clamps to joint 1');
+	deformedBounds(pair, new Uint32Array(0), new Float32Array(0), 0, computeSkinMatrices(pairSkin, createMat4(), new Float32Array(32)), 2, bounds);
+	assert.ok(bounds.max[0] >= 101 && bounds.min[0] <= 0, `bounds [${bounds.min[0]}, ${bounds.max[0]}] cover both vertices`);
+	// Morph only (no skin): the bounds are the base box widened by the weighted delta ranges.
+	deformedBounds(geometry, new Uint32Array([1]), new Float32Array([-1]), 1, null, 0, bounds);
+	deformGeometry(geometry, new Float32Array([0, -1]), undefined, createMat4(), outPos, outNrm);
+	const exact = computeAABBFromPositions(outPos);
+	for (let c = 0; c < 3; c++) assert.ok(bounds.min[c]! <= exact.min[c]! + 1e-5 && bounds.max[c]! >= exact.max[c]! - 1e-5);
+});
+
+test('Renderer deforms on the GPU deformer when it accepts a mesh, and on the CPU otherwise', async () => {
+	const calls = { factory: 0, deform: 0, flush: 0, release: 0, dispose: 0 };
+	let accept = true;
+	let farAway = false;
+	const stub: GpuMeshDeformer = {
+		deform(_node, _geom, _base, _mw, _skin, _world, out, bounds) {
+			calls.deform++;
+			if (!accept) return false;
+			assert.equal(out.descriptor.usage, 'vertex-storage', 'the output buffer can be written by a compute shader');
+			const o = farAway ? 1000 : 0;
+			bounds.min[0] = bounds.min[1] = bounds.min[2] = o - 1;
+			bounds.max[0] = bounds.max[1] = bounds.max[2] = o + 1;
+			return true;
+		},
+		flush: () => void calls.flush++,
+		release: () => void calls.release++,
+		dispose: () => void calls.dispose++,
+	};
+	registerMeshDeformer(deformGeometry, () => (calls.factory++, stub));
+	try {
+		const backend = new HeadlessMockBackend();
+		let deformedWrites = 0;
+		const write = backend.writeBuffer.bind(backend);
+		backend.writeBuffer = (ref, data, offset) => {
+			if (ref.descriptor.label.startsWith('ather3d:deformed')) deformedWrites++;
+			write(ref, data, offset);
+		};
+		const renderer = new Renderer({ backend });
+		await renderer.init();
+		using scene = new SceneGraph();
+		const base = createBoxGeometry(1);
+		using geometry = uploadGeometry(scene, renderer, 'Morph', { ...base, morphTargets: [{ positions: new Float32Array(base.positions.length).fill(0.5) }] });
+		using material = registerMaterial(scene, 'M', lambertMaterial());
+		const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+		scene.add(cam);
+		const node = new SceneNode({ name: 'Morph', attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false, morphWeights: new Float32Array([1]) } });
+		scene.add(node);
+
+		let stats = renderer.render(scene, cam, 1);
+		assert.deepEqual([stats.gpuDeformedMeshes, stats.cpuDeformedMeshes, stats.drawCalls], [1, 0, 1]);
+		assert.deepEqual([calls.factory, calls.flush, deformedWrites], [1, 1, 0], 'one deformer per renderer, flushed once, no CPU upload');
+
+		farAway = true;
+		stats = renderer.render(scene, cam, 1);
+		assert.equal(stats.drawCalls, 0, 'culling uses the bounds the GPU deformer reports');
+		farAway = false;
+
+		accept = false;
+		stats = renderer.render(scene, cam, 1);
+		assert.deepEqual([stats.gpuDeformedMeshes, stats.cpuDeformedMeshes, stats.drawCalls], [0, 1, 1], 'a mesh the GPU deformer refuses is deformed on the CPU');
+		assert.deepEqual([calls.flush, deformedWrites], [2, 1], 'nothing to flush when no mesh went to the GPU');
+
+		accept = true;
+		renderer.meshDeformation = 'cpu';
+		const before = calls.deform;
+		stats = renderer.render(scene, cam, 1);
+		assert.deepEqual([stats.gpuDeformedMeshes, stats.cpuDeformedMeshes, calls.deform - before], [0, 1, 0], "meshDeformation: 'cpu' never asks the GPU deformer");
+		renderer.meshDeformation = 'gpu';
+		renderer.render(scene, cam, 1);
+
+		node.dispose();
+		renderer.render(scene, cam, 1);
+		assert.equal(calls.release, 1, 'GPU state is released when the mesh leaves the scene');
+		renderer.dispose();
+		assert.deepEqual([calls.factory, calls.dispose], [1, 1]);
+	} finally {
+		useMeshDeformation();
+	}
+
+	// A deformer that throws (an exotic driver, a mock device without compute) never breaks a frame.
+	let throws = 0;
+	registerMeshDeformer(deformGeometry, () => ({ deform: () => { throws++; throw new Error('no compute'); }, flush() {}, release() {}, dispose() {} }));
+	const warn = console.warn;
+	let warned = 0;
+	console.warn = () => void warned++;
+	try {
+		const backend = new HeadlessMockBackend();
+		using renderer = new Renderer({ backend });
+		await renderer.init();
+		using scene = new SceneGraph();
+		const base = createBoxGeometry(1);
+		using geometry = uploadGeometry(scene, renderer, 'Morph', { ...base, morphTargets: [{ positions: new Float32Array(base.positions.length).fill(0.5) }] });
+		using material = registerMaterial(scene, 'M', lambertMaterial());
+		const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+		scene.add(cam);
+		scene.add(new SceneNode({ name: 'Morph', attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false, morphWeights: new Float32Array([1]) } }));
+		for (let i = 0; i < 3; i++) {
+			const stats = renderer.render(scene, cam, 1);
+			assert.deepEqual([stats.gpuDeformedMeshes, stats.cpuDeformedMeshes, stats.drawCalls], [0, 1, 1]);
+		}
+		assert.deepEqual([throws, warned], [1, 1], 'after one failure the renderer stays on the CPU, and says so once');
+	} finally {
+		console.warn = warn;
+		useMeshDeformation();
+	}
+
+	// The headless backend has no GPU, so the real deformer leaves every mesh to the CPU.
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const base = createBoxGeometry(1);
+	using geometry = uploadGeometry(scene, renderer, 'Morph', { ...base, morphTargets: [{ positions: new Float32Array(base.positions.length).fill(0.5) }] });
+	using material = registerMaterial(scene, 'M', lambertMaterial());
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	scene.add(new SceneNode({ name: 'Morph', attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false, morphWeights: new Float32Array([1]) } }));
+	const stats = renderer.render(scene, cam, 1);
+	assert.deepEqual([stats.gpuDeformedMeshes, stats.cpuDeformedMeshes], [0, 1]);
+});
+
 test('AnimationMixer blends toward the rest pose below full weight, averages actions, and restores rest when stopped', () => {
 	const node = new SceneNode({ name: 'T', position: [1, 0, 0] });
 	const clipTo = (name: string, x: number): AnimationClip => ({
@@ -1865,4 +2148,2719 @@ test('glTF: sparse morph targets load, and a skin with a missing joint is reject
 	assert.deepEqual(target ? [...target] : null, [0, 0, 0, 0, 2, 0, 0, 0, 0], 'sparse values land on vertex 1; the rest stay zero');
 
 	await assert.rejects(() => loadGLTF(doc(true), [bin], scene, renderer), /missing joint node 99/);
+});
+
+test('Normal, occlusion, and emissive maps compile to WGSL/GLSL, pack uniforms, and load from glTF 2.0 (sharing packed ORM)', async () => {
+	// 1. Shader compilation for PBR and Physical with all 3 maps enabled
+	for (const make of [createStandardPBRMaterial, createPhysicalMaterial]) {
+		const g = make({ hasNormalTexture: true, hasOcclusionTexture: true, hasEmissiveTexture: true });
+		const wgsl = compileToWGSL(g);
+		const glsl = compileToGLSL300(g).fragment;
+		assert.match(wgsl, /fn perturbNormal/);
+		assert.match(wgsl, /@binding\(5\) var normalTex/);
+		assert.match(wgsl, /@binding\(7\) var occlusionTex/);
+		assert.match(wgsl, /@binding\(9\) var emissiveTex/);
+		assert.match(glsl, /vec3 perturbNormal/);
+		assert.match(glsl, /uniform sampler2D u_normalTex;/);
+		assert.match(glsl, /uniform sampler2D u_occlusionTex;/);
+		assert.match(glsl, /uniform sampler2D u_emissiveTex;/);
+	}
+	// Without normal map, perturbNormal is omitted cleanly
+	assert.ok(!/perturbNormal/.test(compileToWGSL(createStandardPBRMaterial())));
+
+	// 2. glTF 2.0 loading with packed ORM (shared metallicRoughness + occlusion), linear normal map, and sRGB emissive map
+	const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const uv0 = new Float32Array([0, 0, 1, 0, 0, 1]);
+	const idx = new Uint16Array([0, 1, 2]);
+	const fakeImg = new Uint8Array([1, 2, 3, 4]);
+	const chunks = [new Uint8Array(pos.buffer), new Uint8Array(uv0.buffer), new Uint8Array(idx.buffer), fakeImg];
+	let total = 0;
+	const offs: number[] = [];
+	for (const c of chunks) {
+		const a = (total + 3) & ~3;
+		offs.push(a);
+		total = a + c.byteLength;
+	}
+	const bin = new Uint8Array(total);
+	chunks.forEach((c, i) => bin.set(c, offs[i]!));
+
+	const gltf: Record<string, unknown> = {
+		asset: { version: '2.0' },
+		scene: 0,
+		scenes: [{ nodes: [0] }],
+		nodes: [{ name: 'Mapped', mesh: 0 }],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 2, material: 0 }] }],
+		images: [
+			{ bufferView: 3, mimeType: 'image/png' }, // 0: ORM (metallicRoughness + occlusion)
+			{ bufferView: 3, mimeType: 'image/png' }, // 1: Normal
+			{ bufferView: 3, mimeType: 'image/png' }, // 2: Emissive
+		],
+		textures: [{ source: 0 }, { source: 1 }, { source: 2 }],
+		materials: [
+			{
+				name: 'FullMaps',
+				pbrMetallicRoughness: { metallicRoughnessTexture: { index: 0 } },
+				occlusionTexture: { index: 0, strength: 0.75 },
+				normalTexture: { index: 1, scale: 1.5 },
+				emissiveTexture: { index: 2 },
+				emissiveFactor: [0.8, 0.4, 0.2],
+			},
+		],
+		bufferViews: chunks.map((c, i) => ({ buffer: 0, byteOffset: offs[i]!, byteLength: c.byteLength })),
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+			{ bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+		],
+	};
+
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const loaded = await loadGLTF(gltf, [bin], scene, renderer, {
+		decodeImage: () => ({ width: 1, height: 1, format: 'rgba8unorm-srgb', data: new Uint8Array([128, 128, 255, 255]) }),
+	});
+	// 3 textures total (packed ORM uploaded once linearly, normal linearly, emissive sRGB)
+	assert.equal(loaded.textures.length, 3, 'packed ORM texture shared linearly without duplicate upload');
+	const m = loaded.materials[0]!.value;
+	assert.equal(m.metallicRoughnessTexture, m.occlusionTexture, 'ORM texture handle shared between MR and occlusion');
+	assert.equal(m.metallicRoughnessTexture?.value.format, 'rgba8unorm', 'ORM/occlusion sampled linear');
+	assert.equal(m.normalTexture?.value.format, 'rgba8unorm', 'normal map sampled linear');
+	assert.equal(m.emissiveTexture?.value.format, 'rgba8unorm-srgb', 'emissive map sampled sRGB');
+	assert.equal(m.normalScale, 1.5);
+	assert.equal(m.normalSignY, undefined, 'glTF normal maps use the default (+Y up) convention');
+	assert.equal(m.occlusionStrength, 0.75);
+
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const mu = backend.lastMaterialUniforms!;
+	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS);
+	assert.ok(Math.abs(mu[27]! - 1.5) < 1e-6, 'u_normalScale at index 27');
+	assert.ok(Math.abs(mu[32]! - 0.75) < 1e-6, 'u_occlusionStrength at index 32');
+	assert.equal(mu[33], 1, 'u_normalSignY at index 33 defaults to 1');
+
+	loaded.dispose();
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0);
+});
+
+test('AnimationMixer transitions: fadeIn/fadeOut, crossFadeTo (with warp), additive blending + makeClipAdditive, startAt, and loop/finished events', () => {
+	const node = new SceneNode({ name: 'Hero', position: [0, 0, 0] });
+	const constClip = (name: string, x: number, duration = 1): AnimationClip => ({
+		name,
+		duration,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, duration]), values: new Float32Array([x, 0, 0, x, 0, 0]), interpolation: 'LINEAR' }],
+	});
+
+	const mixer = new AnimationMixer();
+	const walk = mixer.clipAction(constClip('Walk', 10, 2));
+	const run = mixer.clipAction(constClip('Run', 20, 1));
+
+	// 1. fadeIn ramps 0 -> 1 over 1s (blends toward rest pose at 0)
+	walk.fadeIn(1);
+	mixer.update(0.5);
+	assert.ok(Math.abs(walk.weight - 0.5) < 1e-6);
+	assert.ok(Math.abs(node.position[0] - 5) < 1e-5, 'fadeIn at 50% blends halfway from rest (0) to Walk (10)');
+	mixer.update(0.5);
+	assert.ok(Math.abs(walk.weight - 1) < 1e-6);
+	assert.ok(Math.abs(node.position[0] - 10) < 1e-5);
+
+	// 2. crossFadeTo with warp: Walk (dur 2) -> Run (dur 1) over 1s
+	walk.crossFadeTo(run, 1, true);
+	mixer.update(0.5);
+	assert.ok(Math.abs(walk.weight - 0.5) < 1e-6 && Math.abs(run.weight - 0.5) < 1e-6);
+	assert.ok(Math.abs(node.position[0] - 15) < 1e-5, 'midpoint of crossFade between 10 and 20 is 15');
+	assert.ok(Math.abs(run.timeScale - 0.75) < 1e-5, 'warp ramps Run timeScale from 0.5 toward 1.0');
+	mixer.update(0.5);
+	assert.equal(walk.enabled, false, 'source action auto-stops when fadeOut finishes');
+	assert.ok(Math.abs(run.weight - 1) < 1e-6 && Math.abs(run.timeScale - 1) < 1e-6);
+	assert.ok(Math.abs(node.position[0] - 20) < 1e-5);
+
+	// 3. fadeOut returns smoothly to rest pose and disables
+	run.fadeOut(1);
+	mixer.update(0.5);
+	assert.ok(Math.abs(node.position[0] - 10) < 1e-5, 'fadeOut at 50% blends halfway back to rest (0)');
+	mixer.update(0.5);
+	assert.equal(run.enabled, false);
+	assert.ok(Math.abs(node.position[0]) < 1e-5, 'rest pose restored after fadeOut completes');
+
+	// 4. Additive blending (translation + rotation) via makeClipAdditive
+	const q45: [number, number, number, number] = [0, Math.sin(Math.PI / 8), 0, Math.cos(Math.PI / 8)];
+	const q90: [number, number, number, number] = [0, Math.sin(Math.PI / 4), 0, Math.cos(Math.PI / 4)];
+	const baseClip: AnimationClip = {
+		name: 'Base',
+		duration: 1,
+		tracks: [
+			{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([10, 0, 0, 10, 0, 0]), interpolation: 'LINEAR' },
+			{ target: node, path: 'rotation', times: new Float32Array([0, 1]), values: new Float32Array([...q45, ...q45]), interpolation: 'LINEAR' },
+		],
+	};
+	// Raw clip goes from (10, 45deg) at frame 0 to (14, 90deg) at frame 1 -> additive delta is (+4, +45deg)
+	const rawExtra: AnimationClip = {
+		name: 'Recoil',
+		duration: 1,
+		tracks: [
+			{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([10, 0, 0, 14, 0, 0]), interpolation: 'LINEAR' },
+			{ target: node, path: 'rotation', times: new Float32Array([0, 1]), values: new Float32Array([...q45, ...q90]), interpolation: 'LINEAR' },
+		],
+	};
+	const additiveClip = makeClipAdditive(rawExtra, 0);
+	const baseAct = mixer.clipAction(baseClip).play();
+	const addAct = mixer.clipAction(additiveClip);
+	addAct.blendMode = 'additive';
+	addAct.loop = 'once';
+	addAct.play();
+	mixer.update(1.0);
+	assert.ok(Math.abs(node.position[0] - 14) < 1e-5, 'additive translation adds +4 onto base 10');
+	// Base 45deg + additive 45deg = 90deg Y rotation
+	assert.ok(Math.abs(Math.abs(node.quaternion[1]) - q90[1]) < 1e-4, `additive rotation composes to 90°, got y=${node.quaternion[1]}`);
+	assert.ok(Math.abs(Math.abs(node.quaternion[3]) - q90[3]) < 1e-4);
+
+	// Additive weight 0.5 adds +2 and +22.5deg
+	addAct.weight = 0.5;
+	mixer.update(0);
+	assert.ok(Math.abs(node.position[0] - 12) < 1e-5, 'additive translation scales by weight');
+	const q67_5_y = Math.sin((67.5 * Math.PI) / 360);
+	assert.ok(Math.abs(Math.abs(node.quaternion[1]) - q67_5_y) < 1e-3, 'additive rotation scales by weight');
+
+	// Additive alone (base stopped) layers on top of rest pose
+	baseAct.stop();
+	mixer.update(0);
+	assert.ok(Math.abs(node.position[0] - 2) < 1e-5, 'additive alone layers onto rest pose');
+	addAct.stop();
+	mixer.update(0);
+	assert.ok(Math.abs(node.position[0]) < 1e-5, 'stopping additive restores rest pose');
+
+	// 5. Loop & finished events, startAt delay, clampWhenFinished=false, and unsubscribe
+	const loops: AnimationLoopEvent[] = [];
+	const finishes: AnimationFinishedEvent[] = [];
+	const unsubLoop = mixer.on('loop', (e) => loops.push(e));
+	const unsubFinish = mixer.on('finished', (e) => finishes.push(e));
+
+	const loopAct = mixer.clipAction(constClip('LoopClip', 5, 1)).play();
+	mixer.update(1.2);
+	assert.equal(loops.length, 1);
+	assert.equal(loops[0]!.action, loopAct);
+	assert.equal(loops[0]!.loopDelta, 1);
+	loopAct.stop();
+
+	const onceAct = mixer.clipAction(constClip('OnceClip', 8, 0.5));
+	onceAct.loop = 'once';
+	onceAct.clampWhenFinished = false;
+	onceAct.startAt(mixer.time + 0.5).play();
+	mixer.update(0.25);
+	assert.equal(onceAct.time, 0, 'startAt holds playback until mixer.time reaches threshold');
+	assert.equal(finishes.length, 0);
+	mixer.update(0.25); // reaches startAt time, begins
+	mixer.update(0.6); // finishes 0.5s clip
+	assert.equal(finishes.length, 1);
+	assert.equal(finishes[0]!.action, onceAct);
+	assert.equal(finishes[0]!.direction, 1);
+	assert.equal(onceAct.enabled, false, 'clampWhenFinished=false disables action on finish');
+	assert.ok(Math.abs(node.position[0]) < 1e-5, 'clampWhenFinished=false restores rest pose');
+
+	// Unsubscribe works
+	unsubLoop();
+	unsubFinish();
+	onceAct.reset().play();
+	mixer.update(1.0);
+	assert.equal(finishes.length, 1, 'unsubscribed listener receives no further events');
+});
+
+test('AnimationMixer repetitions, syncWith, halt, setTime, uncacheClip/uncacheRoot/dispose, and arbitrary property tracks', () => {
+	// 1. Repetitions on repeat and pingpong
+	const node = new SceneNode({ name: 'Actor', position: [0, 0, 0] });
+	const clip: AnimationClip = {
+		name: 'Move',
+		duration: 1,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 10, 0, 0]), interpolation: 'LINEAR' }],
+	};
+	const mixer = new AnimationMixer();
+	let loopEvents = 0;
+	let finishEvents = 0;
+	mixer.on('loop', () => loopEvents++);
+	mixer.on('finished', () => finishEvents++);
+
+	const act = mixer.clipAction(clip).setLoop('repeat', 3).play();
+	mixer.update(1.1); // loop 1
+	assert.equal(loopEvents, 1);
+	assert.equal(finishEvents, 0);
+	mixer.update(1.1); // loop 2
+	assert.equal(loopEvents, 2);
+	assert.equal(finishEvents, 0);
+	mixer.update(1.1); // 3rd pass finishes
+	assert.equal(finishEvents, 1);
+	assert.equal(act.time, 1);
+	assert.equal(act.paused, true);
+
+	// Pingpong with 2 repetitions: 0 -> 1 (bounce 1) -> 0 (finish at 0)
+	loopEvents = 0;
+	finishEvents = 0;
+	act.reset().setLoop('pingpong', 2).play();
+	mixer.update(1.2); // bounces at 1.0 -> now at 0.8 heading back
+	assert.equal(loopEvents, 1);
+	assert.equal(finishEvents, 0);
+	assert.ok(Math.abs(act.time - 0.8) < 1e-5);
+	mixer.update(1.0); // finishes at 0
+	assert.equal(finishEvents, 1);
+	assert.equal(act.time, 0);
+	assert.equal(act.paused, true);
+
+	// 2. syncWith, halt, and mixer.setTime
+	const clip2: AnimationClip = {
+		name: 'Move2',
+		duration: 1,
+		tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 20, 0, 0]), interpolation: 'LINEAR' }],
+	};
+	act.reset().setLoop('repeat', Infinity).play();
+	act.timeScale = 2;
+	mixer.update(0.2); // act.time = 0.4
+	const act2 = mixer.clipAction(clip2).syncWith(act);
+	assert.ok(Math.abs(act2.time - 0.4) < 1e-6);
+	assert.equal(act2.timeScale, 2);
+
+	act.halt(1.0);
+	mixer.update(0.5);
+	assert.ok(Math.abs(act.timeScale - 1.0) < 1e-6, 'halt ramps timeScale halfway to 0');
+	mixer.update(0.5);
+	assert.ok(Math.abs(act.timeScale) < 1e-6, 'halt reaches timeScale 0');
+	assert.equal(act.paused, true, 'halt pauses at timeScale 0');
+
+	act.timeScale = 1;
+	act.play(); // resume after halting
+	mixer.setTime(0.25);
+	assert.ok(Math.abs(mixer.time - 0.25) < 1e-6);
+	assert.ok(Math.abs(node.position[0] - 2.5) < 1e-5, 'mixer.setTime jumps whole mixer to 0.25s');
+
+	// 3. uncacheClip, uncacheRoot, and dispose release references cleanly
+	assert.equal(mixer.cachedClipCount, 2);
+	assert.equal(mixer.bindingCount, 1);
+	mixer.uncacheClip(clip);
+	assert.equal(mixer.cachedClipCount, 1);
+	assert.equal(mixer.bindingCount, 1, 'clip2 still references node binding');
+	mixer.uncacheClip(clip2);
+	assert.equal(mixer.cachedClipCount, 0);
+	assert.equal(mixer.bindingCount, 0, 'orphaned binding pruned once last referencing clip is uncached');
+
+	const charRoot = new SceneNode({ name: 'Character' });
+	const hand = new SceneNode({ name: 'Hand' });
+	charRoot.add(hand);
+	const waveClip: AnimationClip = {
+		name: 'Wave',
+		duration: 1,
+		tracks: [{ target: hand, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 2, 3]), interpolation: 'LINEAR' }],
+	};
+	mixer.clipAction(waveClip).play();
+	mixer.update(0.5);
+	assert.equal(mixer.cachedClipCount, 1);
+	assert.equal(mixer.bindingCount, 1);
+	mixer.uncacheRoot(charRoot);
+	assert.equal(mixer.cachedClipCount, 0, 'uncacheRoot drops clips referencing removed character subtree');
+	assert.equal(mixer.bindingCount, 0, 'uncacheRoot releases all bindings in removed character subtree');
+
+	// 4. Arbitrary property tracks: material baseColor, light intensity, camera fovRad (including blending + rest pose)
+	const mat = { baseColor: [1, 0, 0, 1] as [number, number, number, number], roughness: 0.2 };
+	const light = { intensity: 1.0 };
+	const cam = { fovRad: 1.0 };
+	const propClip: AnimationClip = {
+		name: 'FadeScene',
+		duration: 1,
+		tracks: [
+			{ target: vectorProperty(mat, 'baseColor', 4), path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([1, 0, 0, 1, 0, 0, 1, 1]), interpolation: 'LINEAR' },
+			{ target: scalarProperty(light, 'intensity'), path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([1, 5]), interpolation: 'LINEAR' },
+			{ target: scalarProperty(cam, 'fovRad'), path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([1.0, 2.0]), interpolation: 'LINEAR' },
+		],
+	};
+	const propAct = mixer.clipAction(propClip).setLoop('once', 1).play();
+	mixer.update(0.5);
+	assert.ok(Math.abs(mat.baseColor[0] - 0.5) < 1e-5 && Math.abs(mat.baseColor[2] - 0.5) < 1e-5, 'material baseColor animated');
+	assert.ok(Math.abs(light.intensity - 3.0) < 1e-5, 'light intensity animated');
+	assert.ok(Math.abs(cam.fovRad - 1.5) < 1e-5, 'camera fovRad animated');
+
+	// Rest-pose blend works on arbitrary properties too
+	propAct.weight = 0.5;
+	mixer.update(0);
+	assert.ok(Math.abs(light.intensity - 2.0) < 1e-5, 'half weight blends halfway from rest (1) to target (3)');
+	propAct.stop();
+	mixer.update(0);
+	assert.ok(Math.abs(light.intensity - 1.0) < 1e-5, 'stopping restores rest intensity');
+	assert.ok(Math.abs(mat.baseColor[0] - 1.0) < 1e-5 && Math.abs(mat.baseColor[2]) < 1e-5, 'stopping restores rest baseColor');
+
+	mixer.dispose();
+	assert.equal(mixer.cachedClipCount, 0);
+	assert.equal(mixer.bindingCount, 0);
+});
+
+test('A material keeps its normal, occlusion and emissive textures alive until it is released', () => {
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	const scene = new SceneGraph();
+	const tex = (label: string) => uploadTexture(scene, renderer, label, { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4) });
+	const normalTexture = tex('N');
+	const occlusionTexture = tex('AO');
+	const emissiveTexture = tex('E');
+	const material = registerMaterial(scene, 'M', pbrMaterial({ normalTexture, occlusionTexture, emissiveTexture }));
+	for (const t of [normalTexture, occlusionTexture, emissiveTexture]) t.release();
+	for (const t of [normalTexture, occlusionTexture, emissiveTexture]) assert.equal(t.refCount, 1, 'the material still holds the texture');
+	material.release();
+	for (const t of [normalTexture, occlusionTexture, emissiveTexture]) assert.equal(t.refCount, 0, 'released with the material');
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0);
+});
+
+test('AnimationMixer: a crossfade reversed midway settles at full weight, and additive clips use one reference moment', () => {
+	const near = (a: number, b: number, msg: string) => assert.ok(Math.abs(a - b) < 1e-4, `${msg}: ${a} vs ${b}`);
+	const n = new SceneNode({ name: 'n', position: [0, 0, 0] });
+	const slide = (name: string, x: number): AnimationClip => ({
+		name,
+		duration: 1,
+		tracks: [{ target: n, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([x, 0, 0, x, 0, 0]), interpolation: 'LINEAR' }],
+	});
+	const mixer = new AnimationMixer();
+	const a = mixer.clipAction(slide('A', 10));
+	const b = mixer.clipAction(slide('B', 20));
+	a.play();
+	mixer.update(0.25);
+	a.crossFadeTo(b, 1);
+	mixer.update(0.5);
+	near(a.weight, 0.5, 'A halfway through fading out');
+	const aTime = a.time;
+	b.crossFadeTo(a, 1); // change of mind: back to A, from where it is
+	near(a.weight, 0.5, 'A does not jump to 0');
+	near(a.time, aTime, 'A keeps playing from where it was');
+	for (let i = 0; i < 20; i++) mixer.update(0.1);
+	near(a.weight, 1, 'A back to full weight');
+	assert.equal(b.enabled, false, 'B stopped after fading out');
+	near(n.position[0]!, 10, 'pose is all A, none of the rest pose');
+
+	// startAt: on the frame the action starts, it advances only by the time after the start.
+	const late = mixer.clipAction(slide('Late', 1));
+	mixer.stopAll();
+	late.reset().play().startAt(mixer.time + 0.3);
+	mixer.update(0.2);
+	near(late.time, 0, 'still waiting');
+	mixer.update(0.2);
+	near(late.time, 0.1, 'started 0.1 s into this frame');
+
+	// makeClipAdditive: the reference pose is one moment across tracks with different key times.
+	const m = new SceneNode({ name: 'm' });
+	const clip: AnimationClip = {
+		name: 'C',
+		duration: 2,
+		tracks: [
+			{ target: m, path: 'translation', times: new Float32Array([0, 1, 2]), values: new Float32Array([0, 0, 0, 1, 0, 0, 2, 0, 0]), interpolation: 'LINEAR' },
+			{ target: m, path: 'scale', times: new Float32Array([0, 2]), values: new Float32Array([1, 1, 1, 3, 3, 3]), interpolation: 'LINEAR' },
+		],
+	};
+	const additive = makeClipAdditive(clip, 1);
+	near(additive.tracks[0]!.values[3]!, 0, 'translation delta is 0 at t = 1');
+	near(additive.tracks[1]!.values[0]!, -1, 'scale reference is its value at t = 1 (2), not at its second key (3)');
+
+	// CUBICSPLINE rotations: the additive delta equals inv(ref) × original at any time, tangents included.
+	const r = new SceneNode({ name: 'r' });
+	const q = (deg: number) => [0, Math.sin((deg * Math.PI) / 360), 0, Math.cos((deg * Math.PI) / 360)];
+	const cubic: KeyframeTrack = {
+		target: r,
+		path: 'rotation',
+		times: new Float32Array([0, 1]),
+		values: new Float32Array([0, 0.3, 0, 0, ...q(20), 0, 0.5, 0, 0, 0, 0.2, 0, 0, ...q(90), 0, 0.4, 0, 0]),
+		interpolation: 'CUBICSPLINE',
+	};
+	const addCubic = makeClipAdditive({ name: 'R', duration: 1, tracks: [cubic] });
+	const orig = new Float32Array(4), delta = new Float32Array(4);
+	evaluateTrack(cubic, 0.4, orig);
+	evaluateTrack(addCubic.tracks[0]!, 0.4, delta);
+	const angle = (v: Float32Array) => (2 * Math.atan2(v[1]!, v[3]!) * 180) / Math.PI;
+	near(angle(delta), angle(orig) - 20, 'delta rotation = original minus the 20° reference');
+
+	// Additive weight 2 doubles a rotation's angle, as it doubles a translation.
+	const s = new SceneNode({ name: 's' });
+	const turn: AnimationClip = {
+		name: 'Turn',
+		duration: 1,
+		tracks: [
+			{ target: s, path: 'rotation', times: new Float32Array([0]), values: new Float32Array(q(30)), interpolation: 'LINEAR' },
+			{ target: s, path: 'translation', times: new Float32Array([0]), values: new Float32Array([1, 0, 0]), interpolation: 'LINEAR' },
+		],
+	};
+	const mixer2 = new AnimationMixer();
+	const layer = mixer2.clipAction(turn);
+	layer.blendMode = 'additive';
+	layer.weight = 2;
+	layer.play();
+	mixer2.update(0.1);
+	near((2 * Math.atan2(s.quaternion[1]!, s.quaternion[3]!) * 180) / Math.PI, 60, 'rotation angle doubled');
+	near(s.position[0]!, 2, 'translation doubled');
+});
+
+test('AnimationMixer uncaching restores poses and releases shared clips; halt pauses; loop events on big steps; typed property helpers', () => {
+	const near = (a: number, b: number, msg: string) => assert.ok(Math.abs(a - b) < 1e-4, `${msg}: ${a} vs ${b}`);
+	const slide = (name: string, ...nodes: SceneNode[]): AnimationClip => ({
+		name,
+		duration: 1,
+		tracks: nodes.map((target) => ({ target, path: 'translation' as const, times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 10, 0, 0]), interpolation: 'LINEAR' as const })),
+	});
+
+	// uncacheOwner on a node that shares a clip with another node: the clip goes, both return to rest, nothing re-binds.
+	const a = new SceneNode({ name: 'a' });
+	const b = new SceneNode({ name: 'b' });
+	const mixer = new AnimationMixer();
+	mixer.clipAction(slide('AB', a, b)).play();
+	mixer.update(0.5);
+	near(a.position[0]!, 5, 'a animated');
+	mixer.uncacheOwner(a);
+	assert.equal(mixer.cachedClipCount, 0, 'the clip that animates a is removed');
+	assert.equal(mixer.bindingCount, 0, 'no binding left');
+	near(a.position[0]!, 0, 'a back at rest');
+	near(b.position[0]!, 0, 'b back at rest (its clip was removed too)');
+	mixer.update(0.1);
+	assert.equal(mixer.bindingCount, 0, 'a is not re-bound on the next update');
+
+	// uncacheClip on a node that stays in the scene returns it to rest; a binding another clip uses stays.
+	const c = new SceneNode({ name: 'c' });
+	const walk = slide('Walk', c);
+	const run = slide('Run', c);
+	mixer.clipAction(walk).play();
+	mixer.clipAction(run);
+	mixer.update(0.5);
+	mixer.uncacheClip(walk);
+	assert.equal(mixer.bindingCount, 1, 'Run still uses c.translation');
+	mixer.uncacheClip(run);
+	near(c.position[0]!, 0, 'c back at rest once no clip drives it');
+
+	// dispose() restores too.
+	const d = new SceneNode({ name: 'd' });
+	mixer.clipAction(slide('D', d)).play();
+	mixer.update(0.5);
+	mixer.dispose();
+	near(d.position[0]!, 0, 'dispose restores rest');
+
+	// halt() ramps the speed to 0 and then pauses, as in Three.js.
+	const m2 = new AnimationMixer();
+	const h = m2.clipAction(slide('H', new SceneNode({ name: 'h' }))).play();
+	h.halt(0.5);
+	for (let i = 0; i < 10; i++) m2.update(0.1);
+	assert.equal(h.timeScale, 0);
+	assert.equal(h.paused, true, 'paused after halting');
+
+	// One big step through a finite repeat reports the intermediate loop boundaries and the finish.
+	const m3 = new AnimationMixer();
+	const r = m3.clipAction(slide('R', new SceneNode({ name: 'r' })));
+	r.setLoop('repeat', 3).play();
+	let loops = 0;
+	let finished = 0;
+	m3.on('loop', (e) => (loops += e.loopDelta));
+	m3.on('finished', () => finished++);
+	m3.update(5);
+	assert.equal(loops, 2, 'two boundaries crossed before the third, final cycle ends');
+	assert.equal(finished, 1);
+
+	// Property helpers only accept number and number-array fields.
+	const n = new SceneNode({ name: 'n' });
+	const light = { intensity: 1, color: [1, 1, 1] as [number, number, number], name: 'L' };
+	scalarProperty(light, 'intensity');
+	vectorProperty(light, 'color', 3);
+	// @ts-expect-error: a string field
+	scalarProperty(light, 'name');
+	// @ts-expect-error: an array of nodes
+	vectorProperty(n, 'children', 3);
+	// @ts-expect-error: a number field is not an array
+	vectorProperty(light, 'intensity', 1);
+});
+
+test('Skinning takes 8 bones per vertex (JOINTS_1 / WEIGHTS_1) on the CPU and in the GPU bounds', () => {
+	// Each vertex is pulled by 8 joints that translate by distinct offsets; the result is their weighted mean.
+	const vc = 6;
+	const positions = new Float32Array(vc * 3);
+	const joints = new Uint16Array(vc * 8);
+	const weights = new Float32Array(vc * 8);
+	for (let v = 0; v < vc; v++) {
+		positions.set([v, 0, 0], v * 3);
+		for (let k = 0; k < 8; k++) {
+			joints[v * 8 + k] = (v + k) % 8;
+			weights[v * 8 + k] = k + 1 + v; // unnormalized on purpose
+		}
+	}
+	const geometry = { positions, normals: new Float32Array(vc * 3).fill(0), indices: new Uint16Array([0, 1, 2]), bounds: computeAABBFromPositions(positions), joints, weights };
+	assert.equal(jointInfluences(geometry), 8);
+	assert.equal(jointInfluences({ ...geometry, joints: joints.subarray(0, vc * 4), weights: weights.subarray(0, vc * 4) }), 4);
+	const offsets: Vec3[] = Array.from({ length: 8 }, (_, j) => [j * 10, j * j, -j]);
+	const nodes = offsets.map((p, j) => new SceneNode({ name: `J${j}`, position: p }));
+	nodes.forEach((n) => n.updateWorldMatrices(false));
+	const skin = { joints: nodes };
+	const outPos = new Float32Array(vc * 3);
+	const outNrm = new Float32Array(vc * 3);
+	deformGeometry(geometry, undefined, skin, createMat4(), outPos, outNrm);
+	for (let v = 0; v < vc; v++) {
+		let sum = 0;
+		const expect = [v, 0, 0];
+		for (let k = 0; k < 8; k++) sum += weights[v * 8 + k]!;
+		for (let k = 0; k < 8; k++) {
+			const w = weights[v * 8 + k]! / sum;
+			const o = offsets[joints[v * 8 + k]!]!;
+			for (let c = 0; c < 3; c++) expect[c]! += o[c]! * w;
+		}
+		for (let c = 0; c < 3; c++) assert.ok(Math.abs(outPos[v * 3 + c]! - expect[c]!) < 1e-4, `vertex ${v} axis ${c}: ${outPos[v * 3 + c]} vs ${expect[c]}`);
+	}
+	// A bone that only appears in the second set must still widen the conservative bounds.
+	const lone = { ...geometry, joints: new Uint16Array(vc * 8), weights: new Float32Array(vc * 8) };
+	for (let v = 0; v < vc; v++) {
+		lone.joints[v * 8 + 6] = 7;
+		lone.weights[v * 8 + 6] = 1;
+	}
+	deformGeometry(lone, undefined, skin, createMat4(), outPos, outNrm);
+	const bounds = { min: [0, 0, 0] as Vec3, max: [0, 0, 0] as Vec3 };
+	deformedBounds(lone, new Uint32Array(0), new Float32Array(0), 0, computeSkinMatrices(skin, createMat4(), new Float32Array(8 * 16)), 8, bounds);
+	assert.equal(outPos[0], 70, 'joint 7 from the second set moves the vertex');
+	assert.ok(bounds.min[0] <= 70 && bounds.max[0] >= 75, `bounds [${bounds.min[0]}, ${bounds.max[0]}] cover the moved vertices`);
+});
+
+test('glTF: JOINTS_1 loads as 8 bones per vertex, unused sets are dropped, and past 8 the strongest are kept with a warning', async () => {
+	// One triangle with up to 3 sets of joints/weights (12 bones per vertex).
+	const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const indices = new Uint16Array([0, 1, 2, 0]);
+	const sets = [0, 1, 2].map((s) => {
+		const j = new Uint16Array(12);
+		const w = new Float32Array(12);
+		for (let v = 0; v < 3; v++) for (let k = 0; k < 4; k++) {
+			j[v * 4 + k] = s * 4 + k;
+			w[v * 4 + k] = s === 2 && k === 0 ? 0.5 : (s * 4 + k + 1) / 100; // bone 8 is the strongest of all
+		}
+		return { j, w };
+	});
+	const chunks: Uint8Array[] = [positions, indices, ...sets.flatMap((s) => [s.j, s.w]), new Float32Array(12)].map((a) => new Uint8Array(a.buffer));
+	const offsets: number[] = [];
+	let total = 0;
+	for (const c of chunks) {
+		offsets.push(total);
+		total = (total + c.byteLength + 3) & ~3;
+	}
+	const bin = new Uint8Array(total);
+	chunks.forEach((c, i) => bin.set(c, offsets[i]!));
+	const doc = (attrs: Record<string, number>): Record<string, unknown> => ({
+		asset: { version: '2.0' },
+		scenes: [{ nodes: [0] }],
+		nodes: [{ mesh: 0, skin: 0 }, ...Array.from({ length: 12 }, (_, i) => ({ name: `J${i}` }))],
+		skins: [{ joints: Array.from({ length: 12 }, (_, i) => i + 1) }],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0, ...attrs }, indices: 1 }] }],
+		bufferViews: chunks.map((c, i) => ({ buffer: 0, byteOffset: offsets[i]!, byteLength: c.byteLength })),
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+			...[2, 3, 4, 5, 6, 7].map((bv) => ({ bufferView: bv, componentType: bv % 2 === 0 ? 5123 : 5126, count: 3, type: 'VEC4' })),
+			{ bufferView: 8, componentType: 5126, count: 3, type: 'VEC4' }, // all-zero weights
+		],
+	});
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const seen: string[] = [];
+	const onWarning = (m: string): void => void seen.push(m);
+
+	using two = await loadGLTF(doc({ JOINTS_0: 2, WEIGHTS_0: 3, JOINTS_1: 4, WEIGHTS_1: 5 }), [bin], scene, renderer, { onWarning });
+	const g2 = two.geometries[0]!.value;
+	assert.equal(g2.joints?.length, 24, '8 bones a vertex');
+	assert.deepEqual([...g2.joints!.subarray(0, 8)], [0, 1, 2, 3, 4, 5, 6, 7]);
+	assert.equal(two.warnings.length, 0);
+
+	using unused = await loadGLTF(doc({ JOINTS_0: 2, WEIGHTS_0: 3, JOINTS_1: 4, WEIGHTS_1: 8 }), [bin], scene, renderer, { onWarning });
+	assert.equal(unused.geometries[0]!.value.joints?.length, 12, 'a second set with no weight stays at 4 bones a vertex');
+
+	using three = await loadGLTF(doc({ JOINTS_0: 2, WEIGHTS_0: 3, JOINTS_1: 4, WEIGHTS_1: 5, JOINTS_2: 6, WEIGHTS_2: 7 }), [bin], scene, renderer, { onWarning });
+	const g3 = three.geometries[0]!.value;
+	assert.equal(g3.joints?.length, 24);
+	assert.deepEqual([...g3.joints!.subarray(0, 8)].sort((a, b) => a - b), [4, 5, 6, 7, 8, 9, 10, 11], 'the 8 strongest bones are kept');
+	assert.equal(g3.weights![0], 0.5);
+	assert.equal(three.warnings.length, 1);
+	assert.match(three.warnings[0]!, /12 bones per vertex; keeping the 8 strongest/);
+	assert.deepEqual(seen, three.warnings);
+});
+
+// ---- glTF extensions ----
+
+/** Packs typed arrays into one 4-byte-aligned binary buffer with a bufferView each. */
+const packBin = (arrays: ArrayBufferView[]): { bin: Uint8Array; bufferViews: Array<{ buffer: number; byteOffset: number; byteLength: number }> } => {
+	const bufferViews: Array<{ buffer: number; byteOffset: number; byteLength: number }> = [];
+	let total = 0;
+	for (const a of arrays) {
+		bufferViews.push({ buffer: 0, byteOffset: total, byteLength: a.byteLength });
+		total = (total + a.byteLength + 3) & ~3;
+	}
+	const bin = new Uint8Array(total);
+	arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), bufferViews[i]!.byteOffset));
+	return { bin, bufferViews };
+};
+const physicalShadingSource = (target: 'wgsl' | 'glsl'): string => physicalShading[target](createPhysicalMaterial(), '');
+const fromBase64 = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const triangle = packBin([new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0])]);
+const triangleDoc = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+	asset: { version: '2.0' },
+	scenes: [{ nodes: [0] }],
+	nodes: [{ mesh: 0 }],
+	meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+	bufferViews: triangle.bufferViews,
+	accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' }],
+	...extra,
+});
+
+test('glTF: KHR_lights_punctual lights load with their units, cones and range, and shine along the node -Z', async () => {
+	const half = Math.SQRT1_2;
+	const doc = triangleDoc({
+		extensionsUsed: ['KHR_lights_punctual'],
+		extensions: {
+			KHR_lights_punctual: {
+				lights: [
+					{ name: 'Sun', type: 'directional', color: [1, 0.9, 0.8], intensity: 3 },
+					{ name: 'Bulb', type: 'point', intensity: 40, range: 6 },
+					{ name: 'Cone', type: 'spot', color: [0, 0, 1], intensity: 12, spot: { innerConeAngle: 0.2, outerConeAngle: 0.8 } },
+				],
+			},
+		},
+		scenes: [{ nodes: [0, 1, 2, 3] }],
+		nodes: [
+			{ mesh: 0, extensions: { KHR_lights_punctual: { light: 2 } } }, // a mesh node: the light becomes a child
+			{ name: 'SunNode', rotation: [-half, 0, 0, half], extensions: { KHR_lights_punctual: { light: 0 } } }, // -Z turned to -Y
+			{ name: 'BulbNode', translation: [1, 2, 3], extensions: { KHR_lights_punctual: { light: 1 } } },
+			{ name: 'Broken', extensions: { KHR_lights_punctual: { light: 9 } } },
+		],
+	});
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const warnings: string[] = [];
+	using loaded = await loadGLTF(doc, [triangle.bin], scene, renderer, { onWarning: (m) => void warnings.push(m) });
+	assert.equal(loaded.lights.length, 3);
+	const [spot, sun, bulb] = loaded.lights.map((n) => n.attachment);
+	assert.deepEqual(sun, { kind: 'directional-light', color: [1, 0.9, 0.8], intensity: 3, castShadow: false, direction: [0, 0, -1] });
+	assert.deepEqual(bulb, { kind: 'point-light', color: [1, 1, 1], intensity: 40, castShadow: false, decay: 2, range: 6 });
+	assert.equal(spot?.kind, 'spot-light');
+	if (spot?.kind === 'spot-light') {
+		assert.equal(spot.angle, 0.8);
+		assert.ok(Math.abs(spot.penumbra! - 0.75) < 1e-9, 'penumbra = 1 - inner / outer');
+	}
+	assert.equal(loaded.lights[0]!.parent?.attachment?.kind, 'mesh', 'a light on a mesh node is a child of it');
+	assert.match(warnings.join('\n'), /node "Broken" references light 9/);
+
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const fu = backend.lastFrameUniforms!;
+	const lights = Array.from({ length: fu[FRAME_LAYOUT.lightCount]! }, (_, i) => fu.subarray(FRAME_LAYOUT.lights + i * 16, FRAME_LAYOUT.lights + i * 16 + 16));
+	const sunU = lights.find((l) => l[3] === 0)!;
+	assert.deepEqual([...sunU.subarray(4, 7)].map((x) => Math.round(x * 1e6) / 1e6), [0, -1, 0], 'the node rotation aims the sun straight down');
+	assert.deepEqual([...sunU.subarray(8, 11)].map((x) => Math.round(x * 1e6) / 1e6), [3, 2.7, 2.4], 'lux used as the intensity');
+	const spotU = lights.find((l) => l[3] === 2)!;
+	assert.deepEqual([...spotU.subarray(4, 7)], [0, 0, -1], 'an unrotated spot points down -Z, not at the origin');
+
+	using none = await loadGLTF(doc, [triangle.bin], new SceneGraph(), renderer, { lights: false, onWarning: () => {} });
+	assert.equal(none.lights.length, 0);
+});
+
+test('glTF: KHR_materials_* map to the physical and unlit models and load extension textures', async () => {
+	const png = new Uint8Array([137, 80, 78, 71]);
+	const { bin: texBin, bufferViews: texViews } = packBin([png]);
+	const doc = triangleDoc({
+		extensionsUsed: ['KHR_materials_clearcoat', 'KHR_materials_sheen', 'KHR_materials_ior', 'KHR_materials_transmission', 'KHR_materials_specular', 'KHR_materials_iridescence', 'KHR_materials_unlit', 'KHR_materials_emissive_strength'],
+		bufferViews: [...triangle.bufferViews, ...texViews.map((v) => ({ ...v, buffer: 1 }))],
+		images: [{ bufferView: 1, mimeType: 'image/png' }],
+		textures: [{ source: 0 }],
+		materials: [
+			{
+				name: 'Car',
+				pbrMetallicRoughness: { baseColorFactor: [0.5, 0, 0, 1], metallicFactor: 0.2, roughnessFactor: 0.4 },
+				emissiveFactor: [0.1, 0.2, 0.3],
+				extensions: {
+					KHR_materials_clearcoat: { clearcoatFactor: 0.9, clearcoatRoughnessFactor: 0.05, clearcoatTexture: { index: 0 } },
+					KHR_materials_sheen: { sheenColorFactor: [0.2, 0.1, 0], sheenRoughnessFactor: 0.6 },
+					KHR_materials_ior: { ior: 1.8 },
+					KHR_materials_transmission: { transmissionFactor: 0.3 },
+					KHR_materials_specular: { specularFactor: 0.5, specularColorFactor: [1, 0.5, 0.25] },
+					KHR_materials_iridescence: { iridescenceFactor: 0.7, iridescenceIor: 1.4 },
+					KHR_materials_emissive_strength: { emissiveStrength: 5 },
+				},
+			},
+			{ name: 'Flat', pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] }, extensions: { KHR_materials_unlit: {} } },
+			{ name: 'Plain', pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] } },
+		],
+		meshes: [{ primitives: [0, 1, 2].map((material) => ({ attributes: { POSITION: 0 }, material })) }],
+	});
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const warnings: string[] = [];
+	using loaded = await loadGLTF(doc, [triangle.bin, texBin], scene, renderer, {
+		onWarning: (m) => void warnings.push(m),
+		decodeImage: () => ({ width: 1, height: 1, format: 'rgba8unorm-srgb', data: new Uint8Array([255, 255, 255, 255]) }),
+	});
+	const [car, flat, plain] = loaded.materials.map((m) => m.value);
+	assert.equal(car!.shading, 'physical');
+	assert.deepEqual(
+		{ ior: car!.ior, clearcoat: car!.clearcoat, clearcoatRoughness: car!.clearcoatRoughness, sheen: car!.sheen, sheenColor: car!.sheenColor, sheenRoughness: car!.sheenRoughness, transmission: car!.transmission, specularFactor: car!.specularFactor, specularColor: car!.specularColor, iridescence: car!.iridescence, iridescenceIOR: car!.iridescenceIOR, metallic: car!.metallic, roughness: car!.roughness },
+		{ ior: 1.8, clearcoat: 0.9, clearcoatRoughness: 0.05, sheen: 1, sheenColor: [0.2, 0.1, 0], sheenRoughness: 0.6, transmission: 0.3, specularFactor: 0.5, specularColor: [1, 0.5, 0.25], iridescence: 0.7, iridescenceIOR: 1.4, metallic: 0.2, roughness: 0.4 },
+	);
+	assert.ok(car!.clearcoatTexture, 'clearcoatTexture loaded onto physical material');
+	assert.equal(car!.clearcoatTexture?.value.format, 'rgba8unorm', 'clearcoatTexture uploaded linearly');
+	assert.deepEqual(car!.emissiveFactor!.map((x) => Math.round(x * 1e6) / 1e6), [0.5, 1, 1.5], 'emissive strength scales the emissive factor');
+	assert.equal(flat!.shading, 'unlit');
+	assert.deepEqual(flat!.baseColor, [0, 1, 0, 1]);
+	assert.equal(plain!.shading, undefined, 'materials without extensions stay on the default PBR model');
+	assert.deepEqual(warnings, []);
+
+	// All three draw, and the physical shader tints dielectric reflectance by specularColor and scales by specularFactor.
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.drawCalls, 3);
+	assert.match(physicalShadingSource('wgsl'), /vec3f\(iorRatio \* iorRatio\) \* mat\.u_specularColor/);
+	assert.match(physicalShadingSource('glsl'), /vec3\(iorRatio \* iorRatio\) \* u_specularColor/);
+});
+
+test('glTF: unsupported required extensions are refused, optional ones warned about, and KHR_mesh_quantization reads', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const load = (extra: Record<string, unknown>, opts = {}) => loadGLTF(triangleDoc(extra), [triangle.bin], scene, renderer, { onWarning: () => {}, ...opts });
+	await assert.rejects(() => load({ extensionsUsed: ['EXT_future'], extensionsRequired: ['EXT_future'] }), /requires EXT_future, which ather3d doesn't support/);
+	await assert.rejects(() => load({ extensionsUsed: ['KHR_draco_mesh_compression'], extensionsRequired: ['KHR_draco_mesh_compression'] }), /pass a Draco decoder as options\.decodeDraco/);
+	await assert.rejects(() => load({ extensionsUsed: ['KHR_texture_basisu'], extensionsRequired: ['KHR_texture_basisu'] }), /pass a Basis Universal transcoder as options\.transcodeBasis/);
+	await assert.rejects(() => load({ extensionsUsed: ['EXT_mesh_gpu_instancing'], extensionsRequired: ['EXT_mesh_gpu_instancing'] }), /requires EXT_mesh_gpu_instancing/);
+	const warned: string[] = [];
+	using ok = await load({ extensionsUsed: ['KHR_materials_variants', 'KHR_draco_mesh_compression', 'KHR_lights_punctual', 'KHR_texture_transform', 'KHR_meshopt_compression'] }, { onWarning: (m: string) => void warned.push(m) });
+	assert.deepEqual(warned, [
+		'ather3d/gltf: KHR_materials_variants is not supported; ignoring it',
+		'ather3d/gltf: KHR_draco_mesh_compression is not supported; ignoring it; using the uncompressed meshes',
+	]);
+	assert.deepEqual(ok.warnings, warned);
+
+	// Quantized attributes: int16 positions, int8 normalized normals, uint16 normalized UVs, uint8 normalized weights.
+	const q = packBin([
+		new Int16Array([0, 0, 0, 0, 100, 0, 0, 0, 0, 200, 0, 0]),
+		new Int8Array([0, 127, 0, 0, 0, 0, 127, 0, 0, -127, 0, 0]),
+		new Uint16Array([0, 0, 65535, 0, 0, 65535]),
+	]);
+	using quant = await loadGLTF({
+		asset: { version: '2.0' },
+		extensionsUsed: ['KHR_mesh_quantization'],
+		extensionsRequired: ['KHR_mesh_quantization'],
+		scenes: [{ nodes: [0] }],
+		nodes: [{ mesh: 0 }],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 } }] }],
+		bufferViews: q.bufferViews.map((v, i) => ({ ...v, byteStride: [8, 4, 4][i] })),
+		accessors: [
+			{ bufferView: 0, componentType: 5122, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5120, normalized: true, count: 3, type: 'VEC3' },
+			{ bufferView: 2, componentType: 5123, normalized: true, count: 3, type: 'VEC2' },
+		],
+	}, [q.bin], scene, renderer);
+	const g = quant.geometries[0]!.value;
+	assert.deepEqual([...g.positions], [0, 0, 0, 100, 0, 0, 0, 200, 0]);
+	assert.deepEqual([...g.normals], [0, 1, 0, 0, 0, 1, 0, -1, 0]);
+	assert.deepEqual([...g.uvs!], [0, 0, 1, 0, 0, 1]);
+});
+
+test('glTF: EXT_meshopt_compression decodes vertices, triangles and the octahedral, quaternion and exponential filters', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using loaded = await loadGLTF(meshoptGLTF, [fromBase64(meshoptBin)], scene, renderer);
+	const g = loaded.geometries[0]!.value;
+	const near = (a: ArrayLike<number>, b: readonly number[], eps: number, what: string): void => {
+		assert.equal(a.length, b.length, `${what} length`);
+		for (let i = 0; i < b.length; i++) assert.ok(Math.abs(a[i]! - b[i]!) <= eps, `${what}[${i}]: ${a[i]} vs ${b[i]}`);
+	};
+	near(g.positions, meshoptExpected.positions, 0, 'positions');
+	near(g.normals, meshoptExpected.normals, 1e-6, 'normals');
+	near(g.indices, meshoptExpected.indices, 0, 'indices');
+	const [rotation, translation] = loaded.animations[0]!.tracks;
+	near(rotation!.values, meshoptExpected.rotations, 1e-6, 'rotations');
+	near(translation!.values, meshoptExpected.translations, 0, 'translations');
+	assert.ok(Math.abs(Math.hypot(...rotation!.values.subarray(4, 8)) - 1) < 1e-3, 'decoded quaternions are unit length');
+	assert.ok(g.normals.every((x) => Number.isFinite(x)));
+	// A corrupted stream is refused, not read as garbage.
+	const bad = fromBase64(meshoptBin);
+	bad[meshoptGLTF.bufferViews[0]!.extensions!.EXT_meshopt_compression.byteOffset] = 0x55;
+	await assert.rejects(() => loadGLTF(meshoptGLTF, [bad], scene, renderer), /malformed EXT_meshopt_compression data \(vertex header\)/);
+	assert.throws(() => decodeMeshopt(new Uint8Array([0xe1, 0, 0]), 3, 2, 'TRIANGLES'), /index data too short/);
+});
+
+test('glTF: KHR_draco_mesh_compression calls the app decoder with each attribute and reads its output', async () => {
+	// The primitive's accessors have no bufferView: only the (fake) Draco decoder can fill them.
+	const draco = packBin([new Uint8Array([1, 2, 3, 4])]);
+	const doc = {
+		asset: { version: '2.0' },
+		extensionsUsed: ['KHR_draco_mesh_compression'],
+		extensionsRequired: ['KHR_draco_mesh_compression'],
+		scenes: [{ nodes: [0] }],
+		nodes: [{ mesh: 0 }],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 2, extensions: { KHR_draco_mesh_compression: { bufferView: 0, attributes: { POSITION: 7, TEXCOORD_0: 9 } } } }] }],
+		bufferViews: draco.bufferViews,
+		accessors: [
+			{ componentType: 5126, count: 3, type: 'VEC3' },
+			{ componentType: 5123, normalized: true, count: 3, type: 'VEC2' },
+			{ componentType: 5123, count: 3, type: 'SCALAR' },
+		],
+	};
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	let seen: { data: number[]; request: Record<string, DracoAttributeRequest> } | undefined;
+	using loaded = await loadGLTF(doc, [draco.bin], scene, renderer, {
+		decodeDraco: (data, request) => {
+			seen = { data: [...data], request: { ...request } };
+			return { indices: new Uint32Array([2, 1, 0]), attributes: { POSITION: new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]), TEXCOORD_0: new Uint16Array([0, 0, 65535, 0, 0, 65535]) } };
+		},
+	});
+	assert.deepEqual(seen, {
+		data: [1, 2, 3, 4],
+		request: { POSITION: { id: 7, type: 'Float32Array', itemSize: 3 }, TEXCOORD_0: { id: 9, type: 'Uint16Array', itemSize: 2 } },
+	});
+	const g = loaded.geometries[0]!.value;
+	assert.deepEqual([...g.positions], [0, 0, 0, 2, 0, 0, 0, 2, 0]);
+	assert.deepEqual([...g.uvs!], [0, 0, 1, 0, 0, 1], 'normalized integer attributes stay normalized');
+	assert.deepEqual([...g.indices], [2, 1, 0]);
+	await assert.rejects(
+		() => loadGLTF(doc, [draco.bin], scene, renderer, { decodeDraco: () => ({ indices: new Uint32Array(3), attributes: { POSITION: new Float32Array(6), TEXCOORD_0: new Uint16Array(6) } }) }),
+		/returned 6 values for POSITION; the accessor expects 9/,
+	);
+	await assert.rejects(
+		() => loadGLTF(doc, [draco.bin], scene, renderer, { decodeDraco: () => ({ attributes: { POSITION: new Float32Array(9), TEXCOORD_0: new Uint16Array(6) } }) }),
+		/returned no indices/,
+	);
+});
+
+test('KTX2 headers are read; KHR_texture_basisu hands the app transcoder the device formats and uploads its output', async () => {
+	assert.deepEqual(readKTX2(fromBase64(uastcKTX2)), { width: 16, height: 16, levels: 5, codec: 'uastc', srgb: true, hasAlpha: true, vkFormat: 0, supercompression: 2 });
+	assert.deepEqual(readKTX2(fromBase64(etc1sKTX2)), { width: 16, height: 16, levels: 1, codec: 'etc1s', srgb: true, hasAlpha: true, vkFormat: 0, supercompression: 1 });
+	assert.equal(readKTX2(fromBase64(opaqueKTX2)).hasAlpha, false);
+	assert.throws(() => readKTX2(new Uint8Array(100)), /not a KTX2 file/);
+
+	const ktx = fromBase64(uastcKTX2);
+	const png = new Uint8Array([137, 80, 78, 71]);
+	const { bin, bufferViews } = packBin([ktx, png]);
+	const doc = (required: boolean): Record<string, unknown> => triangleDoc({
+		extensionsUsed: ['KHR_texture_basisu'],
+		...(required ? { extensionsRequired: ['KHR_texture_basisu'] } : {}),
+		bufferViews: [...triangle.bufferViews, ...bufferViews.map((v) => ({ ...v, buffer: 1 }))],
+		images: [{ bufferView: 1, mimeType: 'image/ktx2' }, { bufferView: 2, mimeType: 'image/png' }],
+		textures: [{ ...(required ? {} : { source: 1 }), extensions: { KHR_texture_basisu: { source: 0 } } }],
+		materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, normalTexture: { index: 0 } }],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+	});
+	const backend = new HeadlessMockBackend();
+	backend.compressedTextureFormats = new Set<CompressedTextureFormat>(['etc2-rgba8unorm', 'etc2-rgba8unorm-srgb', 'bc7-rgba-unorm', 'bc7-rgba-unorm-srgb']);
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	let call: { bytes: number; info: KTX2Info; formats: readonly CompressedTextureFormat[] } | undefined;
+	const level = (n: number): Uint8Array => new Uint8Array(Math.ceil(n / 4) ** 2 * 16);
+	using loaded = await loadGLTF(doc(true), [triangle.bin, bin], scene, renderer, {
+		transcodeBasis: (bytes, info, formats) => {
+			call = { bytes: bytes.byteLength, info, formats };
+			return { width: 16, height: 16, format: 'bc7-rgba-unorm-srgb', data: level(16), mipmaps: [level(8), level(4), level(2), level(1)], generateMipmaps: true };
+		},
+	});
+	assert.deepEqual(call?.formats, ['bc7-rgba-unorm', 'etc2-rgba8unorm'], 'supported unorm formats, best first');
+	assert.equal(call?.bytes, ktx.byteLength);
+	assert.equal(call?.info.levels, 5);
+	const [srgb, linear] = loaded.textures.map((t) => t.value);
+	assert.equal(srgb!.format, 'bc7-rgba-unorm-srgb', 'base color reads the texels as sRGB');
+	assert.equal(linear!.format, 'bc7-rgba-unorm', 'the normal map reads the same texels as linear');
+	assert.equal(srgb!.generateMipmaps, false, 'compressed textures never generate mipmaps');
+	assert.equal(srgb!.mipmaps?.length, 4);
+	assert.equal(backend.allocatedBytes >= 2 * 256, true, 'a 16x16 BC7 level is 256 bytes');
+
+	const fails = (format: string, width = 16) => assert.rejects(() => loadGLTF(doc(true), [triangle.bin, bin], scene, renderer, { transcodeBasis: () => ({ width, height: 16, format: format as 'bc7-rgba-unorm', data: level(16) }) }));
+	await fails('astc-4x4-unorm');
+	await fails('bc7-rgba-unorm', 18);
+
+	// Without a transcoder an optional KTX2 texture falls back to its PNG source.
+	const decoded: string[] = [];
+	using fallback = await loadGLTF(doc(false), [triangle.bin, bin], scene, renderer, {
+		onWarning: () => {},
+		decodeImage: (_bytes, mime) => (decoded.push(mime), { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4) }),
+	});
+	assert.deepEqual(decoded, ['image/png']);
+	assert.equal(fallback.textures[0]!.value.format, 'rgba8unorm-srgb');
+});
+
+test('Compressed textures upload block rows and given mip levels on WebGPU and WebGL 2, and only where the device supports them', async () => {
+	const writes: Array<{ level: number; bytes: number; bytesPerRow: number; size: [number, number] }> = [];
+	const created: Array<Record<string, unknown>> = [];
+	const samplers: Array<Record<string, unknown>> = [];
+	const device = {
+		features: { has: (f: string) => f === 'texture-compression-bc' },
+		queue: {
+			writeBuffer() {},
+			writeTexture(dst: { mipLevel?: number }, data: ArrayBufferView, layout: { bytesPerRow: number }, size: { width: number; height: number }) {
+				writes.push({ level: dst.mipLevel ?? 0, bytes: data.byteLength, bytesPerRow: layout.bytesPerRow, size: [size.width, size.height] });
+			},
+			submit() {},
+		},
+		createBuffer: () => ({ destroy() {} }),
+		createTexture: (d: Record<string, unknown>) => (created.push(d), { createView: () => ({}), destroy() {} }),
+		createSampler: (d: Record<string, unknown>) => (samplers.push(d), {}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+		createBindGroup: () => ({}),
+		createCommandEncoder: () => ({ beginRenderPass: () => ({}), finish: () => ({}) }),
+	} as unknown as GPUDeviceLike;
+	const gpu = new WebGPUBackend({ width: 8, height: 8 } as unknown as HTMLCanvasElement, { device, context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) }, format: 'bgra8unorm' });
+	await gpu.init();
+	assert.deepEqual([...gpu.compressedTextureFormats], ['bc7-rgba-unorm', 'bc7-rgba-unorm-srgb']);
+	writes.length = 0;
+	const block = (n: number): Uint8Array => new Uint8Array(n * 16);
+	gpu.createTexture({ label: 'bc7', width: 8, height: 8, format: 'bc7-rgba-unorm-srgb', usage: 'sampled', initialData: block(4), mipLevels: [block(1), block(1), block(1)] });
+	assert.equal(created.at(-1)!.mipLevelCount, 4);
+	assert.equal(created.at(-1)!.format, 'bc7-rgba-unorm-srgb');
+	assert.deepEqual(writes, [
+		{ level: 0, bytes: 64, bytesPerRow: 32, size: [8, 8] },
+		{ level: 1, bytes: 16, bytesPerRow: 16, size: [4, 4] },
+		{ level: 2, bytes: 16, bytesPerRow: 16, size: [4, 4] }, // 2x2 copies its whole 4x4 block
+		{ level: 3, bytes: 16, bytesPerRow: 16, size: [4, 4] },
+	]);
+	assert.equal(gpu.allocatedBytes >= 64, true);
+
+	const calls: unknown[][] = [];
+	const gl = new Proxy({
+		TEXTURE_2D: 0x0de1,
+		TEXTURE_MAX_LEVEL: 0x813d,
+		TEXTURE_MIN_FILTER: 0x2801,
+		LINEAR_MIPMAP_LINEAR: 0x2703,
+		createTexture: () => ({}),
+		createBuffer: () => ({}),
+		createFramebuffer: () => ({}),
+		getExtension: (name: string) => (name === 'WEBGL_compressed_texture_astc' ? {} : null),
+		compressedTexImage2D: (...a: unknown[]) => void calls.push(['compressedTexImage2D', ...a.slice(1, 5)]),
+		texParameteri: (_t: number, p: number, v: number) => void calls.push(['texParameteri', p, v]),
+	} as Record<string, unknown>, { get: (t, p: string) => (p in t ? t[p] : () => {}) }) as unknown as WebGL2RenderingContext;
+	const webgl = new WebGL2Backend({ width: 8, height: 8 } as unknown as HTMLCanvasElement, { gl });
+	await webgl.init();
+	assert.deepEqual([...webgl.compressedTextureFormats], ['astc-4x4-unorm', 'astc-4x4-unorm-srgb']);
+	calls.length = 0;
+	webgl.createTexture({ label: 'astc', width: 8, height: 4, format: 'astc-4x4-unorm-srgb', usage: 'sampled', initialData: block(2), mipLevels: [block(1)] });
+	assert.deepEqual(calls.filter((c) => c[0] === 'compressedTexImage2D'), [
+		['compressedTexImage2D', 0, 0x93d0, 8, 4],
+		['compressedTexImage2D', 1, 0x93d0, 4, 2],
+	]);
+	assert.ok(calls.some((c) => c[0] === 'texParameteri' && c[1] === 0x813d && c[2] === 1), 'max level = given levels');
+	assert.ok(calls.some((c) => c[0] === 'texParameteri' && c[1] === 0x2801 && c[2] === 0x2703), 'trilinear across the given levels');
+});
+
+test('glTF: all 12 physical extension textures, volume, anisotropy and dispersion load with packed texture deduplication and full lifecycle cleanup', async () => {
+	// 8 distinct images covering packed textures (clearcoat R+G, sheen RGB+A, specular RGB+A, iridescence R+G)
+	// and standalone maps (clearcoatNormal, transmission, thickness, anisotropy).
+	const imgs = Array.from({ length: 8 }, (_, i) => new Uint8Array([137, 80, 78, i]));
+	const { bin: texBin, bufferViews: texViews } = packBin(imgs);
+	const doc = triangleDoc({
+		extensionsUsed: [
+			'KHR_materials_clearcoat',
+			'KHR_materials_sheen',
+			'KHR_materials_ior',
+			'KHR_materials_transmission',
+			'KHR_materials_specular',
+			'KHR_materials_iridescence',
+			'KHR_materials_volume',
+			'KHR_materials_anisotropy',
+			'KHR_materials_dispersion',
+		],
+		bufferViews: [...triangle.bufferViews, ...texViews.map((v) => ({ ...v, buffer: 1 }))],
+		images: imgs.map((_, i) => ({ bufferView: i + 1, mimeType: 'image/png' })),
+		textures: imgs.map((_, i) => ({ source: i })),
+		materials: [
+			{
+				name: 'AllExtensions',
+				pbrMetallicRoughness: { baseColorFactor: [0.9, 0.95, 1, 1], metallicFactor: 0, roughnessFactor: 0.12 },
+				extensions: {
+					KHR_materials_ior: { ior: 1.65 },
+					KHR_materials_clearcoat: {
+						clearcoatFactor: 0.85,
+						clearcoatTexture: { index: 0 }, // shared R+G packed linear texture 0
+						clearcoatRoughnessFactor: 0.15,
+						clearcoatRoughnessTexture: { index: 0 },
+						clearcoatNormalTexture: { index: 1, scale: 0.6 },
+					},
+					KHR_materials_sheen: {
+						sheenColorFactor: [0.8, 0.4, 0.2],
+						sheenColorTexture: { index: 2 }, // shared RGB (sRGB) + A (linear roughness) texture 2
+						sheenRoughnessFactor: 0.35,
+						sheenRoughnessTexture: { index: 2 },
+					},
+					KHR_materials_transmission: {
+						transmissionFactor: 0.9,
+						transmissionTexture: { index: 3 },
+					},
+					KHR_materials_specular: {
+						specularFactor: 0.75,
+						specularColorFactor: [0.9, 0.8, 1.0],
+						specularTexture: { index: 4 }, // shared A (linear strength) + RGB (sRGB tint) texture 4
+						specularColorTexture: { index: 4 },
+					},
+					KHR_materials_iridescence: {
+						iridescenceFactor: 0.6,
+						iridescenceIor: 1.45,
+						iridescenceThicknessMinimum: 120,
+						iridescenceThicknessMaximum: 480,
+						iridescenceTexture: { index: 5 }, // shared R+G packed linear texture 5
+						iridescenceThicknessTexture: { index: 5 },
+					},
+					KHR_materials_volume: {
+						thicknessFactor: 2.5,
+						thicknessTexture: { index: 6 },
+						attenuationDistance: 4.0,
+						attenuationColor: [0.2, 0.8, 0.9],
+					},
+					KHR_materials_anisotropy: {
+						anisotropyStrength: 0.7,
+						anisotropyRotation: 1.25,
+						anisotropyTexture: { index: 7 },
+					},
+					KHR_materials_dispersion: {
+						dispersion: 0.45,
+					},
+				},
+			},
+		],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+	});
+
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	const scene = new SceneGraph();
+	const warnings: string[] = [];
+	const loaded = await loadGLTF(doc, [triangle.bin, texBin], scene, renderer, {
+		onWarning: (m) => void warnings.push(m),
+		decodeImage: () => ({ width: 2, height: 2, format: 'rgba8unorm-srgb', data: new Uint8Array(16).fill(200) }),
+	});
+	assert.deepEqual(warnings, []);
+	// 8 distinct textures uploaded: packed RGB+A sheen (2) and specular (4) share their single sRGB upload!
+	assert.equal(loaded.textures.length, 8, 'packed RGB+A sheen and specular maps share a single GPU texture upload');
+	const m = loaded.materials[0]!.value;
+	assert.equal(m.shading, 'physical');
+	assert.equal(m.clearcoatTexture, m.clearcoatRoughnessTexture, 'packed clearcoat R+G shares handle');
+	assert.equal(m.clearcoatTexture?.value.format, 'rgba8unorm');
+	assert.equal(m.clearcoatNormalTexture?.value.format, 'rgba8unorm');
+	assert.equal(m.clearcoatNormalScale, 0.6);
+	assert.equal(m.sheenColorTexture, m.sheenRoughnessTexture, 'packed sheen RGB+A shares sRGB handle');
+	assert.equal(m.sheenColorTexture?.value.format, 'rgba8unorm-srgb');
+	assert.equal(m.transmissionTexture?.value.format, 'rgba8unorm');
+	assert.equal(m.specularColorTexture, m.specularTexture, 'packed specular RGB+A shares sRGB handle');
+	assert.equal(m.specularColorTexture?.value.format, 'rgba8unorm-srgb');
+	assert.equal(m.iridescenceTexture, m.iridescenceThicknessTexture, 'packed iridescence R+G shares handle');
+	assert.deepEqual(m.iridescenceThicknessRange, [120, 480]);
+	assert.equal(m.thickness, 2.5);
+	assert.equal(m.thicknessTexture?.value.format, 'rgba8unorm');
+	assert.equal(m.attenuationDistance, 4.0);
+	assert.deepEqual(m.attenuationColor, [0.2, 0.8, 0.9]);
+	assert.equal(m.anisotropy, 0.7);
+	assert.equal(m.anisotropyRotation, 1.25);
+	assert.equal(m.anisotropyTexture?.value.format, 'rgba8unorm');
+	assert.equal(m.dispersion, 0.45);
+
+	// Render and inspect packed uniform slots 34..45 + deduplicated pipeline texture declarations
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.drawCalls, 1);
+	const mu = backend.lastMaterialUniforms!;
+	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS);
+	assert.ok(Math.abs(mu[34]! - 0.6) < 1e-6, 'u_clearcoatNormalScale at 34');
+	assert.ok(Math.abs(mu[35]! - 0.75) < 1e-6, 'u_specularFactor at 35');
+	assert.deepEqual([...mu.subarray(36, 39)].map((x) => Math.round(x * 100) / 100), [0.2, 0.8, 0.9], 'u_attenuationColor at 36..38');
+	assert.ok(Math.abs(mu[39]! - 0.25) < 1e-6, 'u_invAttenuationDist = 1 / 4 at 39');
+	assert.ok(Math.abs(mu[40]! - 2.5) < 1e-6, 'u_thickness at 40');
+	assert.ok(Math.abs(mu[41]! - 0.45) < 1e-6, 'u_dispersion at 41');
+	assert.ok(Math.abs(mu[42]! - 0.7) < 1e-6, 'u_anisotropy at 42');
+	assert.ok(Math.abs(mu[43]! - 1.25) < 1e-6, 'u_anisotropyRotation at 43');
+	assert.equal(mu[44], 120, 'u_iridescenceThicknessMin at 44');
+	assert.equal(mu[45], 480, 'u_iridescenceThicknessMax at 45');
+
+	// Verify Three.js interop carries volume, anisotropy, dispersion, specularIntensity and uv1
+	const threeMat = importThreeMaterial({
+		type: 'MeshPhysicalMaterial',
+		specularIntensity: 0.4,
+		thickness: 1.5,
+		attenuationDistance: 2.0,
+		attenuationColor: { r: 0.3, g: 0.7, b: 0.9 },
+		anisotropy: 0.8,
+		anisotropyRotation: 0.5,
+		dispersion: 0.3,
+		iridescenceThicknessRange: [150, 350],
+	});
+	assert.equal(threeMat.specularFactor, 0.4);
+	assert.equal(threeMat.thickness, 1.5);
+	assert.equal(threeMat.attenuationDistance, 2.0);
+	assert.deepEqual(threeMat.attenuationColor, [0.3, 0.7, 0.9]);
+	assert.equal(threeMat.anisotropy, 0.8);
+	assert.equal(threeMat.anisotropyRotation, 0.5);
+	assert.equal(threeMat.dispersion, 0.3);
+	assert.deepEqual(threeMat.iridescenceThicknessRange, [150, 350]);
+	const uv1Arr = new Float32Array([0, 0, 1, 0, 0, 1]);
+	const threeGeo = importThreeGeometry({
+		attributes: {
+			position: { array: new Float32Array(9), itemSize: 3 },
+			uv1: { array: uv1Arr, itemSize: 2 },
+		},
+	});
+	assert.equal(threeGeo.uvs1, uv1Arr, 'zero-copy uv1 import');
+
+	// Disposing everything frees 100% of retained texture handles and GPU bytes
+	loaded.dispose();
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0);
+});
+
+test('glTF: KHR_texture_transform and TEXCOORD_1 pack deduplicated UV matrices, emit uvXform + uv1 shaders, and fall back safely', async () => {
+	const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const uv0 = new Float32Array([0, 0, 1, 0, 0, 1]);
+	const uv1 = new Float32Array([0.2, 0.3, 0.8, 0.3, 0.2, 0.9]);
+	const png = new Uint8Array([137, 80, 78, 71]);
+	const { bin, bufferViews } = packBin([pos, uv0, uv1, png]);
+	const rot = Math.PI / 6;
+	const doc = {
+		asset: { version: '2.0' },
+		extensionsUsed: ['KHR_texture_transform', 'KHR_materials_clearcoat'],
+		scenes: [{ nodes: [0] }],
+		nodes: [{ mesh: 0 }],
+		bufferViews,
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+			{ bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+			{ bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+		],
+		images: [{ bufferView: 3, mimeType: 'image/png' }],
+		textures: [{ source: 0 }],
+		materials: [
+			{
+				name: 'Tiled',
+				pbrMetallicRoughness: {
+					baseColorTexture: {
+						index: 0,
+						texCoord: 0,
+						extensions: { KHR_texture_transform: { offset: [0.25, -0.5], rotation: rot, scale: [2, 3], texCoord: 1 } },
+					},
+				},
+				// Identical transform on clearcoatTexture must share the same u_uvTransforms matrix slot!
+				extensions: {
+					KHR_materials_clearcoat: {
+						clearcoatFactor: 1,
+						clearcoatTexture: {
+							index: 0,
+							extensions: { KHR_texture_transform: { offset: [0.25, -0.5], rotation: rot, scale: [2, 3] } },
+						},
+					},
+				},
+				// TEXCOORD_4 is past the 4 supported sets: it warns once and falls back to TEXCOORD_0.
+				normalTexture: { index: 0, texCoord: 4 },
+				occlusionTexture: { index: 0, texCoord: 3 },
+			},
+		],
+		meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1, TEXCOORD_1: 2, TEXCOORD_3: 3 }, material: 0 }] }],
+	};
+
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const warnings: string[] = [];
+	using loaded = await loadGLTF(doc, [bin], scene, renderer, {
+		onWarning: (m) => void warnings.push(m),
+		decodeImage: () => ({ width: 2, height: 2, format: 'rgba8unorm-srgb', data: new Uint8Array(16).fill(255) }),
+	});
+	assert.deepEqual([...loaded.geometries[0]!.value.uvs1!].map((x) => Math.round(x * 10) / 10), [0.2, 0.3, 0.8, 0.3, 0.2, 0.9]);
+	assert.equal(loaded.geometries[0]!.value.uvs2, undefined);
+	assert.deepEqual([...loaded.geometries[0]!.value.uvs3!], [...loaded.geometries[0]!.value.uvs!], 'TEXCOORD_3 loads into uvs3');
+	assert.deepEqual(warnings, [
+		'ather3d/gltf: material "Tiled": normal requests TEXCOORD_4, which is not supported; using TEXCOORD_0',
+	]);
+	const mat = loaded.materials[0]!.value;
+	assert.deepEqual(mat.textureTransforms?.baseColor, { offset: [0.25, -0.5], rotation: rot, scale: [2, 3], texCoord: 1 });
+	assert.deepEqual(mat.textureTransforms?.clearcoat, { offset: [0.25, -0.5], rotation: rot, scale: [2, 3] });
+	assert.equal(mat.textureTransforms?.normal, undefined);
+	assert.deepEqual(mat.textureTransforms?.occlusion, { texCoord: 3 });
+
+	// Also add a mesh WITHOUT uvs1 using the same material to exercise the lazy zero-UV1 fallback buffer.
+	using plainBox = uploadGeometry(scene, renderer, 'NoUV1', createBoxGeometry(1));
+	scene.add(new SceneNode({ name: 'FallbackMesh', attachment: { kind: 'mesh', geometry: plainBox, material: loaded.materials[0]!.retain(), castShadow: false, receiveShadow: false } }));
+
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.drawCalls, 2);
+	assert.ok(
+		[...(backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines.values()].some((p) => p.uvSets === 0b1010),
+		'the pipeline reads TEXCOORD_1 and TEXCOORD_3 (uvSets bits 1 and 3)',
+	);
+
+	// baseColor and clearcoat share identical offset/rotation/scale -> 1 deduplicated UV transform (52 + 8 = 60 floats).
+	const mu = backend.lastMaterialUniforms!;
+	const uv0Off = MATERIAL_UNIFORM_FLOATS;
+	assert.equal(mu.length, uv0Off + 8, '1 deduplicated UV transform matrix appended (60 floats)');
+	const c = Math.cos(rot);
+	const s = Math.sin(rot);
+	assert.ok(Math.abs(mu[uv0Off]! - c * 2) < 1e-6 && Math.abs(mu[uv0Off + 1]! - s * 2) < 1e-6);
+	assert.ok(Math.abs(mu[uv0Off + 2]! - -s * 3) < 1e-6 && Math.abs(mu[uv0Off + 3]! - c * 3) < 1e-6);
+	assert.ok(Math.abs(mu[uv0Off + 4]! - 0.25) < 1e-6 && Math.abs(mu[uv0Off + 5]! - -0.5) < 1e-6);
+
+	// Check WGSL & GLSL codegen for uv1 attribute + uvXform + shared sampleFrom
+	const graph = createPhysicalMaterial({
+		textures: [
+			{ slot: 'baseColor', uvSet: 1, uvTransform: 0 },
+			{ slot: 'clearcoat', uvSet: 0, uvTransform: 0 },
+			{ slot: 'clearcoatRoughness', sampleFrom: 'clearcoat', uvSet: 0, uvTransform: 0 },
+		],
+		uvTransformCount: 1,
+	});
+	const wgsl = compileToWGSL(graph);
+	const glsl = compileToGLSL300(graph);
+	assert.match(wgsl, /@location\(7\) uv1: vec2f/);
+	assert.match(wgsl, /u_uvTransforms: array<vec4f, 2>/);
+	assert.match(wgsl, /uvXform\(in\.uv1, 0u\)/);
+	assert.ok(!wgsl.includes('clearcoatRoughnessTex'), 'shared packed texture does not emit a duplicate WGSL binding');
+	assert.match(glsl.vertex, /layout\(location = 7\) in vec2 a_uv1;/);
+	assert.match(glsl.fragment, /uniform vec4 u_uvTransforms\[2\];/);
+	assert.match(glsl.fragment, /uvXform\(v_uv1, 0\)/);
+	assert.ok(!glsl.fragment.includes('u_clearcoatRoughnessTex'), 'shared packed texture does not emit a duplicate GLSL sampler');
+	// TEXCOORD_2 and TEXCOORD_3: vertex locations 8 and 9, varyings 4 and 5, only for the sets in use.
+	const g23 = createPhysicalMaterial({ textures: [{ slot: 'baseColor', uvSet: 3 }, { slot: 'emissive', uvSet: 2, uvTransform: 0 }], uvTransformCount: 1 });
+	const w23 = compileToWGSL(g23);
+	const gl23 = compileToGLSL300(g23);
+	assert.ok(!/\buv1\b/.test(w23) && !gl23.vertex.includes('a_uv1') && !gl23.fragment.includes('v_uv1'), 'unused TEXCOORD_1 is not declared');
+	assert.match(w23, /@location\(8\) uv2: vec2f,\n  @location\(9\) uv3: vec2f,/);
+	assert.match(w23, /@location\(4\) uv2: vec2f,\n  @location\(5\) uv3: vec2f,/);
+	assert.match(w23, /out\.uv2 = in\.uv2;\n  out\.uv3 = in\.uv3;/);
+	assert.match(w23, /textureSample\(baseColorTex, baseColorSampler, in\.uv3\)/);
+	assert.match(w23, /textureSample\(emissiveTex, emissiveSampler, uvXform\(in\.uv2, 0u\)\)/);
+	assert.match(gl23.vertex, /layout\(location = 8\) in vec2 a_uv2;\nlayout\(location = 9\) in vec2 a_uv3;/);
+	assert.match(gl23.vertex, /v_uv2 = a_uv2;\n  v_uv3 = a_uv3;/);
+	assert.match(gl23.fragment, /in vec2 v_uv2;\nin vec2 v_uv3;/);
+	assert.match(gl23.fragment, /texture\(u_baseColorTex, v_uv3\)/);
+	assert.match(gl23.fragment, /texture\(u_emissiveTex, uvXform\(v_uv2, 0\)\)/);
+	// The 12 shared slots ship with every app; the physical model brings the 24 canonical slots it uses.
+	assert.equal(MATERIAL_TEXTURE_SLOTS.length, 12);
+	assert.deepEqual(textureSlotsOf(physicalShading).map((m) => m.index), Array.from({ length: 24 }, (_, i) => i));
+});
+
+test('glTF: KHR_meshopt_compression decodes v1 (0xa1) vertices, INDICES (0xd1), and the 8-bit / 16-bit COLOR YCoCg filter', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const raw = fromBase64(khrMeshoptBin);
+	// Verify fixture uses v1 vertex header (0xa1) and INDICES header (0xd1).
+	assert.equal(raw[0], 0xa1);
+	assert.equal(raw[196], 0xd1);
+	assert.equal(raw[khrMeshoptExpected.colorOffset], 0xa1);
+
+	using loaded = await loadGLTF(khrMeshoptGLTF, [raw], scene, renderer);
+	const g = loaded.geometries[0]!.value;
+	assert.equal(g.positions.length, khrMeshoptExpected.positions.length);
+	for (let i = 0; i < g.positions.length; i++) {
+		assert.ok(Math.abs(g.positions[i]! - khrMeshoptExpected.positions[i]!) <= 1e-6, `pos[${i}]`);
+	}
+	assert.equal(g.uvs!.length, khrMeshoptExpected.uvs.length);
+	for (let i = 0; i < g.uvs!.length; i++) {
+		assert.ok(Math.abs(g.uvs![i]! - khrMeshoptExpected.uvs[i]!) <= 1e-5, `uv[${i}]`);
+	}
+	assert.equal(g.uvs1!.length, khrMeshoptExpected.uvs.length, 'TEXCOORD_1 decoded alongside TEXCOORD_0');
+	// 10-index triangle strip expands to 8 triangles = 24 indices.
+	assert.equal(g.indices.length, 24);
+
+	// Direct decode of the COLOR-filtered 8-bit YCoCg stream matches Khronos spec Appendix B byte-for-byte.
+	const colorStream = raw.subarray(khrMeshoptExpected.colorOffset, khrMeshoptExpected.colorOffset + khrMeshoptExpected.colorLength);
+	const decodedColors = decodeMeshopt(colorStream, 4, 4, 'ATTRIBUTES', 'COLOR', 'KHR_meshopt_compression');
+	assert.deepEqual([...decodedColors], khrMeshoptExpected.colorBytes);
+
+	// 16-bit (stride 8) COLOR YCoCg filter via v1 zero-delta block (ctrl=2 -> 0xaa across both 4-byte channels, baseline in tail).
+	// K=10 -> as = 1023 (high bit 512): y=1023, co=0, cg=0, c3 = 512 | 511 = 1023 -> (65535, 65535, 65535, 65535).
+	const v1Color16 = new Uint8Array(1 + 2 + 24);
+	v1Color16[0] = 0xa1;
+	v1Color16[1] = 0xaa;
+	v1Color16[2] = 0xaa;
+	v1Color16.set([0xff, 0x03, 0, 0, 0, 0, 0xff, 0x03, 0, 0], v1Color16.length - 10);
+	const out16 = new Uint16Array(decodeMeshopt(v1Color16, 1, 8, 'ATTRIBUTES', 'COLOR', 'KHR_meshopt_compression').buffer);
+	assert.deepEqual([...out16], [65535, 65535, 65535, 65535]);
+
+	// Corrupted KHR stream reports KHR_meshopt_compression in error, and dual KHR+EXT on one bufferView is rejected.
+	const bad = raw.slice();
+	bad[0] = 0xa9;
+	await assert.rejects(() => loadGLTF(khrMeshoptGLTF, [bad], scene, renderer), /malformed KHR_meshopt_compression data \(vertex header\)/);
+	const dual = structuredClone(khrMeshoptGLTF) as Record<string, unknown>;
+	dual['extensionsUsed'] = ['KHR_meshopt_compression', 'EXT_meshopt_compression', 'KHR_mesh_quantization'];
+	((dual['bufferViews'] as Array<Record<string, unknown>>)[0]!['extensions'] as Record<string, unknown>)['EXT_meshopt_compression'] =
+		((dual['bufferViews'] as Array<Record<string, unknown>>)[0]!['extensions'] as Record<string, unknown>)['KHR_meshopt_compression'];
+	await assert.rejects(() => loadGLTF(dual, [raw], scene, renderer), /cannot use both KHR_meshopt_compression and EXT_meshopt_compression/);
+});
+
+test('Material planning: UV transforms merge only when identical, packed textures bind once, non-physical models skip physical slots, and the 16-texture limit holds', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const solid = (n: number): TextureData => ({ width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([n, n, n, 255]) });
+	const textures = Array.from({ length: 24 }, (_, i) => uploadTexture(scene, renderer, `T${i}`, solid(i * 10)));
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const draw = (material: MaterialData, receiveShadow = false) => {
+		const node = new SceneNode({ name: 'M', attachment: { kind: 'mesh', geometry: box, material: registerMaterial(scene, 'm', material), castShadow: false, receiveShadow } });
+		scene.add(node);
+		const before = new Set((backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines.keys());
+		renderer.render(scene, cam, 1);
+		scene.root.remove(node);
+		const pipelines = (backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines;
+		const desc = [...pipelines].find(([id, d]) => !before.has(id) && !d.shadowPass)?.[1];
+		if (!desc) throw new Error('no new pipeline was built');
+		const shader = (backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.get(desc.shaderId)!;
+		return { desc, wgsl: shader.wgsl, glsl: shader.glslFragment, mu: backend.lastMaterialUniforms! };
+	};
+
+	// Six slots: one reference transform, then each of its five components changed in turn, then an exact copy.
+	const ref = { offset: [0.1, 0.2] as [number, number], rotation: 0.3, scale: [2, 3] as [number, number] };
+	const variants = [
+		ref,
+		{ ...ref, offset: [0.9, 0.2] as [number, number] },
+		{ ...ref, offset: [0.1, 0.9] as [number, number] },
+		{ ...ref, rotation: 1.2 },
+		{ ...ref, scale: [5, 3] as [number, number] },
+		{ ...ref, scale: [2, 5] as [number, number] },
+		{ ...ref },
+	];
+	const slots = ['baseColor', 'normal', 'emissive', 'clearcoat', 'sheenColor', 'transmission', 'specular'] as const;
+	const keys = ['baseColorTexture', 'normalTexture', 'emissiveTexture', 'clearcoatTexture', 'sheenColorTexture', 'transmissionTexture', 'specularTexture'] as const;
+	const xf = draw(
+		physicalMaterial({
+			...Object.fromEntries(keys.map((k, i) => [k, textures[i]!])),
+			textureTransforms: Object.fromEntries(slots.map((s, i) => [s, variants[i]!])),
+		} as Parameters<typeof physicalMaterial>[0]),
+	);
+	assert.equal(xf.mu.length, MATERIAL_UNIFORM_FLOATS + 6 * 8, 'six distinct transforms; the exact copy reuses the first');
+	assert.match(xf.wgsl, /u_uvTransforms: array<vec4f, 12>/);
+	assert.match(xf.wgsl, /textureSample\(specularTex, specularSampler, uvXform\(in\.uv, 0u\)\)/, 'the copy samples with transform 0');
+	assert.match(xf.wgsl, /textureSample\(baseColorTex, baseColorSampler, uvXform\(in\.uv, 0u\)\)/);
+	const rotations = Array.from({ length: 6 }, (_, i) => Math.atan2(xf.mu[MATERIAL_UNIFORM_FLOATS + i * 8 + 1]!, xf.mu[MATERIAL_UNIFORM_FLOATS + i * 8]!));
+	assert.ok(Math.abs(rotations[3]! - 1.2) < 1e-6 && Math.abs(rotations[0]! - 0.3) < 1e-6, 'the rotated variant gets its own matrix');
+
+	// A texture shared by two slots is declared and bound once; the second slot samples the first.
+	const shared = draw(physicalMaterial({ clearcoat: 1, clearcoatTexture: textures[0]!, clearcoatRoughnessTexture: textures[0]!, sheenColorTexture: textures[1]!, sheenRoughnessTexture: textures[2]! }));
+	assert.deepEqual(shared.desc.materialTextures?.map((t) => t.slot), [5, 8, 9], 'clearcoat roughness reuses clearcoat; distinct sheen maps both bind');
+	assert.ok(!shared.wgsl.includes('clearcoatRoughnessTex') && !shared.glsl.includes('u_clearcoatRoughnessTex'));
+	assert.equal(shared.wgsl.match(/textureSample\(clearcoatTex, clearcoatSampler/g)?.length, 2);
+	assert.match(shared.wgsl, /var sheenRoughnessTex: texture_2d<f32>/);
+
+	// Physical-only slots are ignored by other models, so their shaders declare only the shared five.
+	const pbr = draw(pbrMaterial({ baseColorTexture: textures[0]!, ...({ clearcoatTexture: textures[1]! } as object) }));
+	assert.deepEqual(pbr.desc.materialTextures?.map((t) => t.slot), [0]);
+	assert.ok(!pbr.wgsl.includes('clearcoatTex'));
+
+	// A custom graph may read physical uniforms; it gets the material's values (physical is loaded here).
+	const custom = draw(customMaterial({ kind: 'graph', key: 'reads-clearcoat', color: vec4FromVec3(vec3f(1, 1, 1), uniform('u_clearcoat', 'f32', [0])) }, { clearcoat: 0.7 } as object));
+	assert.ok(Math.abs(custom.mu[20]! - 0.7) < 1e-6, 'u_clearcoat carries the custom material value');
+	assert.match(custom.wgsl, /mat\.u_clearcoat/);
+
+	// 17 distinct textures: with shadows only 15 fit beside the shadow map, so the last two are skipped with one warning.
+	const warn = console.warn;
+	const warnings: string[] = [];
+	console.warn = (m: string) => void warnings.push(m);
+	try {
+		const all = Object.fromEntries(textureSlotsOf(physicalShading).map((m) => [materialTextureKey(m.slot), textures[m.index]!])) as Parameters<typeof physicalMaterial>[0];
+		const unshadowed = draw(physicalMaterial(all), true);
+		assert.deepEqual(unshadowed.desc.materialTextures?.map((t) => t.slot), Array.from({ length: 16 }, (_, i) => i), 'no shadow map: 16 fit');
+		assert.equal(warnings.length, 1, 'warned once');
+		assert.match(warnings[0]!, /16-texture fragment stage limit; skipping extra texture slot "anisotropy"/);
+		scene.add(new SceneNode({ name: 'Sun', position: [0, 5, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+		const shadowed = draw(physicalMaterial({ ...all }), true);
+		assert.match(shadowed.wgsl, /shadowMap/);
+		assert.deepEqual(shadowed.desc.materialTextures?.map((t) => t.slot), Array.from({ length: 15 }, (_, i) => i), 'one unit goes to the shadow map');
+		assert.equal(warnings.length, 1, 'still warned only once');
+	} finally {
+		console.warn = warn;
+	}
+});
+
+test('VSM shadows: fall back to pcf-soft until enabled, then render moments, blur them and sample them in the main pass', async () => {
+	const backend = new HeadlessMockBackend();
+	const pipelines: PipelineDescriptor[] = [];
+	const createPipeline = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipelines.push(d), createPipeline(d));
+	const maps: Array<string | undefined> = [];
+	const setFrame = backend.setFrameUniforms.bind(backend);
+	backend.setFrameUniforms = (data, map) => (maps.push(map?.descriptor.label), setFrame(data, map));
+	using renderer = new Renderer({ backend, shadowType: 'vsm', shadowMapSize: 1024 });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 5, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mat = registerMaterial(scene, 'M', lambertMaterial({ baseColor: [1, 1, 1, 1] }));
+	scene.add(new SceneNode({ name: 'Box', attachment: { kind: 'mesh', geometry: box, material: mat, castShadow: true, receiveShadow: true } }));
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true } }));
+	const spot = new SceneNode({ name: 'Spot', position: [0, 6, 0.01], attachment: { kind: 'spot-light', color: [1, 1, 1], intensity: 3, castShadow: true, target: [0, 0, 0], shadow: { radius: 7, far: 20 } } });
+	scene.add(spot);
+
+	const warn = console.warn;
+	const warnings: string[] = [];
+	console.warn = (m: string) => warnings.push(m);
+	try {
+		renderer.render(scene, cam, 1);
+		renderer.render(scene, cam, 1);
+		assert.equal(backend.lastFrameUniforms![FRAME_LAYOUT.shadowFilter], 2, 'falls back to pcf-soft');
+		assert.equal(warnings.length, 1, 'warned once');
+		assert.match(warnings[0]!, /useVSMShadows\(\)/);
+		assert.ok(!backend.recordedPasses.some((p) => p.label.startsWith('VSM')), 'no blur without VSM');
+
+		useVSMShadows();
+		backend.clearRecordedPasses();
+		maps.length = 0;
+		renderer.render(scene, cam, 1);
+		const labels = backend.recordedPasses.map((p) => p.label);
+		assert.deepEqual(labels, ['DirectionalShadowPass', 'SpotShadowPass', 'VSMBlurH', 'VSMBlurV', 'MainPBRPass']);
+		assert.deepEqual(maps, ['ShadowAtlas', 'ShadowAtlas', 'VSMMoments', 'VSMBlurTemp', 'VSMMoments'], 'blur ping-pongs, the main pass samples the moments');
+		const fu = backend.lastFrameUniforms!;
+		assert.equal(fu[FRAME_LAYOUT.shadowFilter], 3);
+		assert.equal(fu[FRAME_LAYOUT.shadowParams + 3], Math.fround(0.3), 'light bleeding reduction in the main pass');
+		assert.equal(fu[FRAME_LAYOUT.shadowMeta], 8, 'default blur radius');
+		assert.equal(fu[FRAME_LAYOUT.shadowMeta + 4], 7, 'per-light blur radius');
+		assert.equal(fu[FRAME_LAYOUT.shadowMeta + 6], Math.fround(1 / 20), 'spot tile stores 1 / far');
+		const depth = pipelines.find((d) => d.label === 'VSMMomentPipeline')!;
+		const blur = pipelines.find((d) => d.label === 'VSMBlurPipeline')!;
+		assert.equal(depth.colorTarget, 'rg16float');
+		assert.equal(depth.depthTest, undefined, 'moment pass keeps the depth test');
+		assert.equal(blur.depthTest, false);
+		const main = pipelines.filter((d) => !d.shadowPass && d.receiveShadows).at(-1)!;
+		assert.match(main.label, /\|vsm\|/, 'VSM main pipelines get their own cache key');
+
+		renderer.shadowType = 'pcf';
+		backend.clearRecordedPasses();
+		const count = pipelines.length;
+		renderer.render(scene, cam, 1);
+		assert.ok(!backend.recordedPasses.some((p) => p.label.startsWith('VSM')), 'no blur with pcf');
+		assert.equal(backend.lastFrameUniforms![FRAME_LAYOUT.shadowMeta], Math.fround(0.0025), 'pcf tiles store the bias again');
+		renderer.shadowType = 'vsm';
+		renderer.render(scene, cam, 1);
+		assert.equal(pipelines.length, count, 'switching back and forth reuses cached pipelines');
+
+		// Shaders: the main pass samples a filterable moment texture; PCF keeps the depth comparison.
+		const g = createLambertMaterial({});
+		const vsm = createVSMShaders();
+		assert.match(compileToWGSL(g, vsm), /var shadowMap: texture_2d<f32>;[\s\S]*var shadowSampler: sampler;/);
+		assert.match(compileToWGSL(g), /var shadowMap: texture_depth_2d;/);
+		assert.match(compileToGLSL300(g, vsm).fragment, /uniform sampler2D u_shadowMap;/);
+		assert.ok(!/sampler2DShadow u_shadowMap/.test(compileToGLSL300(g, vsm).fragment));
+		assert.ok(!/shadowMap/.test(compileToWGSL(createLambertMaterial({ receiveShadows: false }), vsm)), 'no shadow bindings without receivers');
+		assert.equal(warnings.length, 1, 'no further warnings');
+	} finally {
+		console.warn = warn;
+	}
+
+	// A backend that can't render to float targets falls back too.
+	const noFloat = new HeadlessMockBackend();
+	noFloat.floatRenderTargets = false;
+	using r2 = new Renderer({ backend: noFloat, shadowType: 'vsm' });
+	await r2.init();
+	const w2: string[] = [];
+	console.warn = (m: string) => w2.push(m);
+	try {
+		r2.render(scene, cam, 1);
+	} finally {
+		console.warn = warn;
+	}
+	assert.equal(noFloat.lastFrameUniforms![FRAME_LAYOUT.shadowFilter], 2);
+	assert.match(w2[0]!, /EXT_color_buffer_float/);
+	assert.equal(w2.length, 1);
+});
+
+test('Three.js map types: alpha, lightMap, bump, displacement, separate roughness/metalness, Phong specular, and envMap compile and pack across WGSL and GLSL 300 es', async () => {
+	useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const solid = (n: number): TextureData => ({ width: 2, height: 2, format: 'rgba8unorm', data: new Uint8Array(16).fill(n) });
+	const tAlpha = uploadTexture(scene, renderer, 'Alpha', solid(128));
+	const tLight = uploadTexture(scene, renderer, 'Light', solid(200));
+	const tBump = uploadTexture(scene, renderer, 'Bump', solid(100));
+	const tNormal = uploadTexture(scene, renderer, 'Normal', solid(128));
+	const tDisp = uploadTexture(scene, renderer, 'Disp', solid(255));
+	const tRough = uploadTexture(scene, renderer, 'Rough', solid(90));
+	const tMetal = uploadTexture(scene, renderer, 'Metal', solid(220));
+	const tSpec = uploadTexture(scene, renderer, 'Spec', solid(240));
+	const tEnv = uploadTexture(scene, renderer, 'Env', solid(180));
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	const pbr = registerMaterial(
+		scene,
+		'RichPBR',
+		pbrMaterial({
+			alphaMode: 'mask',
+			alphaCutoff: 0.4,
+			alphaTexture: tAlpha,
+			lightMapTexture: tLight,
+			lightMapIntensity: 2.25,
+			bumpTexture: tBump,
+			bumpScale: 0.35,
+			normalTexture: tNormal,
+			displacementTexture: tDisp,
+			displacementScale: 0.75,
+			displacementBias: -0.25,
+			roughnessTexture: tRough,
+			metalnessTexture: tMetal,
+			envMapTexture: tEnv,
+			envMapIntensity: 1.5,
+			envMapRotation: 0.8,
+			textureTransforms: { displacement: { scale: [2, 2] }, lightMap: { texCoord: 1 } },
+		}),
+	);
+	const pbrNode = new SceneNode({ name: 'PBRMesh', attachment: { kind: 'mesh', geometry: box, material: pbr, castShadow: false, receiveShadow: false } });
+	scene.add(pbrNode);
+	renderer.render(scene, cam, 1);
+
+	const mu = backend.lastMaterialUniforms!;
+	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS + 8, '56 base floats + 1 displacement UV transform');
+	assert.ok(Math.abs(mu[46]! - 2.25) < 1e-6, 'u_lightMapIntensity at 46');
+	assert.ok(Math.abs(mu[47]! - 0.35) < 1e-6, 'u_bumpScale at 47');
+	assert.ok(Math.abs(mu[48]! - 0.75) < 1e-6, 'u_displacementScale at 48');
+	assert.ok(Math.abs(mu[49]! - -0.25) < 1e-6, 'u_displacementBias at 49');
+	assert.ok(Math.abs(mu[50]! - 1.5) < 1e-6, 'u_envMapIntensity at 50');
+	assert.ok(Math.abs(mu[51]! - 0.8) < 1e-6, 'u_envMapRotation at 51');
+	assert.ok(Math.abs(mu[52]! - 1) < 1e-6 && Math.abs(mu[53]! - 0.98) < 1e-6, 'u_reflectivity and u_refractionRatio defaults at 52 and 53');
+	assert.ok(Math.abs(mu[56]! - 2) < 1e-6 && Math.abs(mu[59]! - 2) < 1e-6, 'UV transform starts at float 56');
+
+	const shaders = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()];
+	const pbrShader = shaders.at(-1)!;
+	// Vertex displacement uses explicit LOD 0 in both WGSL and GLSL 300 es
+	assert.match(pbrShader.wgsl, /textureSampleLevel\(displacementTex, displacementSampler, uvXform\(in\.uv, 0u\), 0\.0\)\.r \* mat\.u_displacementScale \+ mat\.u_displacementBias/);
+	assert.match(pbrShader.glslVertex, /textureLod\(u_displacementTex, uvXform\(a_uv, 0\), 0\.0\)\.r \* u_displacementScale \+ u_displacementBias/);
+	// Alpha map multiplies albedo.a via .g channel BEFORE alphaCutoff discard
+	assert.ok(pbrShader.wgsl.indexOf('alphaTex') < pbrShader.wgsl.indexOf('if (albedo.a < mat.u_alphaCutoff) { discard; }'));
+	assert.match(pbrShader.wgsl, /textureSample\(alphaTex, alphaSampler, in\.uv\)\.g/);
+	assert.match(pbrShader.glslFragment, /texture\(u_alphaTex, v_uv\)\.g/);
+	// LightMap on UV1, composed bump + normal, separate roughness (.g) & metalness (.b), and equirectangular envMap + envBRDF
+	assert.match(pbrShader.wgsl, /let indirect = \(ambientAt\(N\) \+ textureSample\(lightMapTex, lightMapSampler, in\.uv1\)\.rgb \* mat\.u_lightMapIntensity\) \* ao;/, 'occlusion darkens the light map too');
+	assert.match(pbrShader.glslFragment, /vec3 indirect = \(ambientAt\(N\) \+ texture\(u_lightMapTex, v_uv1\)\.rgb \* u_lightMapIntensity\) \* ao;/);
+	assert.match(pbrShader.wgsl, /N = perturbBump\(N, in\.worldPos, bD\);[\s\S]*N = perturbNormal\(N,/);
+	assert.match(pbrShader.wgsl, /roughness = roughness \* textureSample\(roughnessTex, roughnessSampler, in\.uv\)\.g;/);
+	assert.match(pbrShader.wgsl, /metallic = metallic \* textureSample\(metalnessTex, metalnessSampler, in\.uv\)\.b;/);
+	assert.match(pbrShader.wgsl, /fn sampleEnv\([\s\S]*textureSampleLevel\(envMapTex, envMapSampler, vec2f\(u, v\), clamp\(rough, 0\.0, 1\.0\) \* f32\(max\(textureNumLevels\(envMapTex\), 1u\) - 1u\)\)[\s\S]*fn envDiffuse\(n: vec3f\) -> vec3f \{\n  return sampleEnv\(n, 1\.0\);[\s\S]*fn envBRDF/);
+	assert.match(pbrShader.glslFragment, /textureLod\(u_envMapTex, vec2\(u, v\), clamp\(rough, 0\.0, 1\.0\) \* maxMip\)/);
+
+	// Phong specularMap (.r) + envMap reflection
+	scene.root.remove(pbrNode);
+	const phong = registerMaterial(scene, 'SpecPhong', phongMaterial({ specularTexture: tSpec, envMapTexture: tEnv, shininess: 96 }));
+	scene.add(new SceneNode({ name: 'PhongMesh', attachment: { kind: 'mesh', geometry: box, material: phong, castShadow: false, receiveShadow: false } }));
+	renderer.render(scene, cam, 1);
+	const phongShader = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()].find((s) => s.label.includes('phong'))!;
+	assert.match(phongShader.wgsl, /let specMask = textureSample\(specularTex, specularSampler, in\.uv\)\.r;/);
+	assert.match(phongShader.wgsl, /sampleEnv\(reflect\(-V, N\), phongRough\) \* mat\.u_specularColor \* specMask/);
+	assert.match(phongShader.glslFragment, /float specMask = texture\(u_specularTex, v_uv\)\.r;/);
+
+	for (const h of [tAlpha, tLight, tBump, tNormal, tDisp, tRough, tMetal, tSpec, tEnv, pbr, phong]) h.release();
+});
+
+test('SceneGraph.environment IBL fallback, ref-counted replacement/disposal, and WebGPU rgba16float Float32Array HDR mipmap generation', async () => {
+	useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	const scene = new SceneGraph();
+	const hdrData = new Float32Array([
+		2, 4, 8, 1,  2, 4, 8, 1,  0, 0, 0, 1,  0, 0, 0, 1,
+		2, 4, 8, 1,  2, 4, 8, 1,  0, 0, 0, 1,  0, 0, 0, 1,
+		0, 2, 0, 1,  0, 2, 0, 1,  4, 0, 2, 1,  4, 0, 2, 1,
+		0, 2, 0, 1,  0, 2, 0, 1,  4, 0, 2, 1,  4, 0, 2, 1,
+	]);
+	const env1 = uploadTexture(scene, renderer, 'HDR1', { width: 4, height: 4, format: 'rgba16float', data: hdrData, generateMipmaps: true });
+	const env2 = uploadTexture(scene, renderer, 'HDR2', { width: 2, height: 2, format: 'rgba16float', data: new Float32Array(16).fill(1) });
+
+	scene.environment = env1;
+	assert.equal(env1.refCount, 2, 'SceneGraph.environment retains handle');
+	scene.environment = env2;
+	assert.equal(env1.refCount, 1, 'replacing scene.environment releases previous handle');
+	env1.release();
+	assert.equal(env1.isDisposed, true, 'env1 freed cleanly once caller releases');
+
+	scene.environmentIntensity = 2.5;
+	scene.environmentRotation = 0.4;
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const litMat = registerMaterial(scene, 'LitUsesSceneEnv', pbrMaterial({ envMapIntensity: 0.5, envMapRotation: 0.1 }));
+	const offMat = registerMaterial(scene, 'LitEnvDisabled', pbrMaterial({ envMapIntensity: 0 }));
+	const unlitMat = registerMaterial(scene, 'UnlitIgnoresSceneEnv', unlitMaterial({}));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	const n1 = new SceneNode({ name: 'N1', attachment: { kind: 'mesh', geometry: box, material: litMat, castShadow: false, receiveShadow: false } });
+	scene.add(n1);
+	renderer.render(scene, cam, 1);
+	// Fallback ambientIntensity (0.14) is suppressed when scene.environment supplies IBL
+	const fu = backend.lastFrameUniforms!;
+	assert.equal(fu[FRAME_LAYOUT.ambientColor], 0, 'default fallback ambient suppressed when scene.environment is active');
+	const mu = backend.lastMaterialUniforms!;
+	assert.ok(Math.abs(mu[50]! - 1.25) < 1e-6, 'combines mat.envMapIntensity (0.5) * scene.environmentIntensity (2.5)');
+	assert.ok(Math.abs(mu[51]! - 0.5) < 1e-6, 'combines mat.envMapRotation (0.1) + scene.environmentRotation (0.4)');
+
+	scene.root.remove(n1);
+	const n2 = new SceneNode({ name: 'N2', attachment: { kind: 'mesh', geometry: box, material: offMat, castShadow: false, receiveShadow: false } });
+	const n3 = new SceneNode({ name: 'N3', attachment: { kind: 'mesh', geometry: box, material: unlitMat, castShadow: false, receiveShadow: false } });
+	scene.add(n2);
+	scene.add(n3);
+	renderer.render(scene, cam, 1);
+	const pipes = [...(backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines.values()].filter((p) => !p.shadowPass).slice(1);
+	assert.deepEqual(pipes[0]!.materialTextures?.map((t) => t.slot), [23], 'lit material binds scene.environment at slot 23');
+	assert.deepEqual(pipes[1]!.materialTextures, [], 'envMapIntensity: 0 skips scene.environment binding and shares untextured PBR pipeline');
+
+	env2.release();
+	box.release();
+	litMat.release();
+	offMat.release();
+	unlitMat.release();
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0, 'scene.dispose() releases scene.environment to 0 bytes');
+
+	// Verify WebGPUBackend converts Float32Array rgba16float data to IEEE-754 half-floats and downsamples linear HDR mipmaps!
+	const writes: Array<{ mip: number; bytes: Uint8Array; w: number; h: number }> = [];
+	const mockGpu: GPUDeviceLike = {
+		queue: {
+			writeBuffer() {},
+			writeTexture(dest, data, _layout, size) {
+				const view = ArrayBuffer.isView(data)
+					? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+					: new Uint8Array(data);
+				writes.push({ mip: dest.mipLevel ?? 0, bytes: view.slice(), w: size.width, h: size.height });
+			},
+			submit() {},
+		},
+		createBuffer: () => ({ destroy() {} }),
+		createTexture: () => ({ createView: () => ({}), destroy() {} }),
+		createSampler: () => ({}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+		createBindGroup: () => ({}),
+		createCommandEncoder: () => ({
+			beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, drawIndexed() {}, end() {} }),
+			finish: () => ({}),
+		}),
+	};
+	const wgpu = new WebGPUBackend({ width: 16, height: 16 } as unknown as HTMLCanvasElement, {
+		device: mockGpu,
+		context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) },
+	});
+	await wgpu.init();
+	writes.length = 0;
+	const hdrTex = wgpu.createTexture({
+		label: 'HDR4x4',
+		width: 4,
+		height: 4,
+		format: 'rgba16float',
+		usage: 'sampled',
+		initialData: hdrData,
+		generateMipmaps: true,
+	});
+	assert.equal(writes.length, 3, '4x4 -> 2x2 -> 1x1 HDR mip chain uploaded');
+	// Level 2 (1x1) average across the 4 quadrants: R=(2+0+0+4)/4 = 1.5 (0x3e00), G=(4+0+2+0)/4 = 1.5 (0x3e00), B=(8+0+0+2)/4 = 2.5 (0x4100), A=1.0 (0x3c00)
+	const mip2 = new Uint16Array(writes[2]!.bytes.buffer);
+	assert.deepEqual([...mip2], [0x3e00, 0x3e00, 0x4100, 0x3c00], 'IEEE-754 f16 encoding and linear HDR box filter are exact');
+	wgpu.destroyTexture(hdrTex);
+	wgpu.dispose();
+});
+
+test('importThreeTexture, importThreeMaterial, and importThreeScene port all Three.js map slots, UV transforms, and Scene.environment with 0-byte disposal', async () => {
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	const scene = new SceneGraph();
+
+	const makeTex = (val: number, extra: Record<string, unknown> = {}) => ({
+		image: { data: new Uint8Array([val, val, val, 255]), width: 1, height: 1 },
+		wrapS: 1000, // RepeatWrapping
+		wrapT: 1002, // MirroredRepeatWrapping
+		magFilter: 1003, // NearestFilter
+		...extra,
+	});
+	const sharedMR = makeTex(128);
+	const envImg = { image: { data: new Float32Array([1.5, 2.0, 3.0, 1.0]), width: 1, height: 1 }, generateMipmaps: false };
+
+	const directTex = importThreeTexture(makeTex(200, { colorSpace: 'srgb' }))!;
+	assert.ok(directTex);
+	assert.equal(directTex.format, 'rgba8unorm-srgb');
+	assert.equal(directTex.wrapS, 'repeat');
+	assert.equal(directTex.wrapT, 'mirrored-repeat');
+	assert.equal(directTex.magFilter, 'nearest');
+
+	const threeRoot: ThreeObject3DLike = {
+		name: 'ImportedRoot',
+		...xform(),
+		environment: envImg,
+		environmentIntensity: 1.8,
+		environmentRotation: { x: 0, y: 0.75, z: 0 },
+		children: [
+			{
+				name: 'SharedMRStandard',
+				...xform(),
+				children: [],
+				geometry: boxLikeGeometry(1),
+				material: {
+					type: 'MeshStandardMaterial',
+					map: makeTex(250, { offset: { x: 0.5, y: 0.25 }, repeat: { x: 2, y: 3 }, rotation: 0.4 }),
+					alphaMap: makeTex(180),
+					alphaTest: 0.35,
+					lightMap: makeTex(160),
+					lightMapIntensity: 1.4,
+					bumpMap: makeTex(90),
+					bumpScale: 0.2,
+					displacementMap: makeTex(110),
+					displacementScale: 0.6,
+					displacementBias: -0.1,
+					aoMap: makeTex(210, { channel: 1 }),
+					aoMapIntensity: 0.8,
+					emissive: { r: 1, g: 0.5, b: 0.25 },
+					emissiveIntensity: 2,
+					emissiveMap: makeTex(255),
+					roughnessMap: sharedMR,
+					metalnessMap: sharedMR,
+					normalMap: makeTex(128),
+					normalScale: { x: 1.5, y: -1.5 },
+				},
+			},
+			{
+				name: 'SeparateMRAndPhong',
+				...xform(),
+				children: [
+					{
+						name: 'SeparateStandard',
+						...xform(),
+						children: [],
+						geometry: boxLikeGeometry(1),
+						material: {
+							type: 'MeshPhysicalMaterial',
+							roughnessMap: makeTex(60),
+							metalnessMap: makeTex(230),
+							clearcoat: 1,
+							clearcoatMap: makeTex(255),
+							envMap: envImg,
+							envMapIntensity: 0.9,
+							envMapRotation: { x: 0, y: -0.5, z: 0 },
+						},
+					},
+					{
+						name: 'PhongSpec',
+						...xform(),
+						children: [],
+						geometry: boxLikeGeometry(1),
+						material: {
+							type: 'MeshPhongMaterial',
+							specular: { r: 0.8, g: 0.9, b: 1 },
+							shininess: 80,
+							specularMap: makeTex(222),
+						},
+					},
+				],
+			},
+		],
+	};
+
+	const root = importThreeScene(threeRoot, scene, { renderer });
+	assert.ok(scene.environment, 'Scene.environment imported onto SceneGraph');
+	assert.equal(scene.environment!.value.format, 'rgba16float');
+	assert.equal(scene.environmentIntensity, 1.8);
+	assert.equal(scene.environmentRotation, 0.75);
+
+	const m1 = (root.children[0]!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(m1.alphaMode, 'mask');
+	assert.equal(m1.alphaCutoff, 0.35);
+	assert.ok(m1.baseColorTexture && m1.alphaTexture && m1.lightMapTexture && m1.bumpTexture && m1.displacementTexture);
+	assert.ok(m1.metallicRoughnessTexture, 'identical roughnessMap & metalnessMap collapse to combined metallicRoughnessTexture');
+	assert.equal(m1.roughnessTexture, undefined);
+	assert.equal(m1.metalnessTexture, undefined);
+	// Three.js's own matrix for offset (0.5, 0.25), repeat (2, 3), rotation 0.4 (from Texture.updateMatrix in r188), column-major [a, b, c, d, tx, ty].
+	const xfm = m1.textureTransforms?.baseColor?.matrix;
+	assert.ok(xfm && [1.842122, -1.168255, 0.778837, 2.763183, 0.5, 0.25].every((v, i) => Math.abs(xfm[i]! - v) < 1e-6), `Three.js UV matrix: ${xfm}`);
+	assert.deepEqual(Object.keys(m1.textureTransforms!.baseColor!), ['matrix'], 'a rotated transform goes as a matrix, not as glTF fields');
+	assert.deepEqual(m1.textureTransforms?.lightMap, { texCoord: 1 }, 'Three.js lightMap defaults to UV channel 1');
+	assert.deepEqual(m1.textureTransforms?.occlusion, { texCoord: 1 });
+	assert.equal(m1.normalScale, 1.5);
+	assert.equal(m1.normalSignY, -1);
+	assert.deepEqual(m1.emissiveFactor, [2, 1, 0.5]);
+	assert.deepEqual(
+		[m1.bumpScale, m1.displacementScale, m1.displacementBias, m1.lightMapIntensity, m1.occlusionStrength],
+		[0.2, 0.6, -0.1, 1.4, 0.8],
+		'bumpScale, displacementScale/Bias, lightMapIntensity and aoMapIntensity carry over',
+	);
+
+	const m2 = (root.children[1]!.children[0]!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(m2.metallicRoughnessTexture, undefined);
+	assert.ok(m2.roughnessTexture && m2.metalnessTexture && m2.clearcoatTexture && m2.envMapTexture);
+	assert.equal(m2.envMapTexture, scene.environment, 'shared ThreeTextureLike instance is uploaded and cached once');
+	assert.equal(m2.envMapRotation, -0.5);
+	assert.equal(m2.envMapIntensity, 0.9);
+
+	const m3 = (root.children[1]!.children[1]!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(m3.shading, 'phong');
+	assert.ok(m3.specularTexture);
+
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.drawCalls, 3);
+
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0, 'every imported Three.js texture handle and scene.environment disposed cleanly');
+});
+
+test('Shadow casters: alpha-tested and displaced meshes get their own shadow pipeline; others share the depth pipeline', async () => {
+	useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using white = uploadTexture(scene, renderer, 'W', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([255, 255, 255, 255]) });
+	using gray = uploadTexture(scene, renderer, 'G', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([128, 128, 128, 255]) });
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mats = {
+		plain: lambertMaterial({ baseColorTexture: white.retain() }),
+		blend: lambertMaterial({ alphaMode: 'blend', baseColor: [1, 1, 1, 0.5] }),
+		mask: lambertMaterial({ alphaMode: 'mask', baseColorTexture: white.retain(), alphaTexture: gray.retain(), normalTexture: white.retain(), textureTransforms: { alpha: { offset: [0.5, 0] } }, doubleSided: true }),
+		displaced: lambertMaterial({ displacementTexture: white.retain(), baseColorTexture: white.retain() }),
+	};
+	for (const [name, m] of Object.entries(mats)) {
+		using h = registerMaterial(scene, name, m);
+		scene.add(new SceneNode({ name, attachment: { kind: 'mesh', geometry: box.retain(), material: h.retain(), castShadow: true, receiveShadow: true } }));
+	}
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const stats = renderer.render(scene, cam, 1);
+	assert.equal(stats.shadowDrawCalls, 4);
+	const pipes = [...(backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines.values()];
+	const casters = pipes.filter((p) => p.shadowMaterial);
+	assert.equal(casters.length, 2, 'one caster pipeline each for the mask and the displaced material; plain and blend share the depth pipeline');
+	const mask = casters.find((p) => p.label.includes('|mask|'))!;
+	const disp = casters.find((p) => !p.label.includes('|mask|'))!;
+	assert.deepEqual([mask.shadowPass, mask.cullMode, mask.depthWrite], [true, 'none', true], 'double-sided casters draw both faces');
+	assert.equal(disp.cullMode, 'front');
+	assert.deepEqual(mask.materialTextures!.map((t) => t.glslName), ['u_baseColorTex', 'u_alphaTex'], 'only the slots that shape the silhouette');
+	assert.deepEqual(disp.materialTextures!.map((t) => t.glslName), ['u_displacementTex']);
+	const shaders = (backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders;
+	const maskSrc = shaders.get(mask.shaderId)!, dispSrc = shaders.get(disp.shaderId)!;
+	assert.match(maskSrc.wgsl, /albedo\.a = albedo\.a \* textureSample\(alphaTex, alphaSampler, uvXform\(in\.uv, 0u\)\)\.g;/);
+	assert.match(maskSrc.wgsl, /if \(albedo\.a < mat\.u_alphaCutoff\) \{ discard; \}/);
+	assert.match(maskSrc.glslFragment, /if \(albedo\.a < u_alphaCutoff\) discard;/);
+	assert.ok(!/displacementTex/.test(maskSrc.wgsl) && !/discard/.test(dispSrc.wgsl), "each caster does only what it needs");
+	assert.match(dispSrc.wgsl, /vec4f\(in\.pos \+ normalize\(in\.normal\) \* \(textureSampleLevel\(displacementTex/);
+	assert.match(dispSrc.glslVertex, /vec4\(a_pos \+ normalize\(a_normal\) \* \(textureLod\(u_displacementTex/);
+	// VSM casters write moments.
+	const vsmW = compileShadowCasterToWGSL({ ...createStandardPBRMaterial({ alphaMode: 'mask' }), shadingModel: 'lambert' }, true);
+	assert.match(vsmW, /fn fs_shadow\(in: VSOut\) -> @location\(0\) vec4f \{\n  var albedo = mat\.u_baseColor;/);
+	assert.match(vsmW, /return vec4f\(in\.d, in\.d \* in\.d, 0\.0, 1\.0\);/);
+	assert.match(compileShadowCasterToGLSL300({ ...createStandardPBRMaterial({ alphaMode: 'mask' }), shadingModel: 'lambert' }, true).fragment, /fragColor = vec4\(v_d, v_d \* v_d, 0\.0, 1\.0\);/);
+	assert.ok(!/@location\(0\) vec4f \{/.test(compileShadowCasterToWGSL({ ...createStandardPBRMaterial({ alphaMode: 'mask' }), shadingModel: 'lambert' }, false)), 'a depth-only caster writes no color');
+});
+
+test('Double-sided meshes draw both faces into the shadow map, in the shared depth and VSM pipelines', async () => {
+	useVSMShadows();
+	for (const shadowType of ['pcf', 'vsm'] as const) {
+		const backend = new HeadlessMockBackend();
+		using renderer = new Renderer({ backend, shadowType });
+		await renderer.init();
+		using scene = new SceneGraph();
+		using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+		for (const [name, doubleSided, sx] of [['One', false, 1], ['Two', true, 1], ['Mirrored', false, -1]] as const) {
+			using h = registerMaterial(scene, name, lambertMaterial({ doubleSided }));
+			scene.add(new SceneNode({ name, scale: [sx, 1, 1], attachment: { kind: 'mesh', geometry: box.retain(), material: h.retain(), castShadow: true, receiveShadow: true } }));
+		}
+		scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true } }));
+		const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+		scene.add(cam);
+		const culls: string[] = [];
+		const bind = backend.bindPipeline.bind(backend);
+		backend.bindPipeline = (p) => {
+			if (p.descriptor.shadowPass && p.descriptor.depthTest !== false) culls.push(p.descriptor.cullMode);
+			bind(p);
+		};
+		renderer.render(scene, cam, 1);
+		assert.deepEqual(culls, ['front', 'none', 'back'], `${shadowType}: back faces for the single-sided mesh, both for the double-sided one, and a mirrored mesh's back faces (its winding reversed)`);
+	}
+});
+
+test('Object-space normal maps and Three.js env blending reach the shaders; Unlit and Lambert bind a specular map only to weight it', async () => {
+	useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using white = uploadTexture(scene, renderer, 'W', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([255, 255, 255, 255]) });
+	using env = uploadTexture(scene, renderer, 'E', { width: 2, height: 1, format: 'rgba8unorm', data: new Uint8Array(8).fill(200) });
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mats: Record<string, MaterialData> = {
+		object: lambertMaterial({ normalTexture: white.retain(), normalMapType: 'object' }),
+		tangent: lambertMaterial({ normalTexture: white.retain() }),
+		mix: lambertMaterial({ envMapTexture: env.retain(), envMapCombine: 'mix', specularTexture: white.retain(), envMapReflectivity: 0.25 }),
+		lit: lambertMaterial({ envMapTexture: env.retain(), specularTexture: white.retain() }),
+		refract: unlitMaterial({ envMapTexture: env.retain(), envMapMode: 'refraction', envMapRefractionRatio: 0.7 }),
+		add: phongMaterial({ envMapTexture: env.retain(), envMapCombine: 'add' }),
+		pbr: { ...pbrMaterial({ envMapTexture: env.retain() }), envMapCombine: 'mix' },
+	};
+	const uniforms = new Map<string, Float32Array>();
+	const plans = new Map<string, PipelineDescriptor>();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	for (const [name, m] of Object.entries(mats)) {
+		using h = registerMaterial(scene, name, m);
+		const node = new SceneNode({ name, attachment: { kind: 'mesh', geometry: box.retain(), material: h.retain(), castShadow: false, receiveShadow: false } });
+		scene.add(node);
+		let pipe: PipelineDescriptor | undefined;
+		const bind = backend.bindPipeline.bind(backend);
+		backend.bindPipeline = (p) => {
+			if (!p.descriptor.shadowPass) pipe = p.descriptor;
+			bind(p);
+		};
+		renderer.render(scene, cam, 1);
+		plans.set(name, pipe!);
+		uniforms.set(name, backend.lastMaterialUniforms!);
+		node.visible = false;
+	}
+	const shaders = (backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders;
+	const src = (name: string) => shaders.get(plans.get(name)!.shaderId)!;
+	const slots = (name: string) => plans.get(name)!.materialTextures!.map((t) => t.glslName);
+
+	const os = src('object');
+	assert.match(os.wgsl, /let onm = textureSample\(normalTex, normalSampler, in\.uv\)\.xyz \* 2\.0 - vec3f\(1\.0\);\n  N = normalize\(in\.on0 \* onm\.x \+ in\.on1 \* onm\.y \+ in\.on2 \* onm\.z\) \* fd;/);
+	assert.match(os.wgsl, /let nm = obj\.normalMatrix \* instMat;\n  out\.on0 = nm\[0\]\.xyz;\n  out\.on1 = nm\[1\]\.xyz;\n  out\.on2 = nm\[2\]\.xyz;/);
+	assert.ok(!os.wgsl.includes('perturbNormal'), 'no tangent frame for an object-space map');
+	assert.match(os.glslVertex, /mat4 nm = u_normalMatrix \* instMat;\n  v_on0 = nm\[0\]\.xyz;/);
+	assert.match(os.glslFragment, /in vec3 v_on2;[\s\S]*N = normalize\(v_on0 \* onm\.x \+ v_on1 \* onm\.y \+ v_on2 \* onm\.z\) \* fd;/);
+	assert.match(src('tangent').wgsl, /N = perturbNormal\(N, in\.worldPos/);
+	assert.ok(plans.get('object')!.shaderId !== plans.get('tangent')!.shaderId);
+
+	assert.deepEqual(slots('mix'), ['u_specularTex', 'u_envMapTex']);
+	assert.deepEqual(slots('lit'), ['u_envMapTex'], 'without envMapCombine, Lambert has no use for the specular map');
+	assert.match(src('mix').wgsl, /var hdr = albedo\.rgb \* \(indirect\) \+ direct \+ emissive;\n  hdr = mix\(hdr, sampleEnv\(reflect\(normalize\(in\.worldPos - frame\.cameraPos\), N\), 0\.0\), textureSample\(specularTex, specularSampler, in\.uv\)\.r \* mat\.u_reflectivity\);/);
+	assert.match(src('mix').glslFragment, /hdr = mix\(hdr, sampleEnv\(reflect\(normalize\(v_worldPos - u_cameraPos\), N\), 0\.0\), texture\(u_specularTex, v_uv\)\.r \* u_reflectivity\);/);
+	assert.match(src('lit').wgsl, /envDiffuse\(N\) \* ao \* mat\.u_envMapIntensity/);
+	assert.ok(!src('mix').wgsl.includes('envDiffuse(N) * ao'), 'blending replaces the environment lighting');
+	assert.match(src('refract').wgsl, /hdr = mix\(hdr, hdr \* sampleEnv\(refract\(normalize\(in\.worldPos - frame\.cameraPos\), normalize\(in\.normal\) \* fd, mat\.u_refractionRatio\), 0\.0\), 1\.0 \* mat\.u_reflectivity\);/, 'refraction alone implies multiply');
+	assert.match(src('add').wgsl, /hdr = hdr \+ sampleEnv\(reflect\(normalize\(in\.worldPos - frame\.cameraPos\), N\), 0\.0\) \* specMask \* mat\.u_reflectivity;/);
+	assert.ok(!src('add').wgsl.includes('let ibl'), 'Phong drops its environment lighting too');
+	assert.ok(!src('pbr').wgsl.includes('u_reflectivity *') && !/hdr = mix\(hdr/.test(src('pbr').wgsl), 'PBR ignores envMapCombine');
+	assert.deepEqual([...uniforms.get('mix')!.subarray(52, 54)], [0.25, Math.fround(0.98)]);
+	assert.deepEqual([...uniforms.get('refract')!.subarray(52, 54)], [1, Math.fround(0.7)]);
+});
+
+test('scene.background: a color clears the view; textures draw first through a background pipeline', async () => {
+	useBackgroundTextures();
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using sky = uploadTexture(scene, renderer, 'Sky', { width: 2, height: 1, format: 'rgba16float', data: new Float32Array(8).fill(1) });
+	using cube = uploadTexture(scene, renderer, 'Cube', { width: 1, height: 1, format: 'rgba8unorm-srgb', cube: true, data: new Uint8Array(24).fill(255) });
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using m = registerMaterial(scene, 'M', unlitMaterial());
+	scene.add(new SceneNode({ name: 'Box', attachment: { kind: 'mesh', geometry: box.retain(), material: m.retain(), castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	let clear: readonly number[] = [];
+	const begin = backend.beginPass.bind(backend);
+	backend.beginPass = (d) => {
+		if (d.kind === 'main') clear = d.clearColor ?? [];
+		begin(d);
+	};
+	const bound: PipelineDescriptor[] = [];
+	const bind = backend.bindPipeline.bind(backend);
+	backend.bindPipeline = (p) => {
+		bound.push(p.descriptor);
+		bind(p);
+	};
+	const mus: Float32Array[] = [];
+	const setMat = backend.setMaterialUniforms.bind(backend);
+	backend.setMaterialUniforms = (d, ...t) => {
+		mus.push(new Float32Array(d));
+		setMat(d, ...t);
+	};
+	let model: Float32Array | null = null;
+	const setObj = backend.setObjectUniforms.bind(backend);
+	backend.setObjectUniforms = (mm, n) => {
+		model ??= new Float32Array(mm);
+		setObj(mm, n);
+	};
+
+	assert.deepEqual(clear, [], 'nothing rendered yet');
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(clear, [0.06, 0.08, 0.11, 1], 'the default background');
+	scene.background = [0.5, 0, 2];
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(clear.map((c) => +c.toFixed(4)), [+(0.5 ** (1 / 2.2)).toFixed(4), 0, 1, 1], 'linear color, gamma-encoded and clamped');
+	assert.ok(!bound.some((p) => p.label.startsWith('Background')), 'colors draw nothing');
+
+	assert.equal(sky.refCount, 1);
+	scene.background = sky;
+	assert.equal(sky.refCount, 2, 'the scene retains its background texture');
+	scene.backgroundIntensity = 0.5;
+	scene.backgroundBlurriness = 0.25;
+	scene.backgroundRotation = 1.5;
+	bound.length = mus.length = 0;
+	model = null;
+	renderer.render(scene, cam, 1);
+	const bgPipe = bound[0]!;
+	assert.equal(bgPipe.label, 'Background:sky', 'drawn first');
+	assert.deepEqual([bgPipe.depthTest, bgPipe.depthWrite, bgPipe.cullMode, bgPipe.receiveShadows], [false, false, 'none', false]);
+	assert.deepEqual(bgPipe.materialTextures, [{ slot: 23, glslName: 'u_envMapTex', fallback: 'white' }]);
+	assert.equal(bound[1]!.label.startsWith('Background'), false, 'then the scene');
+	assert.deepEqual([mus[0]![4], mus[0]![5], mus[0]![50], mus[0]![51]], [1, 0.25, 0.5, 1.5], 'tone-map flag (HDR), blur, intensity and rotation');
+	assert.equal(mus[0]!.length, MATERIAL_UNIFORM_FLOATS);
+	// The object matrix is the inverse view-projection: times the camera's view-projection it is the identity.
+	const vp = (renderer as unknown as { _viewProj: Float32Array })._viewProj;
+	const id = multiplyMat4(createMat4(), vp, model!);
+	assert.ok(id.every((v, i) => Math.abs(v - (i % 5 === 0 ? 1 : 0)) < 1e-4));
+
+	scene.background = cube;
+	assert.equal(sky.refCount, 1, 'the old background is released');
+	bound.length = mus.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.equal(bound[0]!.label, 'Background:cube');
+	assert.equal(bound[0]!.materialTextures![0]!.cube, true);
+	assert.equal(mus[0]![4], 0, 'sRGB backgrounds are not tone mapped');
+	scene.background = sky;
+	scene.backgroundMapping = 'screen';
+	bound.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.deepEqual([bound[0]!.label, bound[0]!.materialTextures![0]!.glslName], ['Background:screen', 'u_baseColorTex']);
+	const screenMu = () => [...mus.findLast((u) => u.length === MATERIAL_UNIFORM_FLOATS + 8)!.subarray(MATERIAL_UNIFORM_FLOATS)].map((v) => +v.toFixed(5));
+	assert.deepEqual(screenMu(), [1, 0, 0, 1, 0, 0, 0, 0], 'a screen background uploads its UV transform: none by default');
+	scene.backgroundTransform = { offset: [0.5, 0.25], scale: [2, 1] };
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(screenMu(), [2, 0, 0, 1, 0.5, 0.25, 0, 0]);
+	assert.match(createBackgroundShaders('screen').wgsl, /textureSample\(baseColorTex, baseColorSampler, uvXform\(vec2f\(in\.ndc\.x, -in\.ndc\.y\) \* 0\.5 \+ 0\.5, 0u\)\)/);
+	for (const mode of ['sky', 'cube'] as const) {
+		const bg = createBackgroundShaders(mode);
+		assert.match(bg.wgsl, /fn bgSky\(dir: vec3f\)[\s\S]*for \(var i = 0; i < 32; i\+\+\)[\s\S]*let c = bgSky\(d\)/, `${mode}: blurred over a cone of taps`);
+		assert.match(bg.glslFragment, /vec3 bgSky\(vec3 dir\)[\s\S]*for \(int i = 0; i < 32; i\+\+\)[\s\S]*vec3 c = bgSky\(d\)/);
+	}
+	scene.background = null;
+	assert.equal(sky.refCount, 1);
+});
+
+test('Double-sided back faces flip their normal and maps; mirrored meshes reverse their winding and share the shader', async () => {
+	useExtraMaps();
+	const two = { ...createPhysicalMaterial({ textures: [{ slot: 'normal' }, { slot: 'bump' }, { slot: 'clearcoatNormal' }] }), doubleSided: true };
+	const w = compileToWGSL(two);
+	assert.match(w, /fn fs_main\(in: VSOut, @builtin\(front_facing\) ff: bool\) -> @location\(0\) vec4f \{\n  let fd = select\(-1\.0, 1\.0, ff\);/);
+	assert.match(w, /let Ng = normalize\(in\.normal\) \* fd;/);
+	assert.match(w, /mat\.u_normalScale \* fd, mat\.u_normalSignY\)/, 'the normal map is negated whole, not just its base normal');
+	assert.match(w, /mat\.u_bumpScale \* fd;/);
+	assert.match(w, /mat\.u_clearcoatNormalScale \* fd, mat\.u_normalSignY\)/);
+	const g = compileToGLSL300(two).fragment;
+	assert.match(g, /float fd = gl_FrontFacing \? 1\.0 : -1\.0;/);
+	assert.match(g, /vec3 Ng = normalize\(v_normal\) \* fd;/);
+	const one = compileToWGSL(createPhysicalMaterial({}));
+	assert.match(one, /fn fs_main\(in: VSOut\) -> @location\(0\) vec4f \{\n  let fd = 1\.0;/);
+	assert.ok(!compileToGLSL300(createPhysicalMaterial({})).fragment.includes('gl_FrontFacing'));
+	for (const envCombine of [undefined, 'mix'] as const) {
+		const unlit = { ...createUnlitMaterial({ textures: [{ slot: 'envMap' }] }), doubleSided: true, ...(envCombine ? { envCombine } : {}) };
+		assert.match(compileToWGSL(unlit), /reflect\(.*normalize\(in\.normal\) \* fd\)/, `unlit${envCombine ? ' combine' : ''}: reflections off back faces too`);
+		assert.match(compileToGLSL300(unlit).fragment, /reflect\(.*normalize\(v_normal\) \* fd\)/);
+	}
+
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using m = registerMaterial(scene, 'M', lambertMaterial({ doubleSided: true }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const descs: PipelineDescriptor[] = [];
+	for (const scale of [[1, 1, 1], [-1, 1, 1], [-1, -1, 1], [1, 1, -2]] as const) {
+		const node = new SceneNode({ name: 'N', scale: [scale[0], scale[1], scale[2]], attachment: { kind: 'mesh', geometry: box.retain(), material: m.retain(), castShadow: false, receiveShadow: false } });
+		scene.add(node);
+		const bind = backend.bindPipeline.bind(backend);
+		backend.bindPipeline = (p) => {
+			if (!p.descriptor.shadowPass) descs.push(p.descriptor);
+			bind(p);
+		};
+		renderer.render(scene, cam, 1);
+		backend.bindPipeline = bind;
+		node.visible = false;
+	}
+	assert.deepEqual(descs.map((d) => d.frontFace), [undefined, 'cw', undefined, 'cw'], 'an odd number of negative scales mirrors');
+	assert.equal(new Set(descs.map((d) => d.shaderId)).size, 1, 'one shader for both windings');
+});
+
+test('Texture anisotropy reaches the backend descriptor', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using _t = uploadTexture(scene, renderer, 'A', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4), anisotropy: 8 });
+	const descs = [...(backend as unknown as { _textures: Map<number, { label: string; anisotropy?: number }> })._textures.values()];
+	assert.equal(descs.find((d) => d.label === 'A')!.anisotropy, 8);
+	assert.equal(backend.maxAnisotropy, 16);
+});
+
+test('Three.js importer: flipY, anisotropy, object-space normal maps, combine / reflectivity / refraction, and scene.background', async () => {
+	// flipY reverses the rows (row 0 is the image's top in Three.js, at v = 1).
+	const rows = new Uint8Array([1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
+	const flipped = importThreeTexture({ image: { width: 2, height: 2, data: rows }, flipY: true, anisotropy: 4 })!;
+	assert.deepEqual([...flipped.data], [3, 3, 3, 3, 4, 4, 4, 4, 1, 1, 1, 1, 2, 2, 2, 2]);
+	assert.equal(flipped.anisotropy, 4);
+	assert.deepEqual([...rows], [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], 'the source is not touched');
+	const plain = importThreeTexture({ image: { width: 2, height: 2, data: rows }, anisotropy: 1 })!;
+	assert.equal(plain.data, rows, 'without flipY the pixels are used as they are');
+	assert.ok(!('anisotropy' in plain));
+	const half = importThreeTexture({ image: { width: 1, height: 2, data: new Uint16Array([1, 1, 1, 1, 2, 2, 2, 2]) }, flipY: true })!;
+	assert.ok(half.data instanceof Uint16Array && half.data[0] === 2);
+
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using tex = uploadTexture(scene, renderer, 'T', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4) });
+	const resolveTexture = () => tex.retain();
+	assert.equal(importThreeMaterial({ type: 'MeshStandardMaterial', normalMap: {}, normalMapType: 1 }, { resolveTexture }).normalMapType, 'object');
+	assert.ok(!('normalMapType' in importThreeMaterial({ type: 'MeshStandardMaterial', normalMap: {}, normalMapType: 0 }, { resolveTexture })));
+	const lam = importThreeMaterial({ type: 'MeshLambertMaterial', envMap: { mapping: 304 }, combine: 1, reflectivity: 0.3, refractionRatio: 0.8 }, { resolveTexture });
+	assert.deepEqual([lam.envMapCombine, lam.envMapReflectivity, lam.envMapMode, lam.envMapRefractionRatio], ['mix', 0.3, 'refraction', 0.8]);
+	const basic = importThreeMaterial({ type: 'MeshBasicMaterial', envMap: { mapping: 301 } }, { resolveTexture });
+	assert.deepEqual([basic.envMapCombine, basic.envMapMode], ['multiply', undefined], 'Three.js combines with Multiply by default');
+	assert.equal(importThreeMaterial({ type: 'MeshPhongMaterial', envMap: {}, combine: 2 }, { resolveTexture }).envMapCombine, 'add');
+	assert.ok(!('envMapCombine' in importThreeMaterial({ type: 'MeshLambertMaterial', combine: 1 }, { resolveTexture })), 'nothing to blend without an envMap');
+	assert.ok(!('envMapCombine' in importThreeMaterial({ type: 'MeshStandardMaterial', envMap: {}, combine: 1 }, { resolveTexture })), 'Standard materials light with their envMap');
+
+	const root = (background: NonNullable<ThreeObject3DLike['background']>, extra: Partial<ThreeObject3DLike> = {}): ThreeObject3DLike => ({ position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, children: [], background, ...extra });
+	{
+		using s = new SceneGraph();
+		importThreeScene(root({ r: 0.1, g: 0.2, b: 0.3 }), s);
+		assert.deepEqual(s.background, [0.1, 0.2, 0.3]);
+	}
+	const px = { width: 1, height: 1, data: new Uint8Array([9, 9, 9, 255]) };
+	{
+		using s = new SceneGraph();
+		importThreeScene(root({ image: px, mapping: 300 }, { backgroundIntensity: 2, backgroundBlurriness: 0.5, backgroundRotation: { y: 0.7 } }), s, { renderer });
+		const bg = s.background as { value: TextureData; refCount: number };
+		assert.equal(bg.value.format, 'rgba8unorm-srgb', 'a background image is color data');
+		assert.equal(bg.refCount, 1, 'the scene holds the only reference');
+		assert.deepEqual([s.backgroundMapping, s.backgroundIntensity, s.backgroundBlurriness, s.backgroundRotation], ['screen', 2, 0.5, 0.7]);
+	}
+	{
+		using s = new SceneGraph();
+		importThreeScene(root({ image: px, mapping: 303 }), s, { renderer });
+		assert.equal(s.backgroundMapping, 'sky', 'an equirectangular background is a sky');
+		assert.equal(s.backgroundTransform, null);
+	}
+	// Three.js's screen UVs have v = 0 at the bottom: a DataTexture's row 0 shows at the bottom, as in Three.js.
+	const m6 = (t: TextureTransform | null) => t?.matrix?.map((v) => +(v + 0).toFixed(5));
+	{
+		using s = new SceneGraph();
+		importThreeScene(root({ image: px }), s, { renderer });
+		assert.deepEqual(m6(s.backgroundTransform), [1, 0, 0, -1, 0, 1]);
+		importThreeScene(root({ image: px, offset: { x: 0.25, y: 0.5 }, repeat: { x: 2, y: 1 } }), s, { renderer });
+		assert.deepEqual(m6(s.backgroundTransform), [2, 0, 0, -1, 0.25, 1.5], "Three.js's offset and repeat, then the flip");
+	}
+	{
+		// A custom resolver returns the image as decoded (row 0 at its top): flipY flips v again, so the top shows at the top.
+		using s = new SceneGraph();
+		importThreeScene(root({ flipY: true }), s, { resolveTexture: () => tex.retain() });
+		assert.deepEqual(m6(s.backgroundTransform), [1, 0, 0, 1, 0, 0]);
+	}
+
+	// A CubeTexture's 6 faces become one cube, ±X swapped and every face mirrored (Three.js looks them up with x negated).
+	const face = (f: number) => ({ width: 2, height: 2, data: new Uint8Array([0, 1, 2, 3].flatMap((p) => [f * 10 + p, 0, 0, 255])) });
+	const cubeSrc = { isCubeTexture: true, image: [0, 1, 2, 3, 4, 5].map(face), mapping: 301 };
+	const cube = importThreeTexture(cubeSrc, true)!;
+	assert.equal(cube.cube, true);
+	assert.equal(cube.format, 'rgba8unorm-srgb');
+	assert.deepEqual([...cube.data].filter((_, i) => i % 4 === 0), [11, 10, 13, 12, 1, 0, 3, 2, 21, 20, 23, 22, 31, 30, 33, 32, 41, 40, 43, 42, 51, 50, 53, 52]);
+	assert.equal(importThreeTexture({ isCubeTexture: true, image: [face(0)] }), null, 'a cube needs 6 faces');
+	assert.equal(importThreeTexture({ isCubeTexture: true, image: [0, 1, 2, 3, 4, 5].map((f) => (f === 3 ? { width: 1, height: 1, data: new Uint8Array(4) } : face(f))) }), null, 'of one size');
+	{
+		using s = new SceneGraph();
+		importThreeScene(root(cubeSrc), s, { renderer });
+		assert.deepEqual([(s.background as { value: TextureData }).value.cube, s.backgroundMapping, s.backgroundTransform], [true, 'sky', null], 'a cube background is a sky');
+		using s2 = new SceneGraph();
+		importThreeScene(root({ isCubeTexture: true, image: cubeSrc.image }), s2, { renderer });
+		assert.deepEqual([s2.backgroundMapping, s2.backgroundTransform], ['sky', null], 'even without a mapping');
+	}
+	const envCube = importThreeMaterial({ type: 'MeshStandardMaterial', envMap: cubeSrc }, { resolveTexture: (t) => uploadTexture(scene, renderer, 'C', importThreeTexture(t, true)!) });
+	assert.equal(envCube.envMapTexture!.value.cube, true);
+	assert.equal(envCube.textureTransforms?.envMap, undefined);
+
+	// flipY from a custom resolver becomes a v flip of the texture's UVs, unless importThreeTexture already reversed the rows.
+	const flipMap = { flipY: true, image: { width: 1, height: 2, data: new Uint8Array(8) } };
+	assert.deepEqual(importThreeMaterial({ type: 'MeshBasicMaterial', map: flipMap }, { resolveTexture }).textureTransforms?.baseColor, { offset: [0, 1], scale: [1, -1] });
+	const viaImport = importThreeMaterial({ type: 'MeshBasicMaterial', map: flipMap }, { resolveTexture: (t) => uploadTexture(scene, renderer, 'F', importThreeTexture(t)!) });
+	assert.equal(viaImport.textureTransforms?.baseColor, undefined, 'not flipped twice');
+});
+
+test('Three.js UV transforms: unrotated ones stay offset and scale, rotated ones become matrices with their own uniform slots', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using tex = uploadTexture(scene, renderer, 'T', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([255, 255, 255, 255]) });
+	const resolveTexture = () => tex.retain();
+	const plain = importThreeMaterial({ type: 'MeshBasicMaterial', map: { offset: { x: 0.5, y: 0 }, repeat: { x: 2, y: 3 } } }, { resolveTexture });
+	assert.deepEqual(plain.textureTransforms?.baseColor, { offset: [0.5, 0], scale: [2, 3] }, 'no rotation: the glTF form');
+	// Two rotated maps on one material: two different matrices, each uploaded in its own slot.
+	const two = importThreeMaterial({ type: 'MeshBasicMaterial', map: { rotation: 0.3 }, alphaMap: { rotation: 0.6, center: { x: 0.4, y: 0 } } }, { resolveTexture });
+	const mA = two.textureTransforms?.baseColor?.matrix, mB = two.textureTransforms?.alpha?.matrix;
+	assert.ok(mA && mB);
+	using m = registerMaterial(scene, 'Two', two);
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	scene.add(new SceneNode({ name: 'B', attachment: { kind: 'mesh', geometry: box.retain(), material: m.retain(), castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const mu = (renderer.backend as HeadlessMockBackend).lastMaterialUniforms!;
+	const slots = [0, 1].map((k) => [...mu.subarray(MATERIAL_UNIFORM_FLOATS + k * 8, MATERIAL_UNIFORM_FLOATS + k * 8 + 6)]);
+	const near = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]!) < 1e-6);
+	assert.ok((near(slots[0]!, mA!) && near(slots[1]!, mB!)) || (near(slots[0]!, mB!) && near(slots[1]!, mA!)), `two matrices, two slots: ${JSON.stringify(slots)}`);
+});
+
+test('Toon gradientTexture, TEXCOORD_2 and TEXCOORD_3, and the Three.js gradientMap, specularIntensityMap, specularColorMap and uv1-uv3 imports', async () => {
+	// The gradient replaces toonSteps quantization; models without the slot ignore it.
+	assert.match(compileToWGSL(createToonMaterial()), /let band = floor\(max\(dot\(N, L\), 0\.0\) \* atten \* steps \+ 0\.5\) \/ steps;/);
+	const g = createToonMaterial({ textures: [{ slot: 'gradient' }] });
+	const w = compileToWGSL(g);
+	const gl = compileToGLSL300(g);
+	assert.match(w, /@group\(1\) @binding\(49\) var gradientTex: texture_2d<f32>;/);
+	assert.match(w, /let band = textureSampleLevel\(gradientTex, gradientSampler, vec2f\(dot\(N, L\) \* 0\.5 \+ 0\.5, 0\.5\), 0\.0\)\.r \* atten;/);
+	assert.ok(!w.includes('* steps + 0.5'));
+	assert.match(gl.fragment, /uniform sampler2D u_gradientTex;/);
+	assert.match(gl.fragment, /float band = textureLod\(u_gradientTex, vec2\(dot\(N, L\) \* 0\.5 \+ 0\.5, 0\.5\), 0\.0\)\.r \* atten;/);
+	assert.ok(!compileToWGSL(createLambertMaterial({ textures: [{ slot: 'gradient' }] })).includes('gradientTex'));
+	assert.equal(materialTextureKey('gradient'), 'gradientTexture');
+
+	// Renderer: the toon material binds its gradient in slot 24; a mesh without TEXCOORD_2 reads zeros.
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const ramp: TextureData = { width: 3, height: 1, format: 'rgba8unorm', data: new Uint8Array([40, 0, 0, 255, 120, 0, 0, 255, 255, 0, 0, 255]), magFilter: 'nearest', minFilter: 'nearest', generateMipmaps: false };
+	using rampTex = uploadTexture(scene, renderer, 'Ramp', ramp);
+	using white = uploadTexture(scene, renderer, 'White', { ...ramp, width: 1, data: new Uint8Array([255, 255, 255, 255]) });
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const vc = createBoxGeometry(1).positions.length / 3;
+	using box23 = uploadGeometry(scene, renderer, 'Box23', { ...createBoxGeometry(1), uvs2: new Float32Array(vc * 2), uvs3: new Float32Array(vc * 2) });
+	using toon = registerMaterial(scene, 'Toon', toonMaterial({ gradientTexture: rampTex.retain(), baseColorTexture: white.retain(), textureTransforms: { baseColor: { texCoord: 2 } } }));
+	scene.add(new SceneNode({ name: 'NoUV2', attachment: { kind: 'mesh', geometry: box.retain(), material: toon.retain(), castShadow: false, receiveShadow: false } }));
+	scene.add(new SceneNode({ name: 'WithUV2', attachment: { kind: 'mesh', geometry: box23.retain(), material: toon.retain(), castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const binds: (readonly unknown[])[] = [];
+	const bindGeometry = backend.bindGeometry.bind(backend);
+	backend.bindGeometry = (...args: Parameters<typeof bindGeometry>) => {
+		binds.push(args);
+		bindGeometry(...args);
+	};
+	renderer.render(scene, cam, 1);
+	const internals = backend as unknown as { _pipelines: Map<number, PipelineDescriptor>; _buffers: Map<number, { label: string }> };
+	const label = (b: unknown) => (b as { descriptor: { label: string } } | null)?.descriptor.label;
+	// Arguments 4, 5, 6 are the TEXCOORD_1, _2, _3 buffers.
+	assert.deepEqual(
+		binds.map((b) => [label(b[4]), label(b[5]), label(b[6])]).sort(),
+		[[undefined, 'Box23:uv2', 'Box23:uv3'], [undefined, 'ather3d:zeroUV', undefined]],
+		'the mesh without TEXCOORD_2 gets the zero buffer in the TEXCOORD_2 position',
+	);
+	const pipe = [...internals._pipelines.values()].find((p) => p.materialTextures?.some((t) => t.slot === 24));
+	assert.ok(pipe, 'the toon pipeline declares the gradient slot (24)');
+	assert.equal(pipe!.uvSets, 0b100, 'and reads TEXCOORD_2 only');
+	const labels = [...internals._buffers.values()].map((b) => b.label);
+	assert.ok(labels.includes('Box23:uv2') && labels.includes('Box23:uv3'), 'uvs2 and uvs3 upload as their own vertex buffers');
+	assert.equal(labels.filter((l) => l === 'ather3d:zeroUV').length, 1, 'one zero buffer for the mesh without TEXCOORD_2');
+
+	// Importer: physical specular maps, toon gradient, UV channels 2 and 3, and Three.js uv1-uv3.
+	const made = new Map<object, { srgb: boolean; h: ReturnType<typeof scene.registry.create<TextureData>> }>();
+	const resolveTexture = (t: object, srgb: boolean) => {
+		const h = scene.registry.create('t', ramp, 0, () => {});
+		made.set(t, { srgb, h });
+		return h;
+	};
+	const tex = (extra: Record<string, unknown> = {}) => ({ image: { data: new Uint8Array(4), width: 1, height: 1 }, ...extra });
+	const [intensity, color, phongSpec, gradient, uv2Map, uv3Map] = [tex(), tex(), tex(), tex(), tex({ channel: 2 }), tex({ channel: 3 })];
+	const phys = importThreeMaterial({ type: 'MeshPhysicalMaterial', specularIntensityMap: intensity, specularColorMap: color, specularMap: phongSpec, map: uv2Map, emissiveMap: uv3Map }, { resolveTexture });
+	assert.equal(phys.specularTexture, made.get(intensity)!.h, 'specularIntensityMap → specularTexture (A channel)');
+	assert.equal(made.get(intensity)!.srgb, false);
+	assert.equal(phys.specularColorTexture, made.get(color)!.h, 'specularColorMap → specularColorTexture');
+	assert.equal(made.get(color)!.srgb, true);
+	assert.ok(!made.has(phongSpec), 'a physical material ignores the Phong specularMap');
+	assert.deepEqual(phys.textureTransforms, { baseColor: { texCoord: 2 }, emissive: { texCoord: 3 } });
+	made.clear();
+	const phong = importThreeMaterial({ type: 'MeshPhongMaterial', specularMap: phongSpec, specularIntensityMap: intensity, specularColorMap: color }, { resolveTexture });
+	assert.equal(phong.specularTexture, made.get(phongSpec)!.h);
+	assert.equal(phong.specularColorTexture, undefined);
+	assert.ok(!made.has(intensity) && !made.has(color), 'Phong ignores the physical specular maps');
+	const toonImported = importThreeMaterial({ type: 'MeshToonMaterial', gradientMap: gradient }, { resolveTexture });
+	assert.equal(toonImported.gradientTexture, made.get(gradient)!.h);
+	assert.equal(made.get(gradient)!.srgb, false, 'the gradient is linear data');
+	assert.equal(importThreeMaterial({ type: 'MeshStandardMaterial', gradientMap: gradient }, { resolveTexture }).gradientTexture, undefined);
+
+	const attr = (v: number) => ({ array: new Float32Array([v, v, v, v, v, v]), itemSize: 2 });
+	const tri = { position: { array: new Float32Array(9), itemSize: 3 }, normal: { array: new Float32Array(9), itemSize: 3 } };
+	const all = importThreeGeometry({ attributes: { ...tri, uv: attr(0), uv1: attr(1), uv2: attr(2), uv3: attr(3) } });
+	assert.deepEqual([all.uvs1![0], all.uvs2![0], all.uvs3![0]], [1, 2, 3]);
+	const legacy = importThreeGeometry({ attributes: { ...tri, uv: attr(0), uv2: attr(2) } });
+	assert.equal(legacy.uvs1![0], 2, 'pre-r151 uv2 (no uv1) is the second UV set');
+	assert.equal(legacy.uvs2, undefined);
+});
+
+test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps, camera basis in the frame block, and the MeshMatcapMaterial import', async () => {
+	useExtraMaps();
+	const g = createMatcapMaterial({ textures: [{ slot: 'matcap' }, { slot: 'normal' }, { slot: 'bump' }, { slot: 'occlusion' }, { slot: 'lightMap' }, { slot: 'envMap' }] });
+	const w = compileToWGSL(g);
+	const gl = compileToGLSL300(g);
+	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n\}/, 'the camera basis closes the frame struct');
+	assert.match(w, /@group\(1\) @binding\(51\) var matcapTex: texture_2d<f32>;/);
+	assert.match(w, /let camB = cross\(camR, camU\);/);
+	assert.match(w, /let mx = normalize\(vec3f\(Vc\.z, 0\.0, -Vc\.x\)\);\n  let my = cross\(Vc, mx\);/);
+	assert.match(w, /let mcUV = vec2f\(dot\(mx, Nc\), dot\(my, Nc\)\) \* 0\.495 \+ 0\.5;/);
+	assert.match(w, /textureSample\(matcapTex, matcapSampler, vec2f\(mcUV\.x, 1\.0 - mcUV\.y\)\)\.rgb/);
+	assert.match(w, /let hdr = albedo\.rgb \* mcColor \+ emissive;/);
+	assert.match(w, /perturbNormal\(/, 'normal maps apply');
+	assert.match(w, /perturbBump\(/, 'bump maps apply');
+	for (const absent of ['occlusionTex', 'lightMapTex', 'envMapTex', 'lightSample(li', 'shadowFactor']) assert.ok(!w.includes(absent), absent);
+	assert.match(gl.fragment, /uniform vec4 u_cameraRight;\nuniform vec4 u_cameraUp;/);
+	assert.match(gl.fragment, /vec2 mcUV = vec2\(dot\(mx, Nc\), dot\(my, Nc\)\) \* 0\.495 \+ 0\.5;/);
+	assert.match(gl.fragment, /texture\(u_matcapTex, vec2\(mcUV\.x, 1\.0 - mcUV\.y\)\)\.rgb/);
+	assert.match(gl.fragment, /vec3 hdr = albedo\.rgb \* mcColor \+ emissive;/);
+	assert.match(gl.fragment, /perturbNormal\(/);
+	const plain = compileToWGSL(createMatcapMaterial());
+	assert.match(plain, /let mcColor = vec3f\(mix\(0\.2, 0\.8, mcUV\.y\)\);/, 'without a matcap image: a gray ramp, as in Three.js');
+	assert.match(compileToGLSL300(createMatcapMaterial()).fragment, /vec3 mcColor = vec3\(mix\(0\.2, 0\.8, mcUV\.y\)\);/);
+	assert.ok(!compileToWGSL(createUnlitMaterial({ textures: [{ slot: 'normal' }, { slot: 'matcap' }] })).includes('perturbNormal'), 'unlit still skips normal maps');
+
+	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.size], [372, 376, 380]);
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const m = matcapMaterial();
+	assert.equal(m.shading, 'matcap');
+	assert.equal(m.receiveShadows, false);
+	scene.add(new SceneNode({ name: 'M', attachment: { kind: 'mesh', geometry: box.retain(), material: registerMaterial(scene, 'M', m), castShadow: false, receiveShadow: true } }));
+	// A camera scaled by 3 and turned 90° about Y: right = -Z, up = +Y, both unit length.
+	const cam = new SceneNode({ name: 'Cam', position: [5, 0, 0], scale: [3, 3, 3], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], Math.PI / 2), attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const fu = backend.lastFrameUniforms!;
+	const near = (a: ArrayLike<number>, b: number[]) => b.every((v, i) => Math.abs(a[i]! - v) < 1e-6);
+	assert.ok(near(fu.subarray(372, 376), [0, 0, -1, 0]), `camera right ${[...fu.subarray(372, 376)]}`);
+	assert.ok(near(fu.subarray(376, 380), [0, 1, 0, 0]), `camera up ${[...fu.subarray(376, 380)]}`);
+
+	const made = new Map<object, boolean>();
+	const resolveTexture = (t: object, srgb: boolean) => {
+		made.set(t, srgb);
+		return scene.registry.create('t', { width: 1, height: 1, format: 'rgba8unorm' as const, data: new Uint8Array(4) }, 0, () => {});
+	};
+	const img = { image: { data: new Uint8Array(4), width: 1, height: 1 } };
+	const imported = importThreeMaterial({ type: 'MeshMatcapMaterial', matcap: img, normalMap: img }, { resolveTexture });
+	assert.equal(imported.shading, 'matcap');
+	assert.ok(imported.matcapTexture && imported.normalTexture);
+	made.clear();
+	importThreeMaterial({ type: 'MeshMatcapMaterial', matcap: img }, { resolveTexture });
+	assert.equal(made.get(img), true, 'matcap images are sRGB');
+	assert.equal(importThreeMaterial({ type: 'MeshStandardMaterial', matcap: img }, { resolveTexture }).matcapTexture, undefined);
+});
+
+test('Cube environments: prefilterEnvironment (GGX levels, SH9 irradiance, CPU and GPU paths), cube upload, cube env shaders, and decodeRGBE', async () => {
+	useExtraMaps();
+	// Equirect with an exact answer: radiance 1 above the horizon, 0 below.
+	const sky = (w: number, f: (y: number, x: number) => [number, number, number]): TextureData => {
+		const h = w / 2, d = new Float32Array(w * h * 4);
+		for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d.set([...f(Math.cos(((y + 0.5) / h) * Math.PI), (x + 0.5) / w), 1], (y * w + x) * 4);
+		return { width: w, height: h, format: 'rgba16float', data: d };
+	};
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const levelsOf = (t: TextureData) => [t.data as Float32Array, ...(t.mipmaps as Float32Array[])];
+	// Texel at (cx, cy) ∈ [-1, 1] of a face, red channel.
+	const red = (lvl: Float32Array, w: number, face: number, cx = 0, cy = 0) => lvl[((face * w + Math.min(Math.floor(((cy + 1) / 2) * w), w - 1)) * w + Math.min(Math.floor(((cx + 1) / 2) * w), w - 1)) * 4]!;
+
+	// The GL / WebGPU cube-face table, written out here independently of the engine's.
+	const GL_FACES: ((s: number, t: number) => [number, number, number])[] = [
+		(s, t) => [1, -t, -s], (s, t) => [-1, -t, s], (s, t) => [s, 1, t], (s, t) => [s, -1, -t], (s, t) => [s, -t, 1], (s, t) => [-s, -t, -1],
+	];
+
+	using flat = prefilterEnvironment(scene, renderer, 'Flat', sky(256, () => [0.7, 0.7, 0.7]));
+	assert.equal(flat.value.width, 64, 'a 256-wide equirect gives a 64 cube on the CPU path');
+	assert.ok(flat.value.cube && flat.value.format === 'rgba16float');
+	const fl = levelsOf(flat.value);
+	assert.deepEqual(fl.map((l) => l.length), [64, 32, 16, 8, 4, 2, 1].map((w) => w * w * 24), 'a full chain of 6-face levels down to 1×1');
+	assert.ok(fl.every((l) => l.every((v, i) => Math.abs(v - (i % 4 === 3 ? 1 : 0.7)) < 2e-3)), 'a constant environment stays constant at every level');
+
+	using half = prefilterEnvironment(scene, renderer, 'Half', sky(256, (y) => (y > 0 ? [1, 1, 1] : [0, 0, 0])));
+	const hl = levelsOf(half.value);
+	// Irradiance ÷ π under a lit upper hemisphere is (1 + cos θ) / 2 for a normal θ from straight up.
+	for (const lvl of [3, 4, 5, 6]) {
+		const w = 64 >> lvl;
+		const c = (w > 1 ? 1 / w : 0); // texel center nearest the face center
+		assert.ok(Math.abs(red(hl[lvl]!, w, 2, c, c) - (1 + Math.cos(Math.atan(Math.SQRT2 * c))) / 2) < 0.02, `L${lvl} irradiance, up`);
+		assert.ok(Math.abs(red(hl[lvl]!, w, 0, c, c) - (1 - Math.sin(Math.atan(c / Math.hypot(1, c)))) / 2) < 0.03, `L${lvl} irradiance, sideways`);
+		assert.ok(Math.abs(red(hl[lvl]!, w, 3, c, c) - (1 - Math.cos(Math.atan(Math.SQRT2 * c))) / 2) < 0.03, `L${lvl} irradiance, down`);
+	}
+	assert.ok(red(hl[0]!, 64, 2) === 1 && red(hl[0]!, 64, 3) === 0, 'level 0 is the radiance');
+	// GGX levels: roughness 0.5 then 1; looking up, more of the dark half leaks in as roughness grows.
+	const up1 = red(hl[1]!, 32, 2), up2 = red(hl[2]!, 16, 2);
+	assert.ok(up1 < 1 && up1 > 0.95 && up2 < up1 && up2 > 0.85, `GGX: ${up1}, ${up2}`);
+
+	// The GGX lobe is symmetric about every normal: under radiance b + a·ω (linear in the direction ω), each
+	// texel must read b + m·(a·n), with one m per roughness, at oblique normals as much as at face centers.
+	const A = [0.15, 0.25, -0.1], B = 0.5;
+	using linEnv = prefilterEnvironment(scene, renderer, 'Linear', sky(256, (y, u) => {
+		const r = Math.sqrt(Math.max(1 - y * y, 0)), ph = (u - 0.5) * 2 * Math.PI;
+		const v = B + A[0]! * r * Math.cos(ph) + A[1]! * y + A[2]! * r * Math.sin(ph);
+		return [v, v, v];
+	}));
+	// Level 1 (roughness 0.5): rougher levels sample the 1×1 and 2×2 mips, which don't keep a linear sky linear.
+	for (const lvl of [1]) {
+		const w = 64 >> lvl, data = levelsOf(linEnv.value)[lvl]!;
+		const an: number[] = [], got: number[] = [];
+		for (let f = 0; f < 6; f++) {
+			for (const [x, y] of [[1, 2], [w - 3, 5], [7, w - 2], [w / 2, w / 2]] as const) {
+				const [dx, dy, dz] = GL_FACES[f]!(((x + 0.5) / w) * 2 - 1, ((y + 0.5) / w) * 2 - 1);
+				const len = Math.hypot(dx, dy, dz);
+				an.push((A[0]! * dx + A[1]! * dy + A[2]! * dz) / len);
+				got.push(data[((f * w + y) * w + x) * 4]!);
+			}
+		}
+		// Least-squares m for got - B = m·an, then the worst residual (about 0.005 from discretization; a skewed
+		// or non-unit tangent frame gives 0.01 or more).
+		const m = an.reduce((t, v, i) => t + v * (got[i]! - B), 0) / an.reduce((t, v) => t + v * v, 0);
+		const worst = Math.max(...got.map((g, i) => Math.abs(g - B - m * an[i]!)));
+		assert.ok(m > 0.5 && m < 1 && worst < 0.007, `GGX level ${lvl} is symmetric about every normal (m ${m.toFixed(3)}, worst ${worst.toFixed(4)})`);
+	}
+
+	// Orientation: u < 0.5 (atan2(z, x) < 0, the -Z side) red, the rest blue; +X / -X sit on the seam.
+	using rb = prefilterEnvironment(scene, renderer, 'RB', sky(256, (_y, u) => (u < 0.5 ? [1, 0, 0] : [0, 0, 1])));
+	const rb0 = rb.value.data as Float32Array;
+	const px = (face: number) => [...rb0.subarray(((face * 64 + 32) * 64 + 32) * 4, ((face * 64 + 32) * 64 + 32) * 4 + 3)];
+	assert.deepEqual(px(5), [1, 0, 0], '-Z face center is red');
+	assert.deepEqual(px(4), [0, 0, 1], '+Z face center is blue');
+
+	// A cube source: face colors carry over, and sRGB bytes decode to linear.
+	const faceBytes = new Uint8Array(6 * 64 * 64 * 4);
+	for (let f = 0; f < 6; f++) for (let i = 0; i < 64 * 64; i++) faceBytes.set([f * 40, 255 - f * 40, 188, 255], (f * 64 * 64 + i) * 4);
+	using fromCube = prefilterEnvironment(scene, renderer, 'FromCube', { width: 64, height: 64, format: 'rgba8unorm-srgb', data: faceBytes, cube: true });
+	const fc0 = fromCube.value.data as Float32Array;
+	const lin = (v: number) => ((v / 255 + 0.055) / 1.055) ** 2.4;
+	for (let f = 0; f < 6; f++) assert.ok(Math.abs(fc0[((f * 64 + 10) * 64 + 50) * 4 + 1]! - lin(255 - f * 40)) < 1e-3, `cube face ${f}`);
+	assert.throws(() => prefilterEnvironment(scene, renderer, 'Bad', sky(256, () => [1, 1, 1]), { size: 48 }), /power of two from 32 to 1024/);
+
+	// Every face points the right way: a sky that encodes its own direction (red = u, green = y) must come back,
+	// texel by texel, as the direction the GL / WebGPU cube-face table gives (written out here independently).
+	using dirSky = prefilterEnvironment(scene, renderer, 'DirSky', sky(512, (y, u) => [u, (y + 1) / 2, 0]), { size: 32 });
+	const ds = dirSky.value.data as Float32Array;
+	let worst = 0;
+	for (let f = 0; f < 6; f++) {
+		for (const [x, y] of [[4, 9], [27, 6], [13, 25], [22, 21]] as const) {
+			const [dx, dy, dz] = GL_FACES[f]!(((x + 0.5) / 32) * 2 - 1, ((y + 0.5) / 32) * 2 - 1);
+			const len = Math.hypot(dx, dy, dz), u = Math.atan2(dz, dx) / (2 * Math.PI) + 0.5;
+			if (u < 0.03 || u > 0.97) continue; // the u seam wraps
+			const o = ((f * 32 + y) * 32 + x) * 4;
+			worst = Math.max(worst, Math.abs(ds[o]! - u), Math.abs(ds[o + 1]! - (dy / len + 1) / 2));
+		}
+	}
+	assert.ok(worst < 0.01, `every face's texels point where the cube-face table says (worst error ${worst})`);
+	// A cube source of the result's size comes back unchanged, face by face (each texel encodes x, y and its face).
+	const ident = new Float32Array(6 * 32 * 32 * 4);
+	for (let f = 0; f < 6; f++) for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) ident.set([x / 32, y / 32, f / 6, 1], ((f * 32 + y) * 32 + x) * 4);
+	using identEnv = prefilterEnvironment(scene, renderer, 'Ident', { width: 32, height: 32, format: 'rgba16float', data: ident, cube: true }, { size: 32 });
+	assert.equal(identEnv.value.width, 32);
+	assert.ok((identEnv.value.data as Float32Array).every((v, i) => Math.abs(v - ident[i]!) < 1e-5), 'a same-size cube source is copied texel for texel');
+	// Order-2 harmonics: radiance y² has irradiance ÷ π of exactly 1/2 straight up and 1/4 sideways (its
+	// average, 1/3, everywhere if the order-2 terms were lost).
+	using ySq = prefilterEnvironment(scene, renderer, 'YSq', sky(256, (y) => [y * y, y * y, y * y]));
+	const yq = levelsOf(ySq.value)[6]!;
+	assert.ok(Math.abs(yq[2 * 4]! - 0.5) < 0.01 && Math.abs(yq[3 * 4]! - 0.5) < 0.01 && Math.abs(yq[0]! - 0.25) < 0.01 && Math.abs(yq[4 * 4]! - 0.25) < 0.01, `y² irradiance: ${[0, 2, 3, 4].map((f) => yq[f * 4])}`);
+	// Cube textures count all six faces against the GPU-memory budget.
+	{
+		const before = renderer.backend.allocatedBytes;
+		const t = renderer.backend.createTexture({ label: 'CubeBytes', width: 16, height: 16, format: 'rgba8unorm', usage: 'sampled', cube: true });
+		assert.equal(renderer.backend.allocatedBytes - before, 6 * 16 * 16 * 4, 'a cube allocates six faces');
+		renderer.backend.destroyTexture(t);
+		assert.equal(renderer.backend.allocatedBytes, before);
+	}
+
+	// GPU path (WebGPU on a mock device): radiance cube up, one pass per face and level into a cube render target.
+	const created: Record<string, unknown>[] = [];
+	const views: (Record<string, unknown> | undefined)[] = [];
+	const writes: { mipLevel?: number; size: Record<string, number> }[] = [];
+	const attachments: unknown[] = [];
+	const mockDevice: GPUDeviceLike = {
+		queue: { writeBuffer() {}, writeTexture: (dst: { mipLevel?: number }, _d: unknown, _l: unknown, size: Record<string, number>) => void writes.push({ ...dst, size }), submit() {} } as never,
+		createBuffer: () => ({ destroy() {} }),
+		createTexture: (d) => {
+			created.push(d);
+			return { createView: (v?: Record<string, unknown>) => (views.push(v), { label: d['label'], v }), destroy() {} };
+		},
+		createSampler: () => ({}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+		createBindGroup: () => ({}),
+		createCommandEncoder: () => ({
+			beginRenderPass: (desc) => {
+				attachments.push((desc['colorAttachments'] as { view: unknown }[])[0]?.view);
+				return { setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, setViewport() {}, drawIndexed() {}, end() {} };
+			},
+			finish: () => ({}),
+		}),
+	};
+	const gpu = new WebGPUBackend({ width: 64, height: 64 } as unknown as HTMLCanvasElement, { device: mockDevice, context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) } });
+	using gpuRenderer = new Renderer({ backend: gpu });
+	await gpuRenderer.init();
+	created.length = views.length = writes.length = 0;
+	using gpuEnv = prefilterEnvironment(scene, gpuRenderer, 'GpuEnv', sky(512, (y) => (y > 0 ? [1, 1, 1] : [0, 0, 0])));
+	const radianceTex = created.find((d) => d['label'] === 'GpuEnv:radiance')!;
+	const outTex = created.find((d) => d['label'] === 'GpuEnv')!;
+	assert.deepEqual([radianceTex['size'], radianceTex['mipLevelCount']], [{ width: 128, height: 128, depthOrArrayLayers: 6 }, 8]);
+	assert.deepEqual([outTex['size'], outTex['mipLevelCount'], outTex['format']], [{ width: 128, height: 128, depthOrArrayLayers: 6 }, 8, 'rgba16float']);
+	assert.deepEqual(writes.map((w) => [w.mipLevel, w.size['width'], w.size['depthOrArrayLayers']]), [0, 1, 2, 3, 4, 5, 6, 7].map((l) => [l, 128 >> l, 6]), 'each radiance level uploads its 6 faces at once');
+	assert.ok(views.filter((v) => v?.['dimension'] === 'cube').length >= 2, 'both cubes get a cube view');
+	const faceViews = attachments.map((a) => (a as { v?: Record<string, unknown> }).v);
+	assert.equal(faceViews.length, 48, '8 levels × 6 faces');
+	assert.deepEqual(faceViews[13], { dimension: '2d', baseArrayLayer: 1, arrayLayerCount: 1, baseMipLevel: 2, mipLevelCount: 1 });
+	const fu = gpu.lastFrameUniforms!;
+	assert.deepEqual([...fu.subarray(FRAME_LAYOUT.shadowParams, FRAME_LAYOUT.shadowParams + 4)], [5, -1, 128, 1], 'the last pass: face 5, irradiance, 1×1');
+	// Half-lit sky: constant 0.5 and y term 0.5 (so 1 straight up, 0 straight down); x and z terms 0.
+	const shAt = (j: number) => fu[FRAME_LAYOUT.lights + j * 4]!;
+	assert.ok(Math.abs(shAt(0) - 0.5) < 0.01 && Math.abs(shAt(1) - 0.5) < 0.01 && Math.abs(shAt(2)) < 0.01 && Math.abs(shAt(3)) < 0.01, `SH ${[0, 1, 2, 3].map(shAt)}`);
+	const internals = gpu as unknown as { _shaders: Map<number, ShaderDescriptor> };
+	const prefilter = [...internals._shaders.values()].find((d) => d.label === 'ather3d:prefilter')!;
+	assert.match(prefilter.wgsl, /var shadowMap: texture_cube<f32>;/);
+	assert.match(prefilter.glslFragment, /uniform samplerCube u_shadowMap;/);
+	assert.ok(gpuEnv.value.cube && gpuEnv.value.width === 128);
+	assert.ok(![...(gpu as unknown as { _textures: Map<number, { label: string }> })._textures.values()].some((t) => t.label === 'GpuEnv:radiance'), 'the radiance cube is freed');
+
+	// Cube env shaders, and the renderer binding a cube environment.
+	const g = createStandardPBRMaterial({ textures: [{ slot: 'envMap', cube: true }] });
+	const w = compileToWGSL(g), gl = compileToGLSL300(g);
+	assert.match(w, /var envMapTex: texture_cube<f32>;/);
+	assert.match(w, /return vec3f\(d\.x \* c - d\.z \* s, d\.y, d\.x \* s \+ d\.z \* c\);/);
+	assert.match(w, /envDir\(dir\), clamp\(rough, 0\.0, 1\.0\) \* max\(f32\(max\(textureNumLevels\(envMapTex\), 1u\) - 1u\) - 4\.0, 0\.0\)\)/);
+	assert.match(w, /envDir\(n\), max\(f32\(max\(textureNumLevels\(envMapTex\), 1u\) - 1u\) - 3\.0, 0\.0\)\)/);
+	assert.match(w, /let envDiff = envDiffuse\(N\)/);
+	assert.match(gl.fragment, /uniform samplerCube u_envMapTex;/);
+	assert.match(gl.fragment, /textureLod\(u_envMapTex, envDir\(dir\), clamp\(rough, 0\.0, 1\.0\) \* max\(envMaxMip\(\) - 4\.0, 0\.0\)\)/);
+	assert.match(gl.fragment, /textureLod\(u_envMapTex, envDir\(n\), max\(envMaxMip\(\) - 3\.0, 0\.0\)\)/);
+	assert.ok(!compileToWGSL(createStandardPBRMaterial({ textures: [{ slot: 'baseColor', cube: true }] })).includes('texture_cube'), 'only envMap can be a cube');
+
+	const backend = renderer.backend as HeadlessMockBackend;
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using m = registerMaterial(scene, 'M', pbrMaterial({ baseColorTexture: half.retain() }));
+	scene.environment = half;
+	scene.add(new SceneNode({ name: 'B', attachment: { kind: 'mesh', geometry: box.retain(), material: m.retain(), castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const pipes = [...(backend as unknown as { _pipelines: Map<number, PipelineDescriptor> })._pipelines.values()];
+	const slots = pipes.at(-1)!.materialTextures!;
+	assert.deepEqual(slots, [{ slot: 23, glslName: 'u_envMapTex', fallback: 'white', cube: true }], 'the cube binds as the environment, and is skipped as a base color');
+	scene.environment = null;
+
+	// decodeRGBE: one flat scanline, one run-length-encoded one.
+	const head = new TextEncoder().encode('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 8\n');
+	const flatRow = Array.from({ length: 8 }, (_, x) => [128, 64, 32 + x, 129]).flat();
+	const rle = [2, 2, 0, 8, 128 + 8, 192, 128 + 4, 0, 4, 1, 2, 3, 4, 128 + 8, 16, 128 + 8, 130];
+	const hdr = decodeRGBE(new Uint8Array([...head, ...flatRow, ...rle]));
+	assert.deepEqual([hdr.width, hdr.height, hdr.format], [8, 2, 'rgba16float']);
+	assert.deepEqual([...hdr.data.subarray(0, 8)], [1, 0.5, 0.25, 1, 1, 0.5, 32 / 128 + 1 / 128, 1], 'e = 129: m / 128');
+	assert.deepEqual([...hdr.data.subarray(32, 36)], [192 / 64, 0, 16 / 64, 1], 'e = 130: m / 64');
+	assert.deepEqual([...hdr.data.subarray(52, 56)], [3, 2 / 64, 0.25, 1], "x = 5 takes the literal run's second value");
+	assert.throws(() => decodeRGBE(new TextEncoder().encode('P6\n')), /not a Radiance/);
+	assert.throws(() => decodeRGBE(new TextEncoder().encode('#?RADIANCE\n\n+Y 2 +X 8\n')), /orientation/);
+});
+
+test('Three.js importer reads image-backed textures through a 2D canvas, and whenThreeImagesReady waits for them', async () => {
+	// A fake OffscreenCanvas whose 2D context "draws" an image by remembering its pixels.
+	const g = globalThis as { OffscreenCanvas?: unknown };
+	const saved = g.OffscreenCanvas;
+	const draws: { w: number; h: number }[] = [];
+	class FakeCanvas {
+		constructor(public width: number, public height: number) {}
+		getContext() {
+			let src: { pixels?: Uint8ClampedArray; taint?: boolean } = {};
+			return {
+				drawImage(img: typeof src, _x: number, _y: number, w: number, h: number) {
+					src = img;
+					draws.push({ w, h });
+				},
+				getImageData: (_x: number, _y: number, w: number, h: number) => {
+					if (src.taint) throw new Error('The canvas has been tainted by cross-origin data.');
+					return { width: w, height: h, data: src.pixels! };
+				},
+			};
+		}
+	}
+	const warns: string[] = [];
+	const warn = console.warn;
+	console.warn = (m: string) => void warns.push(m);
+	g.OffscreenCanvas = FakeCanvas;
+	try {
+		const px = (...v: number[]) => new Uint8ClampedArray(v.flatMap((x) => [x, x, x, 255]));
+		// An <img>: its natural size, not its displayed width, and Three.js's flipY reverses the rows.
+		const img = { naturalWidth: 1, naturalHeight: 2, width: 50, height: 50, complete: true, pixels: px(1, 2) };
+		const t = importThreeTexture({ image: img, flipY: true }, true)!;
+		assert.deepEqual([t.width, t.height, t.format, [...t.data].filter((_, i) => i % 4 === 0)], [1, 2, 'rgba8unorm-srgb', [2, 1]]);
+		assert.deepEqual(draws.at(-1), { w: 1, h: 2 });
+		// An ImageBitmap or canvas has only width and height; a VideoFrame its display size.
+		assert.equal(importThreeTexture({ image: { width: 2, height: 1, pixels: px(3, 4) } as object })!.width, 2);
+		assert.equal(importThreeTexture({ image: { displayWidth: 1, displayHeight: 1, pixels: px(5) } as object })!.height, 1);
+
+		// The scene importer's own path reads them too, and doesn't flip the UVs again.
+		using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+		await renderer.init();
+		using scene = new SceneGraph();
+		const holder = (o: Partial<ThreeObject3DLike>): ThreeObject3DLike => ({ position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, children: [], ...o });
+		importThreeScene(holder({ background: { image: img, flipY: true } }), scene, { renderer });
+		assert.deepEqual([(scene.background as { value: TextureData }).value.height, scene.backgroundTransform?.matrix?.map((v) => v + 0)], [2, [1, 0, 0, -1, 0, 1]]);
+
+		// A cube of 6 image faces.
+		const cube = importThreeTexture({ isCubeTexture: true, image: [0, 1, 2, 3, 4, 5].map((f) => ({ width: 1, height: 1, complete: true, pixels: px(f) })) as object[] })!;
+		assert.deepEqual([cube.cube, [...cube.data].filter((_, i) => i % 4 === 0)], [true, [1, 0, 2, 3, 4, 5]]);
+
+		// Not loaded yet, failed to load, or cross-origin without CORS: skipped with one warning each.
+		// (A still-loading <img> may already know its size, and a <video> its frame size before it has a frame.)
+		assert.equal(importThreeTexture({ image: { naturalWidth: 1, naturalHeight: 1, complete: false, pixels: px(1) } as object }), null);
+		assert.equal(importThreeTexture({ image: { naturalWidth: 0, naturalHeight: 0, complete: true, pixels: px(1) } as object }), null);
+		assert.equal(importThreeTexture({ image: { videoWidth: 1, videoHeight: 1, readyState: 1, pixels: px(1) } as object }), null);
+		assert.equal(importThreeTexture({ image: { width: 1, height: 1, taint: true } as object }), null);
+		assert.equal(importThreeTexture({ image: { width: 1, height: 1, taint: true } as object }), null);
+		assert.equal(warns.filter((w) => w.includes('not loaded')).length, 1, 'one warning, however many images');
+		assert.equal(warns.filter((w) => w.includes("crossOrigin = 'anonymous'")).length, 1);
+
+		// Without a canvas (Node), there's nothing to draw with.
+		g.OffscreenCanvas = undefined;
+		assert.equal(importThreeTexture({ image: { width: 1, height: 1, pixels: px(1) } as object }), null);
+		g.OffscreenCanvas = FakeCanvas;
+
+		// whenThreeImagesReady decodes <img>s and waits for a <video> frame, in materials, background and environment.
+		const pending = { naturalWidth: 0, naturalHeight: 0, complete: false, pixels: px(7), decode: async () => void Object.assign(pending, { naturalWidth: 1, naturalHeight: 1, complete: true }) };
+		const broken = { complete: false, decode: () => Promise.reject(new Error('404')) };
+		let fire: (() => void) | undefined;
+		const video = { videoWidth: 1, videoHeight: 1, readyState: 0, pixels: px(8), addEventListener: (type: string, f: () => void) => void (type === 'loadeddata' && (fire = f)) };
+		const env = { naturalWidth: 0, complete: false, decode: async () => {} };
+		let done = false;
+		const ready = whenThreeImagesReady(holder({ environment: { image: env }, children: [holder({ material: [{ type: 'MeshBasicMaterial', map: { image: pending }, alphaMap: { image: broken } }, { type: 'MeshBasicMaterial', map: { image: video } }] })] })).then(() => (done = true));
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(done, false, 'waits for the video');
+		assert.ok(fire, 'listens for its first frame');
+		video.readyState = 2;
+		fire!();
+		await ready;
+		assert.equal(importThreeTexture({ image: pending })!.width, 1, 'the decoded image now imports');
+		assert.equal(importThreeTexture({ image: video })!.width, 1);
+	} finally {
+		g.OffscreenCanvas = saved;
+		console.warn = warn;
+	}
 });

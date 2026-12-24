@@ -3,15 +3,33 @@ export type BackendKind = 'webgpu' | 'webgl2' | 'headless';
 export interface BufferDescriptor {
 	readonly label: string;
 	readonly byteLength: number;
-	readonly usage: 'vertex' | 'index' | 'uniform' | 'storage';
+	/** `'vertex-storage'`: a vertex buffer a compute shader can also write (GPU mesh deformation). */
+	readonly usage: 'vertex' | 'index' | 'uniform' | 'storage' | 'vertex-storage';
 	readonly initialData?: ArrayBufferView;
+}
+
+/**
+ * GPU block-compressed formats (4x4 texels in 16 bytes), as Basis Universal transcodes to: BC7 on
+ * desktop GPUs, ETC2 and ASTC on mobile. `GraphicsBackend.compressedTextureFormats` lists the ones
+ * the device can sample.
+ */
+export type CompressedTextureFormat =
+	| 'bc7-rgba-unorm'
+	| 'bc7-rgba-unorm-srgb'
+	| 'etc2-rgba8unorm'
+	| 'etc2-rgba8unorm-srgb'
+	| 'astc-4x4-unorm'
+	| 'astc-4x4-unorm-srgb';
+
+export function isCompressedFormat(format: string): format is CompressedTextureFormat {
+	return format.startsWith('bc7') || format.startsWith('etc2') || format.startsWith('astc');
 }
 
 export interface TextureDescriptor {
 	readonly label: string;
 	readonly width: number;
 	readonly height: number;
-	readonly format: 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba16float' | 'depth32float';
+	readonly format: 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba16float' | 'rg16float' | 'depth32float' | CompressedTextureFormat;
 	readonly usage: 'sampled' | 'render-target' | 'shadow-map';
 	readonly initialData?: ArrayBufferView;
 	readonly magFilter?: 'nearest' | 'linear';
@@ -19,6 +37,17 @@ export interface TextureDescriptor {
 	readonly wrapS?: 'repeat' | 'clamp-to-edge' | 'mirrored-repeat';
 	readonly wrapT?: 'repeat' | 'clamp-to-edge' | 'mirrored-repeat';
 	readonly generateMipmaps?: boolean;
+	/** Mip levels 1, 2, ... in the texture's format, each half the size of the one before; used instead of `generateMipmaps`. */
+	readonly mipLevels?: readonly ArrayBufferView[];
+	/**
+	 * Six square faces, +X, −X, +Y, −Y, +Z, −Z, one after another in `initialData` and in each of `mipLevels`,
+	 * sampled by direction (`texture_cube` / `samplerCube`). Cube textures don't generate their own mips.
+	 */
+	readonly cube?: boolean;
+	/** Mip levels to allocate for a `render-target` without data (default 1); a pass picks one with `colorMip`. */
+	readonly mipLevelCount?: number;
+	/** Anisotropic filtering samples, up to the backend's `maxAnisotropy` (default 1: off). Applies to linear, mipmapped textures. */
+	readonly anisotropy?: number;
 }
 
 export interface ShaderDescriptor {
@@ -28,17 +57,59 @@ export interface ShaderDescriptor {
 	readonly glslFragment: string;
 }
 
+export interface PipelineTextureSlot {
+	/** Canonical material texture slot index (`0..23`; WGSL `@binding(1 + slot * 2)` & `@binding(2 + slot * 2)`). */
+	readonly slot: number;
+	/** GLSL 300 es `sampler2D` uniform name (for example `'u_baseColorTex'`). */
+	readonly glslName: string;
+	/** Default 1x1 fallback texture when unbound (`'normal'` for normal maps, `'white'` otherwise). */
+	readonly fallback?: 'white' | 'normal';
+	/** Declared as a cube texture (`texture_cube<f32>` / `samplerCube`). */
+	readonly cube?: boolean;
+}
+
 export interface PipelineDescriptor {
 	readonly label: string;
 	readonly shaderId: number;
 	readonly cullMode: 'none' | 'back' | 'front';
+	/** Winding of front faces (default `'ccw'`); `'cw'` for meshes whose world matrix mirrors them. */
+	readonly frontFace?: 'cw';
 	readonly depthWrite: boolean;
 	readonly shadowPass: boolean;
+	/**
+	 * With `shadowPass`: a material's shadow caster (alpha-tested or displaced), so the material bind group,
+	 * its textures and its UV sets are bound too, and `fs_shadow` runs even without a color target.
+	 */
+	readonly shadowMaterial?: boolean;
 	readonly alphaBlend?: boolean;
 	readonly reverseZ?: boolean;
 	readonly hasBaseColorTexture?: boolean;
 	readonly hasMetallicRoughnessTexture?: boolean;
+	readonly hasNormalTexture?: boolean;
+	readonly hasOcclusionTexture?: boolean;
+	readonly hasEmissiveTexture?: boolean;
+	/** Active material texture bindings declared in the shader (supersedes the 5 `has*Texture` flags when set). */
+	readonly materialTextures?: readonly PipelineTextureSlot[];
+	/** Whether the vertex shader reads `@location(7) uv1` (`TEXCOORD_1`). Same as bit 1 of `uvSets`. */
+	readonly usesUV1?: boolean;
+	/**
+	 * Extra UV sets the vertex shader reads: bit `k` (1..3) means `TEXCOORD_k` at `@location(6 + k)`. Each set
+	 * is its own vertex buffer (2 `float32` per vertex), in slots 2, 3, 4 in set order.
+	 */
+	readonly uvSets?: number;
 	readonly receiveShadows?: boolean;
+	/** Shadow-pass pipelines only: also run `fs_shadow`, writing to a color target of this format. */
+	readonly colorTarget?: 'rg16float' | 'rgba16float';
+	/**
+	 * `false` on a shadow-pass pipeline: no depth attachment or test, and group 0 binds the pass's input texture
+	 * (`setFrameUniforms`' map) as in the main pass. On a main-pass pipeline: every fragment is drawn and depth is left alone.
+	 */
+	readonly depthTest?: boolean;
+}
+
+/** A pipeline's extra UV sets as a bit mask (bit k = `TEXCOORD_k`), from `uvSets` and `usesUV1`. */
+function uvSetMask(desc: PipelineDescriptor): number {
+	return ((desc.uvSets ?? 0) | (desc.usesUV1 ? 2 : 0)) & 14;
 }
 
 export interface RenderPassDescriptor {
@@ -49,8 +120,14 @@ export interface RenderPassDescriptor {
 	readonly reverseZ?: boolean;
 	/** Optional pixel viewport `[x, y, width, height]` (used for shadow-atlas tiles). */
 	readonly viewport?: readonly [number, number, number, number];
-	/** Whether to clear the depth attachment at pass start (default `true`; `false` preserves earlier atlas tiles). */
+	/** Whether to clear the depth (and color) attachments at pass start (default `true`; `false` preserves earlier atlas tiles). */
 	readonly clearDepth?: boolean;
+	/** Shadow passes only: a `render-target` texture to draw into, cleared to `clearColor`. Without `depthTexture`, the pass has no depth. */
+	readonly colorTexture?: GPUTextureRef | null;
+	/** With `colorTexture`: the cube face (0..5) to draw into (default 0). */
+	readonly colorFace?: number;
+	/** With `colorTexture`: the mip level to draw into (default 0); the pass covers that level. */
+	readonly colorMip?: number;
 }
 
 export interface GPUBufferRef {
@@ -82,6 +159,12 @@ export interface GraphicsBackend {
 	readonly liveTextureCount: number;
 	readonly livePipelineCount: number;
 	readonly allocatedBytes: number;
+	/** Compressed formats the device can sample (filled in by `init()`; empty on devices with none). */
+	readonly compressedTextureFormats: ReadonlySet<CompressedTextureFormat>;
+	/** Whether `rg16float` textures can be rendered to (always on WebGPU; WebGL 2 needs `EXT_color_buffer_float`). Filled in by `init()`. */
+	readonly floatRenderTargets?: boolean;
+	/** Most anisotropic filtering samples a texture can ask for (16 on WebGPU; WebGL 2 needs `EXT_texture_filter_anisotropic`, else 1). Filled in by `init()`. */
+	readonly maxAnisotropy?: number;
 
 	init(): Promise<void>;
 	createBuffer(desc: BufferDescriptor): GPUBufferRef;
@@ -100,14 +183,15 @@ export interface GraphicsBackend {
 	setObjectUniforms(modelMatrix: Float32Array, normalMatrix: Float32Array): void;
 	setMaterialUniforms(
 		data: Float32Array,
-		baseColorTex?: GPUTextureRef | null,
-		mrTex?: GPUTextureRef | null,
+		...textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void;
 	bindGeometry(
 		vertexBuffer: GPUBufferRef,
 		indexBuffer: GPUBufferRef,
 		indexFormat: 'uint16' | 'uint32',
 		instanceBuffer?: GPUBufferRef | null,
+		/** `TEXCOORD_1`, `TEXCOORD_2`, `TEXCOORD_3` buffers, read when the pipeline's `uvSets` asks for them. */
+		...uvBuffers: ReadonlyArray<GPUBufferRef | null | undefined>
 	): void;
 	drawIndexed(indexCount: number, instanceCount?: number): void;
 	endPass(): void;
@@ -142,7 +226,7 @@ export interface GPUBufferLike {
 }
 
 export interface GPUTextureLike {
-	createView(): unknown;
+	createView(desc?: Record<string, unknown>): unknown;
 	destroy(): void;
 }
 
@@ -167,6 +251,7 @@ export interface GPURenderPipelineLike {
 
 export interface GPUDeviceLike {
 	readonly queue: GPUQueueLike;
+	readonly features?: { has(name: string): boolean };
 	readonly lost?: Promise<{ reason?: string; message?: string }>;
 	createBuffer(desc: { label?: string; size: number; usage: number }): GPUBufferLike;
 	createTexture(desc: Record<string, unknown>): GPUTextureLike;
@@ -209,6 +294,43 @@ const GPU_TEX_COPY_DST = 0x0002;
 const GPU_TEX_BINDING = 0x0004;
 const GPU_TEX_RENDER_ATTACHMENT = 0x0010;
 
+/** WebGPU feature that enables each pair (unorm, srgb) of compressed formats. */
+const GPU_COMPRESSION_FEATURES: ReadonlyArray<readonly [string, readonly CompressedTextureFormat[]]> = [
+	['texture-compression-bc', ['bc7-rgba-unorm', 'bc7-rgba-unorm-srgb']],
+	['texture-compression-etc2', ['etc2-rgba8unorm', 'etc2-rgba8unorm-srgb']],
+	['texture-compression-astc', ['astc-4x4-unorm', 'astc-4x4-unorm-srgb']],
+];
+
+interface GPUAdapterLike {
+	readonly features?: { has(name: string): boolean };
+	requestDevice(desc?: { requiredFeatures?: string[] }): Promise<GPUDeviceLike>;
+}
+
+/** Requests every compressed-texture feature the adapter has, so compressed textures can be sampled. */
+function requestDeviceWithCompression(adapter: GPUAdapterLike): Promise<GPUDeviceLike> {
+	const requiredFeatures = GPU_COMPRESSION_FEATURES.map(([f]) => f).filter((f) => adapter.features?.has(f));
+	return adapter.requestDevice(requiredFeatures.length > 0 ? { requiredFeatures } : undefined);
+}
+
+const LEGACY_PIPELINE_TEXTURES: readonly PipelineTextureSlot[] = [
+	{ slot: 0, glslName: 'u_baseColorTex', fallback: 'white' },
+	{ slot: 1, glslName: 'u_mrTex', fallback: 'white' },
+	{ slot: 2, glslName: 'u_normalTex', fallback: 'normal' },
+	{ slot: 3, glslName: 'u_occlusionTex', fallback: 'white' },
+	{ slot: 4, glslName: 'u_emissiveTex', fallback: 'white' },
+];
+
+function pipelineTexturesOf(desc: PipelineDescriptor): readonly PipelineTextureSlot[] {
+	if (desc.materialTextures) return desc.materialTextures;
+	const out: PipelineTextureSlot[] = [];
+	if (desc.hasBaseColorTexture) out.push(LEGACY_PIPELINE_TEXTURES[0]!);
+	if (desc.hasMetallicRoughnessTexture) out.push(LEGACY_PIPELINE_TEXTURES[1]!);
+	if (desc.hasNormalTexture) out.push(LEGACY_PIPELINE_TEXTURES[2]!);
+	if (desc.hasOcclusionTexture) out.push(LEGACY_PIPELINE_TEXTURES[3]!);
+	if (desc.hasEmissiveTexture) out.push(LEGACY_PIPELINE_TEXTURES[4]!);
+	return out;
+}
+
 const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 function align4(n: number): number {
@@ -217,6 +339,11 @@ function align4(n: number): number {
 
 function bytesPerPixel(format: TextureDescriptor['format']): number {
 	return format === 'rgba16float' ? 8 : 4;
+}
+
+/** Bytes in one level of `w` x `h` texels (compressed formats hold 16 bytes per 4x4 block). */
+function textureBytes(format: TextureDescriptor['format'], w: number, h: number, cube?: boolean): number {
+	return (cube ? 6 : 1) * (isCompressedFormat(format) ? Math.ceil(w / 4) * Math.ceil(h / 4) * 16 : w * h * bytesPerPixel(format));
 }
 
 function srgbToLinear(s: number): number {
@@ -291,6 +418,67 @@ function downsampleRgba8(prev: Uint8Array, pw: number, ph: number, isSrgb: boole
 	return { data: next, w: nw, h: nh };
 }
 
+const _f32View = new Float32Array(1);
+const _u32View = new Uint32Array(_f32View.buffer);
+
+function f32ToF16(val: number): number {
+	_f32View[0] = val;
+	const x = _u32View[0]!;
+	const sign = (x >>> 16) & 0x8000;
+	const exp = ((x >>> 23) & 0xff) - 112;
+	const mant = x & 0x7fffff;
+	if (exp <= 0) {
+		if (exp < -10) return sign;
+		const m = mant | 0x800000;
+		const shift = 14 - exp;
+		return sign | ((m >>> shift) + ((m >>> (shift - 1)) & 1));
+	}
+	if (exp >= 31) return sign | 0x7c00 | (exp === 143 && mant ? 0x200 : 0);
+	return sign | (exp << 10) | ((mant >>> 13) + ((mant >>> 12) & 1));
+}
+
+function f16ToF32(h: number): number {
+	const s = (h & 0x8000) << 16;
+	const e = (h >>> 10) & 0x1f;
+	const m = h & 0x03ff;
+	if (e === 0) return m === 0 ? (s ? -0 : 0) : (s ? -1 : 1) * m * 5.960464477539063e-8;
+	if (e === 31) return m ? NaN : s ? -Infinity : Infinity;
+	_u32View[0] = s | ((e + 112) << 23) | (m << 13);
+	return _f32View[0]!;
+}
+
+function encodeF16(src: Float32Array): Uint16Array {
+	const out = new Uint16Array(src.length);
+	for (let i = 0; i < src.length; i++) out[i] = f32ToF16(src[i]!);
+	return out;
+}
+
+function downsampleRgba32f(prev: Float32Array, pw: number, ph: number): { f32: Float32Array; f16: Uint16Array; w: number; h: number } {
+	const nw = Math.max(1, pw >> 1);
+	const nh = Math.max(1, ph >> 1);
+	const f32 = new Float32Array(nw * nh * 4);
+	const f16 = new Uint16Array(nw * nh * 4);
+	for (let y = 0; y < nh; y++) {
+		const sy = Math.min(ph - 1, y * 2);
+		const sy1 = Math.min(ph - 1, sy + 1);
+		for (let x = 0; x < nw; x++) {
+			const sx = Math.min(pw - 1, x * 2);
+			const sx1 = Math.min(pw - 1, sx + 1);
+			const i00 = (sy * pw + sx) * 4;
+			const i10 = (sy * pw + sx1) * 4;
+			const i01 = (sy1 * pw + sx) * 4;
+			const i11 = (sy1 * pw + sx1) * 4;
+			const o = (y * nw + x) * 4;
+			for (let ch = 0; ch < 4; ch++) {
+				const avg = (prev[i00 + ch]! + prev[i10 + ch]! + prev[i01 + ch]! + prev[i11 + ch]!) * 0.25;
+				f32[o + ch] = avg;
+				f16[o + ch] = f32ToF16(avg);
+			}
+		}
+	}
+	return { f32, f16, w: nw, h: nh };
+}
+
 /**
  * Deterministic headless backend implementing full descriptor retention and
  * device-loss replay for Node unit tests, SSR, and CI verification.
@@ -314,6 +502,10 @@ export class HeadlessMockBackend implements GraphicsBackend {
 	protected readonly _textures = new Map<number, TextureDescriptor>();
 	protected readonly _shaders = new Map<number, ShaderDescriptor>();
 	protected readonly _pipelines = new Map<number, PipelineDescriptor>();
+	/** Headless: none, unless a test sets them. */
+	compressedTextureFormats: ReadonlySet<CompressedTextureFormat> = new Set();
+	floatRenderTargets = true;
+	maxAnisotropy = 16;
 
 	get isLost(): boolean {
 		return this._isLost;
@@ -385,7 +577,7 @@ export class HeadlessMockBackend implements GraphicsBackend {
 	createTexture(desc: TextureDescriptor): GPUTextureRef {
 		const id = this._nextId++;
 		this._textures.set(id, desc);
-		this._allocatedBytes += desc.width * desc.height * bytesPerPixel(desc.format);
+		this._allocatedBytes += textureBytes(desc.format, desc.width, desc.height, desc.cube);
 		return { id, descriptor: desc };
 	}
 
@@ -400,7 +592,7 @@ export class HeadlessMockBackend implements GraphicsBackend {
 		const existing = this._textures.get(ref.id);
 		if (!existing) return;
 		this._textures.delete(ref.id);
-		this._allocatedBytes = Math.max(0, this._allocatedBytes - existing.width * existing.height * bytesPerPixel(existing.format));
+		this._allocatedBytes = Math.max(0, this._allocatedBytes - textureBytes(existing.format, existing.width, existing.height, existing.cube));
 	}
 
 	createShader(desc: ShaderDescriptor): number {
@@ -444,8 +636,7 @@ export class HeadlessMockBackend implements GraphicsBackend {
 
 	setMaterialUniforms(
 		data: Float32Array,
-		_baseColorTex?: GPUTextureRef | null,
-		_mrTex?: GPUTextureRef | null,
+		..._textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void {
 		this.lastMaterialUniforms = new Float32Array(data);
 	}
@@ -455,6 +646,7 @@ export class HeadlessMockBackend implements GraphicsBackend {
 		_indexBuffer: GPUBufferRef,
 		_indexFormat: 'uint16' | 'uint32',
 		_instanceBuffer?: GPUBufferRef | null,
+		..._uvBuffers: ReadonlyArray<GPUBufferRef | null | undefined>
 	): void {}
 
 	drawIndexed(indexCount: number, instanceCount = 1): void {
@@ -505,8 +697,8 @@ export class HeadlessMockBackend implements GraphicsBackend {
 
 /** Byte stride between per-draw uniform slots (WebGPU's default `minUniformBufferOffsetAlignment`). */
 const UNIFORM_SLOT_BYTES = 256;
-/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 372 * 4 = 1488 bytes). */
-const FRAME_UBO_BYTES = 1488;
+/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 380 * 4 = 1520 bytes). */
+const FRAME_UBO_BYTES = 1520;
 /** 256-byte-aligned slot stride for per-pass `FrameUniforms` slots in `_frameRing`. */
 const FRAME_SLOT_BYTES = Math.ceil(FRAME_UBO_BYTES / UNIFORM_SLOT_BYTES) * UNIFORM_SLOT_BYTES;
 
@@ -527,12 +719,13 @@ class UniformSlotRing {
 		private readonly _initialCapacity = 64,
 	) {}
 
-	/** Writes `data` into the next free slot and returns its buffer, byte offset, and whether the backing buffer changed. */
-	write(device: GPUDeviceLike, data: ArrayBufferView): { buffer: GPUBufferLike; offset: number; reallocated: boolean } {
+	/** Writes `data` into the next free aligned slot(s) and returns its buffer, byte offset, byte length, and whether the backing buffer changed. */
+	write(device: GPUDeviceLike, data: ArrayBufferView): { buffer: GPUBufferLike; offset: number; byteLength: number; reallocated: boolean } {
+		const slots = Math.max(1, Math.ceil(data.byteLength / this._slotBytes));
 		let reallocated = false;
-		if (!this.buffer || this._cursor >= this._capacity) {
+		if (!this.buffer || this._cursor + slots > this._capacity) {
 			if (this.buffer) this._retired.push(this.buffer);
-			this._capacity = Math.max(this._initialCapacity, this._capacity * 2);
+			this._capacity = Math.max(this._initialCapacity, (this._cursor + slots) * 2);
 			this.buffer = device.createBuffer({
 				label: this._label,
 				size: this._capacity * this._slotBytes,
@@ -540,9 +733,10 @@ class UniformSlotRing {
 			});
 			reallocated = true;
 		}
-		const offset = this._cursor++ * this._slotBytes;
+		const offset = this._cursor * this._slotBytes;
+		this._cursor += slots;
 		device.queue.writeBuffer(this.buffer, offset, data);
-		return { buffer: this.buffer, offset, reallocated };
+		return { buffer: this.buffer, offset, byteLength: data.byteLength, reallocated };
 	}
 
 	/** Call after the pass/frame using these slots has been submitted. */
@@ -584,15 +778,18 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	private _depthH = 0;
 	private _defaultWhiteTex: GPUTextureLike | null = null;
 	private _defaultWhiteView: unknown = null;
+	private _defaultNormalTex: GPUTextureLike | null = null;
+	private _defaultNormalView: unknown = null;
 	private _defaultSampler: unknown = null;
 	private _shadowSampler: unknown = null;
+	private _momentSampler: unknown = null;
 	private readonly _frameRing = new UniformSlotRing('ather3d:frameUniforms', FRAME_SLOT_BYTES, 16);
 	private _frameSlot: { buffer: GPUBufferLike; offset: number } | null = null;
 	private _activePassKind: 'shadow' | 'main' | null = null;
 	private readonly _objRing = new UniformSlotRing('ather3d:objUniforms');
 	private readonly _matRing = new UniformSlotRing('ather3d:matUniforms');
 	private _objSlot: { buffer: GPUBufferLike; offset: number } | null = null;
-	private _matSlot: { buffer: GPUBufferLike; offset: number } | null = null;
+	private _matSlot: { buffer: GPUBufferLike; offset: number; byteLength: number } | null = null;
 	private _identityInstanceBuf: GPUBufferLike | null = null;
 
 	private readonly _gpuBuffers = new Map<number, GPUBufferLike>();
@@ -608,8 +805,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	private _pass: GPURenderPassEncoderLike | null = null;
 	private _activePipeline: GPUPipelineRef | null = null;
 	private _activeShadowMap: GPUTextureRef | null = null;
-	private _activeBaseTex: GPUTextureRef | null = null;
-	private _activeMRTex: GPUTextureRef | null = null;
+	private readonly _activeMatTextures: Array<GPUTextureRef | null> = [];
 	private readonly _objStaging = new Float32Array(32);
 	private _recovering: Promise<number> | null = null;
 	private _lastRecoveryError: unknown = null;
@@ -627,7 +823,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			this._format = this._options.format ?? 'bgra8unorm';
 		} else {
 			const navGpu = (typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: {
-				requestAdapter(): Promise<{ requestDevice(): Promise<GPUDeviceLike> } | null>;
+				requestAdapter(): Promise<GPUAdapterLike | null>;
 				getPreferredCanvasFormat(): string;
 			} }).gpu : undefined);
 			if (!navGpu) {
@@ -635,7 +831,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			}
 			const adapter = await navGpu.requestAdapter();
 			if (!adapter) throw new Error('ather3d: Failed to acquire WebGPU adapter.');
-			this._device = await adapter.requestDevice();
+			this._device = await requestDeviceWithCompression(adapter);
 			const ctx = this.canvas.getContext('webgpu') as unknown as GPUCanvasContextLike | null;
 			if (!ctx) throw new Error('ather3d: Failed to acquire WebGPU canvas context.');
 			this._context = ctx;
@@ -695,6 +891,9 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		this._identityInstanceBuf = device.createBuffer({ label: 'ather3d:identityInst', size: 64, usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST });
 		device.queue.writeBuffer(this._identityInstanceBuf, 0, IDENTITY_MAT4);
 
+		const formats = new Set<CompressedTextureFormat>();
+		for (const [feature, list] of GPU_COMPRESSION_FEATURES) if (device.features?.has(feature)) list.forEach((f) => formats.add(f));
+		this.compressedTextureFormats = formats;
 		this._defaultWhiteTex = device.createTexture({
 			label: 'ather3d:white1x1',
 			size: { width: 1, height: 1 },
@@ -703,12 +902,34 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		});
 		device.queue.writeTexture({ texture: this._defaultWhiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, { width: 1, height: 1 });
 		this._defaultWhiteView = this._defaultWhiteTex.createView();
+		this._defaultNormalTex = device.createTexture({
+			label: 'ather3d:normal1x1',
+			size: { width: 1, height: 1 },
+			format: 'rgba8unorm',
+			usage: GPU_TEX_BINDING | GPU_TEX_COPY_DST,
+		});
+		device.queue.writeTexture({ texture: this._defaultNormalTex }, new Uint8Array([128, 128, 255, 255]), { bytesPerRow: 4 }, { width: 1, height: 1 });
+		this._defaultNormalView = this._defaultNormalTex.createView();
 		this._defaultSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
 		this._shadowSampler = device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
+		this._momentSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 		this._depthTex = null;
 		this._depthW = 0;
 		this._depthH = 0;
 		this._ensureDepthTexture();
+	}
+
+	private _whiteCube: unknown = null;
+	private _whiteCubeTex: GPUTextureLike | null = null;
+	/** A 1x1 white cube, made on first use, bound to cube slots without a texture. */
+	private _whiteCubeView(): unknown {
+		const device = this._device;
+		if (!this._whiteCube && device) {
+			const tex = (this._whiteCubeTex = device.createTexture({ label: 'ather3d:whiteCube', size: { width: 1, height: 1, depthOrArrayLayers: 6 }, format: 'rgba8unorm', usage: GPU_TEX_BINDING | GPU_TEX_COPY_DST }));
+			device.queue.writeTexture({ texture: tex }, new Uint8Array(24).fill(255), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1, depthOrArrayLayers: 6 });
+			this._whiteCube = tex.createView({ dimension: 'cube' });
+		}
+		return this._whiteCube;
 	}
 
 	private _getSamplerForTexture(ref: GPUTextureRef | null): unknown {
@@ -718,8 +939,10 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		const min = d.minFilter ?? 'linear';
 		const wrapS = d.wrapS ?? 'repeat';
 		const wrapT = d.wrapT ?? 'repeat';
-		const mip = d.generateMipmaps ? 'linear' : 'nearest';
-		const key = `${mag}|${min}|${mip}|${wrapS}|${wrapT}`;
+		const mip = d.generateMipmaps || (d.mipLevels?.length ?? 0) > 0 || (d.mipLevelCount ?? 1) > 1 ? 'linear' : 'nearest';
+		// WebGPU allows anisotropy only when every filter is linear.
+		const aniso = mag === 'linear' && min === 'linear' && mip === 'linear' ? Math.min(16, Math.max(1, Math.floor(d.anisotropy ?? 1))) : 1;
+		const key = `${mag}|${min}|${mip}|${wrapS}|${wrapT}|${aniso}`;
 		let sampler = this._samplerCache.get(key);
 		if (!sampler) {
 			sampler = this._device.createSampler({
@@ -728,6 +951,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 				mipmapFilter: mip,
 				addressModeU: wrapS,
 				addressModeV: wrapT,
+				maxAnisotropy: aniso,
 			});
 			this._samplerCache.set(key, sampler);
 		}
@@ -756,6 +980,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		if (!device) return;
 		const usageBit =
 			desc.usage === 'vertex' ? GPU_BUF_VERTEX :
+			desc.usage === 'vertex-storage' ? GPU_BUF_VERTEX | GPU_BUF_STORAGE :
 			desc.usage === 'index' ? GPU_BUF_INDEX :
 			desc.usage === 'uniform' ? GPU_BUF_UNIFORM : GPU_BUF_STORAGE;
 		const buf = device.createBuffer({ label: desc.label, size: align4(desc.byteLength), usage: usageBit | GPU_BUF_COPY_DST });
@@ -770,9 +995,64 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		w: number,
 		h: number,
 		mipLevelCount: number,
+		levels?: readonly ArrayBufferView[],
+		layers = 1,
 	): void {
 		const device = this._device;
 		if (!device) return;
+		if (isCompressedFormat(format) || levels || layers > 1) {
+			// Given levels: each is copied as is. A compressed level's rows are rows of 4x4 blocks, and
+			// its copy size is the block-rounded (physical) size, as WebGPU requires.
+			const all = [data, ...(levels ?? [])];
+			for (let level = 0; level < Math.min(all.length, mipLevelCount); level++) {
+				const lw = Math.max(1, w >> level);
+				const lh = Math.max(1, h >> level);
+				const block = isCompressedFormat(format);
+				const raw = all[level]!;
+				const upload = format === 'rgba16float' && raw instanceof Float32Array ? encodeF16(raw) : raw;
+				device.queue.writeTexture(
+					{ texture: tex, mipLevel: level },
+					upload,
+					block ? { bytesPerRow: Math.ceil(lw / 4) * 16, rowsPerImage: Math.ceil(lh / 4) } : { bytesPerRow: lw * bytesPerPixel(format), rowsPerImage: lh },
+					block ? { width: Math.ceil(lw / 4) * 4, height: Math.ceil(lh / 4) * 4 } : { width: lw, height: lh, depthOrArrayLayers: layers },
+				);
+			}
+			return;
+		}
+		if (format === 'rgba16float') {
+			const level0 = data instanceof Float32Array ? encodeF16(data) : data;
+			device.queue.writeTexture(
+				{ texture: tex, mipLevel: 0 },
+				level0,
+				{ bytesPerRow: w * 8, rowsPerImage: h },
+				{ width: w, height: h },
+			);
+			if (mipLevelCount > 1) {
+				let prev: Float32Array;
+				if (data instanceof Float32Array) {
+					prev = data;
+				} else {
+					const u16 = data instanceof Uint16Array ? data : new Uint16Array(data.buffer, data.byteOffset, data.byteLength >> 1);
+					prev = new Float32Array(u16.length);
+					for (let i = 0; i < u16.length; i++) prev[i] = f16ToF32(u16[i]!);
+				}
+				let pw = w;
+				let ph = h;
+				for (let level = 1; level < mipLevelCount; level++) {
+					const down = downsampleRgba32f(prev, pw, ph);
+					device.queue.writeTexture(
+						{ texture: tex, mipLevel: level },
+						down.f16,
+						{ bytesPerRow: down.w * 8, rowsPerImage: down.h },
+						{ width: down.w, height: down.h },
+					);
+					prev = down.f32;
+					pw = down.w;
+					ph = down.h;
+				}
+			}
+			return;
+		}
 		device.queue.writeTexture(
 			{ texture: tex, mipLevel: 0 },
 			data,
@@ -806,24 +1086,27 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		if (!device) return;
 		const w = Math.max(1, desc.width);
 		const h = Math.max(1, desc.height);
-		const isRgba8 = desc.format === 'rgba8unorm' || desc.format === 'rgba8unorm-srgb';
-		const mipLevelCount = desc.generateMipmaps && isRgba8 ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1;
+		const canMip = desc.format === 'rgba8unorm' || desc.format === 'rgba8unorm-srgb' || desc.format === 'rgba16float';
+		const given = desc.mipLevels?.length ?? 0;
+		const mipLevelCount =
+			given > 0 ? 1 + given : desc.mipLevelCount ?? (desc.generateMipmaps && canMip && !desc.cube ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1);
+		const layers = desc.cube ? 6 : 1;
 		const usage =
 			desc.usage === 'shadow-map' ? (GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_BINDING) :
 			desc.usage === 'render-target' ? (GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_BINDING | GPU_TEX_COPY_DST) :
 			(GPU_TEX_BINDING | GPU_TEX_COPY_DST);
 		const tex = device.createTexture({
 			label: desc.label,
-			size: { width: w, height: h },
+			size: { width: w, height: h, depthOrArrayLayers: layers },
 			mipLevelCount,
 			format: desc.format,
 			usage,
 		});
 		if (desc.initialData) {
-			this._uploadTextureWithMips(tex, desc.format, desc.initialData, w, h, mipLevelCount);
+			this._uploadTextureWithMips(tex, desc.format, desc.initialData, w, h, mipLevelCount, desc.mipLevels, layers);
 		}
 		this._gpuTextures.set(id, tex);
-		this._gpuTextureViews.set(id, tex.createView());
+		this._gpuTextureViews.set(id, tex.createView(desc.cube ? { dimension: 'cube' } : undefined));
 		this._gpuTextureMips.set(id, mipLevelCount);
 	}
 
@@ -853,16 +1136,22 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			],
 		};
 
+		const uvLayouts = [1, 2, 3]
+			.filter((k) => uvSetMask(desc) & (1 << k))
+			.map((k) => ({ arrayStride: 8, stepMode: 'vertex', attributes: [{ shaderLocation: 6 + k, offset: 0, format: 'float32x2' }] }));
+
 		const pipeline = device.createRenderPipeline({
 			label: desc.label,
 			layout: 'auto',
 			vertex: {
 				module,
 				entryPoint: desc.shadowPass ? 'vs_shadow' : 'vs_main',
-				buffers: [vertexLayout, instanceLayout],
+				buffers: desc.shadowPass && !desc.shadowMaterial ? [vertexLayout, instanceLayout] : [vertexLayout, instanceLayout, ...uvLayouts],
 			},
 			...(desc.shadowPass
-				? {}
+				? desc.colorTarget || desc.shadowMaterial
+					? { fragment: { module, entryPoint: 'fs_shadow', targets: desc.colorTarget ? [{ format: desc.colorTarget }] : [] } }
+					: {}
 				: {
 						fragment: {
 							module,
@@ -882,12 +1171,18 @@ export class WebGPUBackend extends HeadlessMockBackend {
 							],
 						},
 					}),
-			primitive: { topology: 'triangle-list', cullMode: desc.cullMode },
-			depthStencil: {
-				format: 'depth32float',
-				depthWriteEnabled: desc.depthWrite,
-				depthCompare: desc.shadowPass ? 'less' : (desc.reverseZ ? 'greater' : 'less'),
-			},
+			primitive: { topology: 'triangle-list', cullMode: desc.cullMode, frontFace: desc.frontFace ?? 'ccw' },
+			...(desc.depthTest === false
+				? desc.shadowPass
+					? {}
+					: { depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' } }
+				: {
+						depthStencil: {
+							format: 'depth32float',
+							depthWriteEnabled: desc.depthWrite,
+							depthCompare: desc.shadowPass ? 'less' : (desc.reverseZ ? 'greater' : 'less'),
+						},
+					}),
 		});
 		this._gpuPipelines.set(id, pipeline);
 	}
@@ -921,7 +1216,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		const tex = this._gpuTextures.get(ref.id);
 		if (tex && this._device) {
 			const mips = this._gpuTextureMips.get(ref.id) ?? 1;
-			this._uploadTextureWithMips(tex, ref.descriptor.format, data, width, height, mips);
+			this._uploadTextureWithMips(tex, ref.descriptor.format, data, width, height, mips, ref.descriptor.mipLevels);
 		}
 	}
 
@@ -963,15 +1258,20 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		this._activePassKind = desc.kind;
 		if (desc.kind === 'shadow') {
 			const shadowTex = desc.depthTexture ? this._gpuTextures.get(desc.depthTexture.id) : this._depthTex;
+			const load = desc.clearDepth === false ? 'load' : 'clear';
+			const c = desc.clearColor;
+			const ct = desc.colorTexture;
+			const color = !ct
+				? null
+				: desc.colorFace !== undefined || desc.colorMip !== undefined
+					? this._gpuTextures.get(ct.id)?.createView({ dimension: '2d', baseArrayLayer: desc.colorFace ?? 0, arrayLayerCount: 1, baseMipLevel: desc.colorMip ?? 0, mipLevelCount: 1 })
+					: this._gpuTextureViews.get(ct.id);
 			this._pass = this._encoder.beginRenderPass({
 				label: desc.label,
-				colorAttachments: [],
-				depthStencilAttachment: {
-					view: shadowTex?.createView(),
-					depthClearValue: 1.0,
-					depthLoadOp: desc.clearDepth === false ? 'load' : 'clear',
-					depthStoreOp: 'store',
-				},
+				colorAttachments: color ? [{ view: color, clearValue: { r: c[0], g: c[1], b: c[2], a: c[3] }, loadOp: load, storeOp: 'store' }] : [],
+				...(color && !desc.depthTexture
+					? {}
+					: { depthStencilAttachment: { view: shadowTex?.createView(), depthClearValue: 1.0, depthLoadOp: load, depthStoreOp: 'store' } }),
 			});
 			if (desc.viewport && typeof this._pass.setViewport === 'function') {
 				this._pass.setViewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3], 0, 1);
@@ -1026,12 +1326,11 @@ export class WebGPUBackend extends HeadlessMockBackend {
 
 	override setMaterialUniforms(
 		data: Float32Array,
-		baseColorTex?: GPUTextureRef | null,
-		mrTex?: GPUTextureRef | null,
+		...textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void {
-		super.setMaterialUniforms(data, baseColorTex, mrTex);
-		this._activeBaseTex = baseColorTex ?? null;
-		this._activeMRTex = mrTex ?? null;
+		super.setMaterialUniforms(data, ...textures);
+		this._activeMatTextures.length = textures.length;
+		for (let i = 0; i < textures.length; i++) this._activeMatTextures[i] = textures[i] ?? null;
 		if (this._device) {
 			this._matSlot = this._matRing.write(this._device, data);
 		}
@@ -1042,14 +1341,26 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		indexBuffer: GPUBufferRef,
 		indexFormat: 'uint16' | 'uint32',
 		instanceBuffer?: GPUBufferRef | null,
+		...uvBuffers: ReadonlyArray<GPUBufferRef | null | undefined>
 	): void {
-		super.bindGeometry(vertexBuffer, indexBuffer, indexFormat, instanceBuffer);
+		super.bindGeometry(vertexBuffer, indexBuffer, indexFormat, instanceBuffer, ...uvBuffers);
 		if (!this._pass) return;
 		const vBuf = this._gpuBuffers.get(vertexBuffer.id);
 		const iBuf = this._gpuBuffers.get(indexBuffer.id);
 		const instBuf = instanceBuffer ? this._gpuBuffers.get(instanceBuffer.id) : this._identityInstanceBuf;
 		if (vBuf) this._pass.setVertexBuffer(0, vBuf);
 		if (instBuf) this._pass.setVertexBuffer(1, instBuf);
+		const desc = this._activePipeline?.descriptor;
+		if (desc && (!desc.shadowPass || desc.shadowMaterial)) {
+			let slot = 2;
+			for (let k = 1; k < 4; k++) {
+				if (!(uvSetMask(desc) & (1 << k))) continue;
+				const ref = uvBuffers[k - 1];
+				const uBuf = ref ? this._gpuBuffers.get(ref.id) : undefined;
+				if (uBuf) this._pass.setVertexBuffer(slot, uBuf);
+				slot++;
+			}
+		}
 		if (iBuf) this._pass.setIndexBuffer(iBuf, indexFormat);
 	}
 
@@ -1062,7 +1373,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 
 		// Bind group 0: per-pass frame uniforms (+ shadow atlas on main shadow-receiving passes), cached per (pipeline, shadowMap, slotOffset)
 		if (!this._frameSlot) return;
-		const shadowId = !desc.shadowPass && desc.receiveShadows !== false && this._activeShadowMap ? this._activeShadowMap.id : 0;
+		const map = this._activeShadowMap;
+		const shadowId = (desc.shadowPass ? desc.depthTest === false : desc.receiveShadows !== false) && map ? map.id : 0;
 		const g0Key = `${this._activePipeline.id}|${shadowId}|${this._frameSlot.offset}`;
 		let g0 = this._frameBindGroups.get(g0Key);
 		if (!g0) {
@@ -1073,7 +1385,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 				const sView = this._gpuTextureViews.get(shadowId);
 				if (sView) {
 					g0Entries.push({ binding: 1, resource: sView });
-					g0Entries.push({ binding: 2, resource: this._shadowSampler });
+					const f = map!.descriptor.format;
+					g0Entries.push({ binding: 2, resource: f === 'depth32float' ? this._shadowSampler : f === 'rg16float' ? this._momentSampler : this._getSamplerForTexture(map) });
 				}
 			}
 			g0 = this._device.createBindGroup({ layout: gpuPipe.getBindGroupLayout(0), entries: g0Entries });
@@ -1081,21 +1394,20 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		}
 		this._pass.setBindGroup(0, g0);
 
-		// Bind group 1: material uniforms (128 B std140/WGSL) + textures with per-texture cached views & samplers
-		if (!desc.shadowPass) {
+		// Bind group 1: material uniforms (192 B base + optional UV transforms) + textures with cached views & samplers
+		if (!desc.shadowPass || desc.shadowMaterial) {
 			if (!this._matSlot) return;
 			const g1Entries: Array<{ binding: number; resource: unknown }> = [
-				{ binding: 0, resource: { buffer: this._matSlot.buffer, offset: this._matSlot.offset, size: 128 } },
+				{ binding: 0, resource: { buffer: this._matSlot.buffer, offset: this._matSlot.offset, size: this._matSlot.byteLength } },
 			];
-			if (desc.hasBaseColorTexture) {
-				const view = (this._activeBaseTex ? this._gpuTextureViews.get(this._activeBaseTex.id) : null) ?? this._defaultWhiteView;
-				g1Entries.push({ binding: 1, resource: view });
-				g1Entries.push({ binding: 2, resource: this._getSamplerForTexture(this._activeBaseTex) });
-			}
-			if (desc.hasMetallicRoughnessTexture) {
-				const view = (this._activeMRTex ? this._gpuTextureViews.get(this._activeMRTex.id) : null) ?? this._defaultWhiteView;
-				g1Entries.push({ binding: 3, resource: view });
-				g1Entries.push({ binding: 4, resource: this._getSamplerForTexture(this._activeMRTex) });
+			const slots = pipelineTexturesOf(desc);
+			for (let i = 0; i < slots.length; i++) {
+				const s = slots[i]!;
+				const ref = this._activeMatTextures[s.slot] ?? null;
+				const fallback = s.cube ? this._whiteCubeView() : s.fallback === 'normal' ? this._defaultNormalView : this._defaultWhiteView;
+				const view = (ref ? this._gpuTextureViews.get(ref.id) : null) ?? fallback;
+				g1Entries.push({ binding: 1 + s.slot * 2, resource: view });
+				g1Entries.push({ binding: 2 + s.slot * 2, resource: this._getSamplerForTexture(ref) });
 			}
 			this._pass.setBindGroup(1, this._device.createBindGroup({ layout: gpuPipe.getBindGroupLayout(1), entries: g1Entries }));
 		}
@@ -1166,12 +1478,12 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			this._device = await this._options.requestDevice();
 		} else if (!this._options.device) {
 			const navGpu = (typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: {
-				requestAdapter(): Promise<{ requestDevice(): Promise<GPUDeviceLike> } | null>;
+				requestAdapter(): Promise<GPUAdapterLike | null>;
 			} }).gpu : undefined);
 			if (navGpu) {
 				const adapter = await navGpu.requestAdapter();
 				if (!adapter) throw new Error('ather3d: Failed to re-acquire WebGPU adapter after device loss.');
-				this._device = await adapter.requestDevice();
+				this._device = await requestDeviceWithCompression(adapter);
 			}
 		}
 
@@ -1183,6 +1495,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		this._frameBindGroups.clear();
 		this._gpuShaders.clear();
 		this._gpuPipelines.clear();
+		this._whiteCube = this._whiteCubeTex = null;
 
 		if (this._device && this._context) {
 			this._context.configure({ device: this._device, format: this._format, alphaMode: 'opaque' });
@@ -1206,6 +1519,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		for (const t of this._gpuTextures.values()) t.destroy();
 		this._depthTex?.destroy();
 		this._defaultWhiteTex?.destroy();
+		this._defaultNormalTex?.destroy();
+		this._whiteCubeTex?.destroy();
 		this._frameRing.destroy();
 		this._objRing.destroy();
 		this._matRing.destroy();
@@ -1239,6 +1554,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 	private _gl: WebGL2RenderingContext | null = null;
 	private _shadowFBO: WebGLFramebuffer | null = null;
 	private _defaultWhiteTex: WebGLTexture | null = null;
+	private _defaultNormalTex: WebGLTexture | null = null;
 	private _identityInstanceBuf: WebGLBuffer | null = null;
 
 	private readonly _glBuffers = new Map<number, WebGLBuffer>();
@@ -1249,8 +1565,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 	private _activePipeline: GPUPipelineRef | null = null;
 	private _activeIndexType = 0x1403; // UNSIGNED_SHORT
 	private _activeShadowMap: GPUTextureRef | null = null;
-	private _activeBaseTex: GPUTextureRef | null = null;
-	private _activeMRTex: GPUTextureRef | null = null;
+	private readonly _activeMatTextures: Array<GPUTextureRef | null> = [];
 
 	private readonly _onContextLost = (e: Event): void => {
 		e.preventDefault();
@@ -1288,9 +1603,27 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		await super.init();
 	}
 
+	/** GL internal format of each compressed format the context supports (extensions are per context, so re-read after a restore). */
+	private _glCompressed = new Map<CompressedTextureFormat, number>();
+
 	private _initInternalResources(): void {
 		const gl = this._gl;
 		if (!gl) return;
+		this._glCompressed = new Map();
+		const exts: ReadonlyArray<readonly [string, CompressedTextureFormat, number, CompressedTextureFormat, number]> = [
+			['EXT_texture_compression_bptc', 'bc7-rgba-unorm', 0x8e8c, 'bc7-rgba-unorm-srgb', 0x8e8d],
+			['WEBGL_compressed_texture_etc', 'etc2-rgba8unorm', 0x9278, 'etc2-rgba8unorm-srgb', 0x9279],
+			['WEBGL_compressed_texture_astc', 'astc-4x4-unorm', 0x93b0, 'astc-4x4-unorm-srgb', 0x93d0],
+		];
+		for (const [name, unorm, unormGL, srgb, srgbGL] of exts) {
+			if (!gl.getExtension(name)) continue;
+			this._glCompressed.set(unorm, unormGL);
+			this._glCompressed.set(srgb, srgbGL);
+		}
+		this.compressedTextureFormats = new Set(this._glCompressed.keys());
+		this.floatRenderTargets = !!(gl.getExtension('EXT_color_buffer_float') ?? gl.getExtension('EXT_color_buffer_half_float'));
+		const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+		this.maxAnisotropy = aniso ? Math.max(1, gl.getParameter(0x84ff) as number) : 1;
 		this._shadowFBO = gl.createFramebuffer();
 		this._identityInstanceBuf = gl.createBuffer();
 		gl.bindBuffer(gl.ARRAY_BUFFER, this._identityInstanceBuf);
@@ -1299,6 +1632,12 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		this._defaultWhiteTex = gl.createTexture();
 		gl.bindTexture(gl.TEXTURE_2D, this._defaultWhiteTex);
 		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+		this._defaultNormalTex = gl.createTexture();
+		gl.bindTexture(gl.TEXTURE_2D, this._defaultNormalTex);
+		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 255]));
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 	}
@@ -1320,12 +1659,16 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (!gl) return;
 		const tex = gl.createTexture();
 		if (!tex) return;
+		if (desc.cube) {
+			this._allocateGLCube(tex, desc);
+			this._glTextures.set(id, tex);
+			return;
+		}
 		gl.bindTexture(gl.TEXTURE_2D, tex);
 
 		const wrap = (w?: TextureDescriptor['wrapS']): number =>
 			w === 'clamp-to-edge' ? gl.CLAMP_TO_EDGE : w === 'mirrored-repeat' ? gl.MIRRORED_REPEAT : gl.REPEAT;
 		const mag = desc.magFilter === 'nearest' ? gl.NEAREST : gl.LINEAR;
-		const min = desc.generateMipmaps ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR;
 
 		if (desc.format === 'depth32float') {
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT32F, desc.width, desc.height, 0, gl.DEPTH_COMPONENT, gl.FLOAT, null);
@@ -1335,20 +1678,82 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-		} else {
-			const internalFmt = desc.format === 'rgba8unorm-srgb' ? gl.SRGB8_ALPHA8 : desc.format === 'rgba16float' ? gl.RGBA16F : gl.RGBA8;
-			const srcType =
-				desc.format === 'rgba16float'
-					? (desc.initialData instanceof Float32Array ? gl.FLOAT : gl.HALF_FLOAT)
-					: gl.UNSIGNED_BYTE;
-			gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, desc.width, desc.height, 0, gl.RGBA, srcType, desc.initialData ?? null);
+		} else if (isCompressedFormat(desc.format)) {
+			const internal = this._glCompressed.get(desc.format);
+			const levels = [desc.initialData, ...(desc.mipLevels ?? [])];
+			if (internal !== undefined && desc.initialData) {
+				levels.forEach((data, level) => gl.compressedTexImage2D(gl.TEXTURE_2D, level, internal, Math.max(1, desc.width >> level), Math.max(1, desc.height >> level), 0, data!));
+			}
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mag);
-			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels.length > 1 ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap(desc.wrapS));
 			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap(desc.wrapT));
-			if (desc.generateMipmaps && desc.initialData) gl.generateMipmap(gl.TEXTURE_2D);
+		} else {
+			const rg = desc.format === 'rg16float';
+			const internalFmt = desc.format === 'rgba8unorm-srgb' ? gl.SRGB8_ALPHA8 : desc.format === 'rgba16float' ? gl.RGBA16F : rg ? gl.RG16F : gl.RGBA8;
+			const srcType =
+				desc.format === 'rgba16float' || rg
+					? (desc.initialData instanceof Float32Array ? gl.FLOAT : gl.HALF_FLOAT)
+					: gl.UNSIGNED_BYTE;
+			const fmt = rg ? gl.RG : gl.RGBA;
+			const canAutoMip = !!desc.generateMipmaps && (desc.format !== 'rgba16float' || this.floatRenderTargets);
+			gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, desc.width, desc.height, 0, fmt, srcType, desc.initialData ?? null);
+			const given = desc.mipLevels ?? [];
+			given.forEach((data, i) => gl.texImage2D(gl.TEXTURE_2D, i + 1, internalFmt, Math.max(1, desc.width >> (i + 1)), Math.max(1, desc.height >> (i + 1)), 0, fmt, srcType, data));
+			if (given.length > 0) gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, given.length);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mag);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, given.length > 0 || canAutoMip ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap(desc.wrapS));
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap(desc.wrapT));
+			if (canAutoMip && desc.initialData && given.length === 0) gl.generateMipmap(gl.TEXTURE_2D);
+			if ((given.length > 0 || canAutoMip) && desc.magFilter !== 'nearest' && desc.minFilter !== 'nearest') this._anisotropy(gl.TEXTURE_2D, desc);
 		}
 		this._glTextures.set(id, tex);
+	}
+
+	/** Uploads each face of each given level (or allocates `mipLevelCount` empty levels for a render target). */
+	private _allocateGLCube(tex: WebGLTexture, desc: TextureDescriptor): void {
+		const gl = this._gl!;
+		const C = gl.TEXTURE_CUBE_MAP;
+		gl.bindTexture(C, tex);
+		const half = desc.format === 'rgba16float';
+		const internal = half ? gl.RGBA16F : desc.format === 'rgba8unorm-srgb' ? gl.SRGB8_ALPHA8 : gl.RGBA8;
+		const levels: (ArrayBufferView | null)[] = desc.initialData
+			? [desc.initialData, ...(desc.mipLevels ?? [])]
+			: new Array(Math.max(1, desc.mipLevelCount ?? 1)).fill(null);
+		levels.forEach((data, level) => {
+			const w = Math.max(1, desc.width >> level);
+			const type = !half ? gl.UNSIGNED_BYTE : data instanceof Float32Array || !data ? gl.FLOAT : gl.HALF_FLOAT;
+			for (let f = 0; f < 6; f++) {
+				const n = w * w * 4;
+				const face = data ? (data as Uint8Array).subarray(f * n, (f + 1) * n) : null;
+				gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, level, internal, w, w, 0, gl.RGBA, type, face);
+			}
+		});
+		gl.texParameteri(C, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
+		gl.texParameteri(C, gl.TEXTURE_MAG_FILTER, desc.magFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
+		gl.texParameteri(C, gl.TEXTURE_MIN_FILTER, levels.length > 1 ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
+		for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(C, p, gl.CLAMP_TO_EDGE);
+		if (levels.length > 1 && desc.magFilter !== 'nearest' && desc.minFilter !== 'nearest') this._anisotropy(C, desc);
+	}
+
+	/** Sets `TEXTURE_MAX_ANISOTROPY_EXT` on the bound texture when one is asked for and supported. */
+	private _anisotropy(target: number, desc: TextureDescriptor): void {
+		const a = Math.min(this.maxAnisotropy, Math.floor(desc.anisotropy ?? 1));
+		if (a > 1) this._gl!.texParameterf(target, 0x84fe, a);
+	}
+
+	private _whiteCubeGL: WebGLTexture | null = null;
+	/** A 1x1 white cube, made on first use, bound to cube slots without a texture. */
+	private _whiteCube(): WebGLTexture | null {
+		if (!this._whiteCubeGL && this._gl) {
+			this._whiteCubeGL = this._gl.createTexture();
+			if (this._whiteCubeGL) {
+				this._allocateGLCube(this._whiteCubeGL, { label: '', width: 1, height: 1, format: 'rgba8unorm', usage: 'sampled', cube: true, initialData: new Uint8Array(24).fill(255) });
+			}
+		}
+		return this._whiteCubeGL;
 	}
 
 	private _compileGLProgram(id: number, desc: ShaderDescriptor): void {
@@ -1427,12 +1832,19 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		const tex = this._glTextures.get(ref.id);
 		if (!gl || !tex) return;
 		gl.bindTexture(gl.TEXTURE_2D, tex);
+		const internal = isCompressedFormat(ref.descriptor.format) ? this._glCompressed.get(ref.descriptor.format) : undefined;
+		if (internal !== undefined) {
+			gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, internal, data);
+			return;
+		}
 		const srcType =
 			ref.descriptor.format === 'rgba16float'
 				? (data instanceof Float32Array ? gl.FLOAT : gl.HALF_FLOAT)
 				: gl.UNSIGNED_BYTE;
 		gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, srcType, data);
-		if (ref.descriptor.generateMipmaps) gl.generateMipmap(gl.TEXTURE_2D);
+		if (ref.descriptor.generateMipmaps && (ref.descriptor.format !== 'rgba16float' || this.floatRenderTargets)) {
+			gl.generateMipmap(gl.TEXTURE_2D);
+		}
 	}
 
 	override destroyTexture(ref: GPUTextureRef): void {
@@ -1456,17 +1868,24 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		gl.depthFunc(gl.LEQUAL);
 		gl.depthMask(true);
 
-		if (desc.kind === 'shadow' && desc.depthTexture) {
-			const shadowTex = this._glTextures.get(desc.depthTexture.id) ?? null;
+		const target = desc.depthTexture ?? desc.colorTexture;
+		if (desc.kind === 'shadow' && target) {
+			const tex = (ref?: GPUTextureRef | null): WebGLTexture | null => (ref ? this._glTextures.get(ref.id) ?? null : null);
 			gl.bindFramebuffer(gl.FRAMEBUFFER, this._shadowFBO);
-			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
-			const w = desc.depthTexture.descriptor.width;
-			const h = desc.depthTexture.descriptor.height;
-			gl.colorMask(false, false, false, false);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex(desc.depthTexture), 0);
+			const mip = desc.colorMip ?? 0;
+			const colorTarget = desc.colorTexture?.descriptor.cube ? gl.TEXTURE_CUBE_MAP_POSITIVE_X + (desc.colorFace ?? 0) : gl.TEXTURE_2D;
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, colorTarget, tex(desc.colorTexture), mip);
+			const w = Math.max(1, target.descriptor.width >> mip);
+			const h = Math.max(1, target.descriptor.height >> mip);
+			const color = !!desc.colorTexture;
+			gl.colorMask(color, color, color, color);
 			if (desc.clearDepth !== false) {
+				const c = desc.clearColor;
 				gl.viewport(0, 0, w, h);
 				gl.clearDepth(1.0);
-				gl.clear(gl.DEPTH_BUFFER_BIT);
+				gl.clearColor(c[0], c[1], c[2], c[3]);
+				gl.clear(gl.DEPTH_BUFFER_BIT | (color ? gl.COLOR_BUFFER_BIT : 0));
 			}
 			if (desc.viewport) {
 				gl.viewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3]);
@@ -1492,7 +1911,10 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		this._activeProgram = prog;
 		gl.useProgram(prog.program);
 		gl.depthMask(pipeline.descriptor.depthWrite);
+		if (pipeline.descriptor.depthTest === false) gl.disable(gl.DEPTH_TEST);
+		else gl.enable(gl.DEPTH_TEST);
 
+		gl.frontFace(pipeline.descriptor.frontFace ? gl.CW : gl.CCW);
 		if (pipeline.descriptor.cullMode === 'none') {
 			gl.disable(gl.CULL_FACE);
 		} else {
@@ -1545,6 +1967,10 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (sr && data.length >= 340) gl.uniform4fv(sr, data.subarray(308, 340));
 		const sme = this._loc(p, 'u_shadowMeta');
 		if (sme && data.length >= 372) gl.uniform4fv(sme, data.subarray(340, 372));
+		const cr = this._loc(p, 'u_cameraRight');
+		if (cr && data.length >= 376) gl.uniform4fv(cr, data.subarray(372, 376));
+		const cu = this._loc(p, 'u_cameraUp');
+		if (cu && data.length >= 380) gl.uniform4fv(cu, data.subarray(376, 380));
 	}
 
 	override setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void {
@@ -1566,53 +1992,68 @@ export class WebGL2Backend extends HeadlessMockBackend {
 
 	override setMaterialUniforms(
 		data: Float32Array,
-		baseColorTex?: GPUTextureRef | null,
-		mrTex?: GPUTextureRef | null,
+		...textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void {
-		super.setMaterialUniforms(data, baseColorTex, mrTex);
-		this._activeBaseTex = baseColorTex ?? null;
-		this._activeMRTex = mrTex ?? null;
+		super.setMaterialUniforms(data, ...textures);
+		this._activeMatTextures.length = textures.length;
+		for (let i = 0; i < textures.length; i++) this._activeMatTextures[i] = textures[i] ?? null;
 		const gl = this._gl;
 		const p = this._activeProgram;
 		if (!gl || !p) return;
+		const f1 = (name: string, val: number): void => {
+			const l = this._loc(p, name);
+			if (l) gl.uniform1f(l, val);
+		};
+		const f3 = (name: string, x: number, y: number, z: number): void => {
+			const l = this._loc(p, name);
+			if (l) gl.uniform3f(l, x, y, z);
+		};
 		const bc = this._loc(p, 'u_baseColor');
 		if (bc) gl.uniform4f(bc, data[0] ?? 1, data[1] ?? 1, data[2] ?? 1, data[3] ?? 1);
-		const met = this._loc(p, 'u_metallic');
-		if (met) gl.uniform1f(met, data[4] ?? 0);
-		const rgh = this._loc(p, 'u_roughness');
-		if (rgh) gl.uniform1f(rgh, data[5] ?? 0.5);
-		const ior = this._loc(p, 'u_ior');
-		if (ior) gl.uniform1f(ior, data[6] ?? 1.5);
-		const tr = this._loc(p, 'u_transmission');
-		if (tr) gl.uniform1f(tr, data[7] ?? 0);
-		const em = this._loc(p, 'u_emissive');
-		if (em) gl.uniform3f(em, data[8] ?? 0, data[9] ?? 0, data[10] ?? 0);
-		const ac = this._loc(p, 'u_alphaCutoff');
-		if (ac) gl.uniform1f(ac, data[11] ?? 0.5);
-		const sp = this._loc(p, 'u_specularColor');
-		if (sp) gl.uniform3f(sp, data[12] ?? 1, data[13] ?? 1, data[14] ?? 1);
-		const sh = this._loc(p, 'u_shininess');
-		if (sh) gl.uniform1f(sh, data[15] ?? 32);
-		const shc = this._loc(p, 'u_sheenColor');
-		if (shc) gl.uniform3f(shc, data[16] ?? 1, data[17] ?? 1, data[18] ?? 1);
-		const shn = this._loc(p, 'u_sheen');
-		if (shn) gl.uniform1f(shn, data[19] ?? 0);
-		const cc = this._loc(p, 'u_clearcoat');
-		if (cc) gl.uniform1f(cc, data[20] ?? 0);
-		const ccr = this._loc(p, 'u_clearcoatRoughness');
-		if (ccr) gl.uniform1f(ccr, data[21] ?? 0.1);
-		const shr = this._loc(p, 'u_sheenRoughness');
-		if (shr) gl.uniform1f(shr, data[22] ?? 0.5);
-		const iri = this._loc(p, 'u_iridescence');
-		if (iri) gl.uniform1f(iri, data[23] ?? 0);
-		const ts = this._loc(p, 'u_toonSteps');
-		if (ts) gl.uniform1f(ts, data[24] ?? 4);
-		const rim = this._loc(p, 'u_rimStrength');
-		if (rim) gl.uniform1f(rim, data[25] ?? 0);
-		const irior = this._loc(p, 'u_iridescenceIOR');
-		if (irior) gl.uniform1f(irior, data[26] ?? 1.3);
+		f1('u_metallic', data[4] ?? 0);
+		f1('u_roughness', data[5] ?? 0.5);
+		f1('u_ior', data[6] ?? 1.5);
+		f1('u_transmission', data[7] ?? 0);
+		f3('u_emissive', data[8] ?? 0, data[9] ?? 0, data[10] ?? 0);
+		f1('u_alphaCutoff', data[11] ?? 0.5);
+		f3('u_specularColor', data[12] ?? 1, data[13] ?? 1, data[14] ?? 1);
+		f1('u_shininess', data[15] ?? 32);
+		f3('u_sheenColor', data[16] ?? 1, data[17] ?? 1, data[18] ?? 1);
+		f1('u_sheen', data[19] ?? 0);
+		f1('u_clearcoat', data[20] ?? 0);
+		f1('u_clearcoatRoughness', data[21] ?? 0.1);
+		f1('u_sheenRoughness', data[22] ?? 0.5);
+		f1('u_iridescence', data[23] ?? 0);
+		f1('u_toonSteps', data[24] ?? 4);
+		f1('u_rimStrength', data[25] ?? 0);
+		f1('u_iridescenceIOR', data[26] ?? 1.3);
+		f1('u_normalScale', data[27] ?? 1);
 		const c0 = this._loc(p, 'u_custom0');
 		if (c0) gl.uniform4f(c0, data[28] ?? 0, data[29] ?? 0, data[30] ?? 0, data[31] ?? 0);
+		f1('u_occlusionStrength', data[32] ?? 1);
+		f1('u_normalSignY', data[33] ?? 1);
+		f1('u_clearcoatNormalScale', data[34] ?? 1);
+		f1('u_specularFactor', data[35] ?? 1);
+		f3('u_attenuationColor', data[36] ?? 1, data[37] ?? 1, data[38] ?? 1);
+		f1('u_invAttenuationDist', data[39] ?? 0);
+		f1('u_thickness', data[40] ?? 0);
+		f1('u_dispersion', data[41] ?? 0);
+		f1('u_anisotropy', data[42] ?? 0);
+		f1('u_anisotropyRotation', data[43] ?? 0);
+		f1('u_iridescenceThicknessMin', data[44] ?? 100);
+		f1('u_iridescenceThicknessMax', data[45] ?? 400);
+		f1('u_lightMapIntensity', data[46] ?? 1);
+		f1('u_bumpScale', data[47] ?? 1);
+		f1('u_displacementScale', data[48] ?? 1);
+		f1('u_displacementBias', data[49] ?? 0);
+		f1('u_envMapIntensity', data[50] ?? 1);
+		f1('u_envMapRotation', data[51] ?? 0);
+		f1('u_reflectivity', data[52] ?? 1);
+		f1('u_refractionRatio', data[53] ?? 0.98);
+		if (data.length > 56) {
+			const uvt = this._loc(p, 'u_uvTransforms');
+			if (uvt) gl.uniform4fv(uvt, data.subarray(56));
+		}
 	}
 
 	override bindGeometry(
@@ -1620,8 +2061,9 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		indexBuffer: GPUBufferRef,
 		indexFormat: 'uint16' | 'uint32',
 		instanceBuffer?: GPUBufferRef | null,
+		...uvBuffers: ReadonlyArray<GPUBufferRef | null | undefined>
 	): void {
-		super.bindGeometry(vertexBuffer, indexBuffer, indexFormat, instanceBuffer);
+		super.bindGeometry(vertexBuffer, indexBuffer, indexFormat, instanceBuffer, ...uvBuffers);
 		const gl = this._gl;
 		if (!gl) return;
 		const vBuf = this._glBuffers.get(vertexBuffer.id);
@@ -1650,6 +2092,21 @@ export class WebGL2Backend extends HeadlessMockBackend {
 				gl.vertexAttribDivisor(loc, 1);
 			}
 		}
+		const desc = this._activePipeline?.descriptor;
+		for (let k = 1; k < 4; k++) {
+			if (!desc || (desc.shadowPass && !desc.shadowMaterial) || !(uvSetMask(desc) & (1 << k))) continue;
+			const ref = uvBuffers[k - 1];
+			const uBuf = ref ? this._glBuffers.get(ref.id) : undefined;
+			if (uBuf) {
+				gl.bindBuffer(gl.ARRAY_BUFFER, uBuf);
+				gl.enableVertexAttribArray(6 + k);
+				gl.vertexAttribPointer(6 + k, 2, gl.FLOAT, false, 8, 0);
+				gl.vertexAttribDivisor(6 + k, 0);
+			} else {
+				gl.disableVertexAttribArray(6 + k);
+				gl.vertexAttrib2f(6 + k, 0, 0);
+			}
+		}
 		if (iBuf) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
 		this._activeIndexType = indexFormat === 'uint32' ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
 	}
@@ -1661,32 +2118,29 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (!gl || !p || !this._activePipeline) return;
 		const desc = this._activePipeline.descriptor;
 
-		if (!desc.shadowPass) {
-			if (this._activeShadowMap) {
-				const sLoc = this._loc(p, 'u_shadowMap');
-				const sTex = this._glTextures.get(this._activeShadowMap.id);
-				if (sLoc && sTex) {
-					gl.activeTexture(gl.TEXTURE0);
-					gl.bindTexture(gl.TEXTURE_2D, sTex);
-					gl.uniform1i(sLoc, 0);
-				}
+		if (this._activeShadowMap && (!desc.shadowPass || desc.depthTest === false)) {
+			const sLoc = this._loc(p, 'u_shadowMap');
+			const sTex = this._glTextures.get(this._activeShadowMap.id);
+			if (sLoc && sTex) {
+				gl.activeTexture(gl.TEXTURE0);
+				gl.bindTexture(this._activeShadowMap.descriptor.cube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D, sTex);
+				gl.uniform1i(sLoc, 0);
 			}
-			if (desc.hasBaseColorTexture) {
-				const bLoc = this._loc(p, 'u_baseColorTex');
-				const bTex = (this._activeBaseTex ? this._glTextures.get(this._activeBaseTex.id) : null) ?? this._defaultWhiteTex;
-				if (bLoc && bTex) {
-					gl.activeTexture(gl.TEXTURE1);
-					gl.bindTexture(gl.TEXTURE_2D, bTex);
-					gl.uniform1i(bLoc, 1);
-				}
-			}
-			if (desc.hasMetallicRoughnessTexture) {
-				const mLoc = this._loc(p, 'u_mrTex');
-				const mTex = (this._activeMRTex ? this._glTextures.get(this._activeMRTex.id) : null) ?? this._defaultWhiteTex;
-				if (mLoc && mTex) {
-					gl.activeTexture(gl.TEXTURE2);
-					gl.bindTexture(gl.TEXTURE_2D, mTex);
-					gl.uniform1i(mLoc, 2);
+		}
+		if (!desc.shadowPass || desc.shadowMaterial) {
+			const slots = pipelineTexturesOf(desc);
+			let unit = 1;
+			for (let i = 0; i < slots.length; i++) {
+				const s = slots[i]!;
+				const loc = this._loc(p, s.glslName);
+				const ref = this._activeMatTextures[s.slot] ?? null;
+				const fallback = s.cube ? this._whiteCube() : s.fallback === 'normal' ? this._defaultNormalTex : this._defaultWhiteTex;
+				const tex = (ref ? this._glTextures.get(ref.id) : null) ?? fallback;
+				if (loc && tex) {
+					gl.activeTexture(gl.TEXTURE0 + unit);
+					gl.bindTexture(s.cube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D, tex);
+					gl.uniform1i(loc, unit);
+					unit++;
 				}
 			}
 		}
@@ -1703,6 +2157,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		this._glBuffers.clear();
 		this._glTextures.clear();
 		this._glPrograms.clear();
+		this._whiteCubeGL = null;
 		this._initInternalResources();
 		for (const [id, d] of this._buffers) this._allocateGLBuffer(id, d);
 		for (const [id, d] of this._textures) this._allocateGLTexture(id, d);
@@ -1721,6 +2176,8 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			for (const p of this._glPrograms.values()) this._gl.deleteProgram(p.program);
 			if (this._shadowFBO) this._gl.deleteFramebuffer(this._shadowFBO);
 			if (this._defaultWhiteTex) this._gl.deleteTexture(this._defaultWhiteTex);
+			if (this._defaultNormalTex) this._gl.deleteTexture(this._defaultNormalTex);
+			if (this._whiteCubeGL) this._gl.deleteTexture(this._whiteCubeGL);
 			if (this._identityInstanceBuf) this._gl.deleteBuffer(this._identityInstanceBuf);
 		}
 		this._glBuffers.clear();

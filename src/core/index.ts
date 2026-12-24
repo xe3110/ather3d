@@ -10,14 +10,17 @@ import {
 import {
 	customShading,
 	lambertShading,
+	matcapShading,
 	phongShading,
 	physicalShading,
 	toonShading,
 	unlitShading,
 	useShadingModel,
 	type CustomShaderSpec,
+	type MaterialTextureSlot,
 	type ShadingModel,
 } from '../shading/index.ts';
+import type { CompressedTextureFormat } from '../hal/index.ts';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -163,13 +166,27 @@ export type TextureWrap = 'repeat' | 'clamp-to-edge' | 'mirrored-repeat';
 export interface TextureData {
 	readonly width: number;
 	readonly height: number;
-	readonly format: 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba16float';
+	/** A compressed format must be one `renderer.backend.compressedTextureFormats` lists, with sizes a multiple of 4. */
+	readonly format: 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba16float' | CompressedTextureFormat;
 	readonly data: Uint8Array | Uint16Array | Float32Array;
+	/** Mip levels after `data` (level 0), each half the size of the one before, in `data`'s format. Compressed and cube textures can't generate their own. */
+	readonly mipmaps?: readonly (Uint8Array | Uint16Array | Float32Array)[];
+	/**
+	 * Six square faces in `data` (and each mip level), one after another: +X, −X, +Y, −Y, +Z, −Z. Row 0 of
+	 * each face is its top, in the usual cube-map orientation. Only `envMapTexture` and `scene.environment`
+	 * take cube textures; `prefilterEnvironment()` makes one with blurred reflections and diffuse light.
+	 */
+	readonly cube?: boolean;
 	readonly magFilter?: TextureFilter;
 	readonly minFilter?: TextureFilter;
 	readonly wrapS?: TextureWrap;
 	readonly wrapT?: TextureWrap;
 	readonly generateMipmaps?: boolean;
+	/**
+	 * Anisotropic filtering samples (Three.js `texture.anisotropy`, default `1`: off): sharper textures seen at a
+	 * glancing angle. Clamped to `renderer.backend.maxAnisotropy`; needs linear filtering and mipmaps.
+	 */
+	readonly anisotropy?: number;
 }
 
 /** Vertex delta for a single morph target (blend shape). */
@@ -182,14 +199,39 @@ export interface GeometryData {
 	readonly positions: Float32Array;
 	readonly normals: Float32Array;
 	readonly uvs?: Float32Array;
+	/** Optional second UV set (`TEXCOORD_1`, 2 `float32` per vertex). */
+	readonly uvs1?: Float32Array;
+	/** Optional third UV set (`TEXCOORD_2`, 2 `float32` per vertex). */
+	readonly uvs2?: Float32Array;
+	/** Optional fourth UV set (`TEXCOORD_3`, 2 `float32` per vertex). */
+	readonly uvs3?: Float32Array;
 	readonly indices: Uint16Array | Uint32Array;
 	readonly bounds: AABB;
-	/** Per-vertex joint indices (`JOINTS_0`, 4 `uint16` indices per vertex) for skinned meshes. */
+	/**
+	 * Per-vertex joint indices for skinned meshes: 4 `uint16` per vertex (`JOINTS_0`), or 8 per vertex
+	 * (`JOINTS_0` then `JOINTS_1`) for rigs with up to 8 bones a vertex. The length sets which.
+	 */
 	readonly joints?: Uint16Array;
-	/** Per-vertex joint weights (`WEIGHTS_0`, 4 `float32` weights per vertex) for skinned meshes. */
+	/** Per-vertex joint weights, laid out like `joints` (4 or 8 `float32` per vertex: `WEIGHTS_0`, then `WEIGHTS_1`). */
 	readonly weights?: Float32Array;
 	/** Morph target (blend shape) position/normal deltas. */
 	readonly morphTargets?: readonly MorphTarget[];
+}
+
+/** 2D affine UV transform (`KHR_texture_transform`: scale, then counter-clockwise rotation, then offset) and optional UV set. */
+export interface TextureTransform {
+	readonly offset?: readonly [number, number];
+	/** Counter-clockwise UV rotation in radians around `(0, 0)` (default `0`). */
+	readonly rotation?: number;
+	readonly scale?: readonly [number, number];
+	/**
+	 * A general UV transform instead of `offset`, `rotation` and `scale` (which are then ignored):
+	 * `[a, b, c, d, tx, ty]` maps `(u, v)` to `(a·u + c·v + tx, b·u + d·v + ty)`. The Three.js importer uses it,
+	 * because a Three.js transform (repeat after rotation, around `center`) has no glTF-style equivalent.
+	 */
+	readonly matrix?: readonly [number, number, number, number, number, number];
+	/** UV attribute set: `0` for `uvs` (`TEXCOORD_0`, the default), `1`, `2` or `3` for `uvs1`, `uvs2` or `uvs3`. A mesh without that set reads `(0, 0)`. */
+	readonly texCoord?: 0 | 1 | 2 | 3;
 }
 
 export interface MaterialData {
@@ -202,37 +244,153 @@ export interface MaterialData {
 	readonly baseColorTexture?: ResourceHandle<TextureData>;
 	readonly metallicRoughnessTexture?: ResourceHandle<TextureData>;
 	readonly normalTexture?: ResourceHandle<TextureData>;
+	/** Multiplier for normal map X/Y perturbation (glTF `normalTexture.scale`, default `1`). */
+	readonly normalScale?: number;
+	/** Normal map green-channel convention: `1` (default) when +Y points up in the image (OpenGL and glTF maps), `-1` for DirectX-style maps where +Y points down. */
+	readonly normalSignY?: 1 | -1;
+	/**
+	 * `'object'` reads `normalTexture` as object-space normals (Three.js `ObjectSpaceNormalMap`): the map's RGB is the
+	 * normal in the mesh's own space, turned into world space by the mesh (and instance) transform. `normalScale`
+	 * and `normalSignY` don't apply. Default `'tangent'`.
+	 */
+	readonly normalMapType?: 'tangent' | 'object';
+	/** Linear ambient-occlusion map (R channel; glTF `occlusionTexture`). Modulates ambient/hemisphere light. */
+	readonly occlusionTexture?: ResourceHandle<TextureData>;
+	/** Ambient-occlusion strength (`0..1`, glTF `occlusionTexture.strength`, default `1`). */
+	readonly occlusionStrength?: number;
+	/** sRGB emissive map multiplied by `emissiveFactor` (glTF `emissiveTexture`). */
+	readonly emissiveTexture?: ResourceHandle<TextureData>;
 	readonly emissiveFactor?: [number, number, number];
+	/** Linear grayscale opacity map (G channel, Three.js `alphaMap`); multiplies `baseColor[3]` before `alphaCutoff` / blending. */
+	readonly alphaTexture?: ResourceHandle<TextureData>;
+	/** Baked indirect diffuse irradiance map (RGB, sRGB or HDR float; Three.js `lightMap`). */
+	readonly lightMapTexture?: ResourceHandle<TextureData>;
+	/** Multiplier for `lightMapTexture` irradiance (default `1`). */
+	readonly lightMapIntensity?: number;
+	/** Linear heightfield bump map (R channel, Three.js `bumpMap`); perturbs the shading normal via screen-space surface gradients. */
+	readonly bumpTexture?: ResourceHandle<TextureData>;
+	/** Height multiplier for `bumpTexture` normal perturbation (default `1`). */
+	readonly bumpScale?: number;
+	/** Linear vertex displacement heightmap (R channel, Three.js `displacementMap`); offsets vertices along their normal in the vertex shader. */
+	readonly displacementTexture?: ResourceHandle<TextureData>;
+	/** Multiplier applied to `displacementTexture` samples in mesh-local units (default `1`). */
+	readonly displacementScale?: number;
+	/** Constant offset added after `displacementTexture * displacementScale` in mesh-local units (default `0`). */
+	readonly displacementBias?: number;
+	/** Standalone linear roughness map (G channel, Three.js `roughnessMap`), multiplied with `roughness` (and `metallicRoughnessTexture` if both are set). */
+	readonly roughnessTexture?: ResourceHandle<TextureData>;
+	/** Standalone linear metalness map (B channel, Three.js `metalnessMap`), multiplied with `metallic` (and `metallicRoughnessTexture` if both are set). */
+	readonly metalnessTexture?: ResourceHandle<TextureData>;
+	/** Environment reflection & IBL map (overrides `scene.environment`): a 2:1 equirectangular image (sRGB or `rgba16float` HDR) or a cube texture, ideally from `prefilterEnvironment()`. */
+	readonly envMapTexture?: ResourceHandle<TextureData>;
+	/** Multiplier for environment reflections & IBL from `envMapTexture` or `scene.environment` (default `1`; `0` disables `scene.environment` on this material). */
+	readonly envMapIntensity?: number;
+	/** Horizontal azimuth rotation in radians for `envMapTexture` (default `0`). */
+	readonly envMapRotation?: number;
+	/**
+	 * Unlit, Lambert and Phong (Three.js `combine`): blend the environment map into the shaded color instead of
+	 * lighting with it. `'multiply'` tints it (`mix(c, c × env, k)`), `'mix'` fades to it (`mix(c, env, k)`) and `'add'`
+	 * adds it (`c + env × k`), where `k` is `envMapReflectivity` times the specular map's red channel. The map is
+	 * sampled sharp, and `envMapIntensity` doesn't apply. Without it (the default), these models light with the map.
+	 */
+	readonly envMapCombine?: 'multiply' | 'mix' | 'add';
+	/** Weight of `envMapCombine` (Three.js `reflectivity`, `0..1`, default `1`). */
+	readonly envMapReflectivity?: number;
+	/**
+	 * `'refraction'` looks the environment up along the view ray refracted through the surface (Three.js
+	 * `CubeRefractionMapping` / `EquirectangularRefractionMapping`), with `envMapRefractionRatio`. Unlit, Lambert and
+	 * Phong only; it implies `envMapCombine: 'multiply'` when that isn't set. Default `'reflection'`.
+	 */
+	readonly envMapMode?: 'reflection' | 'refraction';
+	/** Ratio of refractive indices for `envMapMode: 'refraction'` (Three.js `refractionRatio`, default `0.98`). */
+	readonly envMapRefractionRatio?: number;
+	/** Optional per-slot UV transform or `texCoord` selection (`KHR_texture_transform`), keyed by slot (`'baseColor'`, `'normal'`, `'lightMap'`, …). */
+	readonly textureTransforms?: Readonly<Partial<Record<MaterialTextureSlot, TextureTransform>>>;
 	readonly doubleSided?: boolean;
 	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
 	readonly alphaCutoff?: number;
 	readonly receiveShadows?: boolean;
-	/** Phong specular highlight color or Toon Fresnel rim tint (linear RGB). */
+	/**
+	 * Phong specular highlight color, Toon Fresnel rim tint, or (physical) a tint on the dielectric
+	 * reflectance, default `[1, 1, 1]` (linear RGB; glTF `specularColorFactor`).
+	 */
 	readonly specularColor?: [number, number, number];
+	/** Dielectric specular strength (`KHR_materials_specular`, default `1`, multiplied by `specularTexture.a`). */
+	readonly specularFactor?: number;
+	/**
+	 * Dielectric specular strength map (A channel on `physical` per `KHR_materials_specular`). On `phong`, the R channel
+	 * scales highlights and environment light (Three.js `specularMap`); on `unlit` and `lambert`, it weights `envMapCombine`.
+	 */
+	readonly specularTexture?: ResourceHandle<TextureData>;
+	/** Dielectric specular F0 tint map (RGB, sRGB; `KHR_materials_specular`). */
+	readonly specularColorTexture?: ResourceHandle<TextureData>;
 	/** Phong specular exponent (default `32`). */
 	readonly shininess?: number;
-	/** Toon quantization band count (default `4`). No external gradient map required. */
+	/** Toon quantization band count (default `4`), used when there is no `gradientTexture`. */
 	readonly toonSteps?: number;
+	/**
+	 * Toon lighting ramp (Three.js `gradientMap`): a linear 1-pixel-high strip whose red channel gives the
+	 * light at `u = N·L × 0.5 + 0.5`. Use `'nearest'` filtering for hard bands. Replaces `toonSteps`.
+	 */
+	readonly gradientTexture?: ResourceHandle<TextureData>;
+	/** Matcap image (sRGB; Three.js `matcap`): the lit sphere a `matcap` material reads its color from. */
+	readonly matcapTexture?: ResourceHandle<TextureData>;
 	/** Toon Fresnel rim light intensity (`0..1`, default `0`). */
 	readonly rimStrength?: number;
 	/** Physical clearcoat layer strength (`0..1`, default `0`). */
 	readonly clearcoat?: number;
+	/** Physical clearcoat strength map (R channel, linear; `KHR_materials_clearcoat`). */
+	readonly clearcoatTexture?: ResourceHandle<TextureData>;
 	/** Physical clearcoat roughness (`0.04..1`, default `0.1`). */
 	readonly clearcoatRoughness?: number;
+	/** Physical clearcoat roughness map (G channel, linear; `KHR_materials_clearcoat`). */
+	readonly clearcoatRoughnessTexture?: ResourceHandle<TextureData>;
+	/** Physical clearcoat normal map (RGB tangent normal, linear; `KHR_materials_clearcoat`). */
+	readonly clearcoatNormalTexture?: ResourceHandle<TextureData>;
+	/** Multiplier for `clearcoatNormalTexture` X/Y perturbation (default `1`). */
+	readonly clearcoatNormalScale?: number;
 	/** Physical fabric/velvet sheen strength (`0..1`, default `0`). */
 	readonly sheen?: number;
 	/** Physical sheen tint (linear RGB, default `[1, 1, 1]`). */
 	readonly sheenColor?: [number, number, number];
+	/** Physical sheen color map (RGB, sRGB; `KHR_materials_sheen`). */
+	readonly sheenColorTexture?: ResourceHandle<TextureData>;
 	/** Physical sheen roughness (`0.04..1`, default `0.5`). */
 	readonly sheenRoughness?: number;
+	/** Physical sheen roughness map (A channel, linear; `KHR_materials_sheen`). */
+	readonly sheenRoughnessTexture?: ResourceHandle<TextureData>;
 	/** Physical dielectric index of refraction (default `1.5`, maps to exact F0 = ((ior-1)/(ior+1))^2). */
 	readonly ior?: number;
 	/** Physical glass/dielectric transmission (`0..1`, default `0`). Automatically enables transparent blending when > 0. */
 	readonly transmission?: number;
+	/** Physical transmission map (R channel, linear; `KHR_materials_transmission`). */
+	readonly transmissionTexture?: ResourceHandle<TextureData>;
 	/** Physical thin-film iridescence strength (`0..1`, default `0`). */
 	readonly iridescence?: number;
+	/** Physical iridescence strength map (R channel, linear; `KHR_materials_iridescence`). */
+	readonly iridescenceTexture?: ResourceHandle<TextureData>;
 	/** Physical thin-film iridescence index of refraction (default `1.3`). */
 	readonly iridescenceIOR?: number;
+	/** Physical thin-film thickness range `[minNm, maxNm]` in nanometers (default `[100, 400]`; `KHR_materials_iridescence`). */
+	readonly iridescenceThicknessRange?: [number, number];
+	/** Physical thin-film thickness map (G channel interpolates `iridescenceThicknessRange`, linear; `KHR_materials_iridescence`). */
+	readonly iridescenceThicknessTexture?: ResourceHandle<TextureData>;
+	/** Physical volume thickness beneath the surface in mesh-local units (`KHR_materials_volume`, default `0`). */
+	readonly thickness?: number;
+	/** Physical volume thickness map (G channel, linear; `KHR_materials_volume`). */
+	readonly thicknessTexture?: ResourceHandle<TextureData>;
+	/** World-space distance at which transmitted white light absorbs to `attenuationColor` (`KHR_materials_volume`, default `Infinity`). */
+	readonly attenuationDistance?: number;
+	/** Linear RGB Beer-Lambert absorption color at `attenuationDistance` (`KHR_materials_volume`, default `[1, 1, 1]`). */
+	readonly attenuationColor?: [number, number, number];
+	/** Physical anisotropic specular lobe strength (`0..1`, `KHR_materials_anisotropy`, default `0`). */
+	readonly anisotropy?: number;
+	/** Physical anisotropy direction rotation in tangent-bitangent space, in radians (`KHR_materials_anisotropy`, default `0`). */
+	readonly anisotropyRotation?: number;
+	/** Physical anisotropy map (RG = tangent-space direction, B = strength, linear; `KHR_materials_anisotropy`). */
+	readonly anisotropyTexture?: ResourceHandle<TextureData>;
+	/** Physical chromatic dispersion strength (`20 / Abbe`, `KHR_materials_dispersion`, default `0`). */
+	readonly dispersion?: number;
 	/** Custom shader definition (dual-backend AST graph or raw WGSL + GLSL 300 es). */
 	readonly customShader?: CustomShaderSpec;
 	/** User-supplied `vec4f` (`u_custom0`) uploaded to custom shaders. */
@@ -245,7 +403,26 @@ export type BaseMaterialInput = Partial<
 		| 'baseColor'
 		| 'castsShadow'
 		| 'baseColorTexture'
+		| 'normalTexture'
+		| 'normalScale'
+		| 'normalSignY'
+		| 'normalMapType'
+		| 'occlusionTexture'
+		| 'occlusionStrength'
+		| 'emissiveTexture'
 		| 'emissiveFactor'
+		| 'alphaTexture'
+		| 'lightMapTexture'
+		| 'lightMapIntensity'
+		| 'bumpTexture'
+		| 'bumpScale'
+		| 'displacementTexture'
+		| 'displacementScale'
+		| 'displacementBias'
+		| 'envMapTexture'
+		| 'envMapIntensity'
+		| 'envMapRotation'
+		| 'textureTransforms'
 		| 'doubleSided'
 		| 'alphaMode'
 		| 'alphaCutoff'
@@ -253,8 +430,11 @@ export type BaseMaterialInput = Partial<
 	>
 >;
 
+/** The Three.js-style environment blending options of unlit, Lambert and Phong materials. */
+export type ClassicEnvInput = Partial<Pick<MaterialData, 'envMapCombine' | 'envMapReflectivity' | 'envMapMode' | 'envMapRefractionRatio' | 'specularTexture'>>;
+
 /** Creates an unlit (basic) material. */
-export function unlitMaterial(options: BaseMaterialInput = {}): MaterialData {
+export function unlitMaterial(options: BaseMaterialInput & ClassicEnvInput = {}): MaterialData {
 	useShadingModel(unlitShading);
 	return {
 		...options,
@@ -268,7 +448,7 @@ export function unlitMaterial(options: BaseMaterialInput = {}): MaterialData {
 }
 
 /** Creates an energy-conserving Lambert diffuse material. */
-export function lambertMaterial(options: BaseMaterialInput = {}): MaterialData {
+export function lambertMaterial(options: BaseMaterialInput & ClassicEnvInput = {}): MaterialData {
 	useShadingModel(lambertShading);
 	return {
 		...options,
@@ -282,7 +462,7 @@ export function lambertMaterial(options: BaseMaterialInput = {}): MaterialData {
 
 /** Creates an energy-conserving Blinn-Phong material. */
 export function phongMaterial(
-	options: BaseMaterialInput & Partial<Pick<MaterialData, 'specularColor' | 'shininess'>> = {},
+	options: BaseMaterialInput & ClassicEnvInput & Partial<Pick<MaterialData, 'specularColor' | 'shininess'>> = {},
 ): MaterialData {
 	useShadingModel(phongShading);
 	return {
@@ -299,7 +479,7 @@ export function phongMaterial(
 
 /** Creates a quantized cel-shaded Toon material with optional Fresnel rim lighting. */
 export function toonMaterial(
-	options: BaseMaterialInput & Partial<Pick<MaterialData, 'toonSteps' | 'rimStrength' | 'specularColor'>> = {},
+	options: BaseMaterialInput & Partial<Pick<MaterialData, 'toonSteps' | 'gradientTexture' | 'rimStrength' | 'specularColor'>> = {},
 ): MaterialData {
 	useShadingModel(toonShading);
 	return {
@@ -315,10 +495,29 @@ export function toonMaterial(
 	};
 }
 
+/** Creates a matcap material: no lights, color from `matcapTexture` by the view-space normal (Three.js `MeshMatcapMaterial`). */
+export function matcapMaterial(options: BaseMaterialInput & Partial<Pick<MaterialData, 'matcapTexture'>> = {}): MaterialData {
+	useShadingModel(matcapShading);
+	return {
+		...options,
+		shading: 'matcap',
+		baseColor: options.baseColor ?? [1, 1, 1, 1],
+		metallic: 0,
+		roughness: 1,
+		castsShadow: options.castsShadow ?? true,
+		receiveShadows: false,
+	};
+}
+
 /** Creates a metallic-roughness Cook-Torrance GGX PBR material. */
 export function pbrMaterial(
 	options: BaseMaterialInput &
-		Partial<Pick<MaterialData, 'metallic' | 'roughness' | 'metallicRoughnessTexture' | 'normalTexture'>> = {},
+		Partial<
+			Pick<
+				MaterialData,
+				'metallic' | 'roughness' | 'metallicRoughnessTexture' | 'roughnessTexture' | 'metalnessTexture' | 'normalTexture'
+			>
+		> = {},
 ): MaterialData {
 	return {
 		...options,
@@ -330,7 +529,7 @@ export function pbrMaterial(
 	};
 }
 
-/** Creates a Physical PBR material supporting clearcoat, sheen, dielectric IOR, iridescence, and transmission. */
+/** Creates a Physical PBR material supporting clearcoat, sheen, dielectric IOR, specular, iridescence, transmission, volume, anisotropy, and dispersion. */
 export function physicalMaterial(
 	options: BaseMaterialInput &
 		Partial<
@@ -339,16 +538,40 @@ export function physicalMaterial(
 				| 'metallic'
 				| 'roughness'
 				| 'metallicRoughnessTexture'
+				| 'roughnessTexture'
+				| 'metalnessTexture'
 				| 'normalTexture'
 				| 'clearcoat'
+				| 'clearcoatTexture'
 				| 'clearcoatRoughness'
+				| 'clearcoatRoughnessTexture'
+				| 'clearcoatNormalTexture'
+				| 'clearcoatNormalScale'
 				| 'sheen'
 				| 'sheenColor'
+				| 'sheenColorTexture'
 				| 'sheenRoughness'
+				| 'sheenRoughnessTexture'
 				| 'ior'
 				| 'transmission'
+				| 'transmissionTexture'
 				| 'iridescence'
+				| 'iridescenceTexture'
 				| 'iridescenceIOR'
+				| 'iridescenceThicknessRange'
+				| 'iridescenceThicknessTexture'
+				| 'specularColor'
+				| 'specularFactor'
+				| 'specularTexture'
+				| 'specularColorTexture'
+				| 'thickness'
+				| 'thicknessTexture'
+				| 'attenuationDistance'
+				| 'attenuationColor'
+				| 'anisotropy'
+				| 'anisotropyRotation'
+				| 'anisotropyTexture'
+				| 'dispersion'
 			>
 		> = {},
 ): MaterialData {
@@ -428,6 +651,8 @@ export interface LightShadowOptions {
 	readonly near?: number;
 	/** Shadow camera far plane (default `60`, or the spot light's `range` when set). */
 	readonly far?: number;
+	/** `shadowType: 'vsm'` only: blur radius in shadow-map texels (default `8`). Larger is softer; `0` gives hard edges. */
+	readonly radius?: number;
 }
 
 /** Parallel light shining from the node's world position toward `target`, like the sun. */
@@ -438,6 +663,11 @@ export interface DirectionalLightAttachment {
 	readonly castShadow: boolean;
 	/** World-space point the light shines toward (default origin). */
 	readonly target?: Vec3;
+	/**
+	 * Direction the light shines in the node's own space, such as `[0, 0, -1]` (glTF lights). When set,
+	 * the node's rotation aims the light, `target` is ignored, and the shadow box is centered on the node.
+	 */
+	readonly direction?: Vec3;
 	readonly shadow?: LightShadowOptions;
 }
 
@@ -464,6 +694,8 @@ export interface SpotLightAttachment {
 	readonly castShadow: boolean;
 	/** World-space point the cone aims at (default origin). */
 	readonly target?: Vec3;
+	/** Direction the cone points in the node's own space (see `DirectionalLightAttachment.direction`); overrides `target`. */
+	readonly direction?: Vec3;
 	/** Half-angle of the cone in radians (default `π / 6`, max just under `π / 2`). */
 	readonly angle?: number;
 	/** Fraction of the cone that fades out at its edge, `0..1` (default `0`: hard edge). */
@@ -706,12 +938,74 @@ export class SceneNode implements Disposable {
 	}
 }
 
+/** `scene.background`: nothing (the renderer's default), a linear RGB color, or a texture. */
+export type SceneBackground = readonly [number, number, number] | ResourceHandle<TextureData> | null;
+
 export class SceneGraph implements Disposable {
 	readonly root = new SceneNode({ name: 'root' });
 	readonly registry: ResourceRegistry;
+	private _environment: ResourceHandle<TextureData> | null = null;
+	/** Intensity multiplier for `scene.environment` IBL across lit materials without their own `envMapTexture` (default `1`). */
+	environmentIntensity = 1;
+	/** Horizontal azimuth rotation in radians for `scene.environment` (default `0`). */
+	environmentRotation = 0;
+	private _background: SceneBackground = null;
+	/** Brightness multiplier for a `background` texture (Three.js `backgroundIntensity`, default `1`). */
+	backgroundIntensity = 1;
+	/**
+	 * Blur of a sky `background` texture, `0..1` (Three.js `backgroundBlurriness`, default `0`): it averages the sky
+	 * over a cone up to 45° wide, from blurrier mip levels when the texture has them (as `prefilterEnvironment()` makes).
+	 */
+	backgroundBlurriness = 0;
+	/** Horizontal azimuth rotation in radians for a sky `background` (Three.js `backgroundRotation.y`, default `0`). */
+	backgroundRotation = 0;
+	/**
+	 * How a 2D `background` texture is drawn: `'sky'` (default) as an equirectangular panorama around the camera,
+	 * like `scene.environment`; `'screen'` stretched over the whole view, row 0 at the top. Cube textures are always skies.
+	 */
+	backgroundMapping: 'sky' | 'screen' = 'sky';
+	/**
+	 * UV transform of a `'screen'` `background` (offset, scale, rotation or `matrix`, as on material textures; default
+	 * none). The screen's UVs run from `(0, 0)` at its top left to `(1, 1)` at its bottom right.
+	 */
+	backgroundTransform: TextureTransform | null = null;
 
 	constructor(registry: ResourceRegistry = new ResourceRegistry()) {
 		this.registry = registry;
+	}
+
+	/**
+	 * Scene-wide equirectangular 2D environment map (sRGB or `rgba16float` HDR) providing reflections
+	 * and diffuse IBL to all lit materials that don't set their own `envMapTexture`. Retained while
+	 * assigned and released when replaced or when `scene.dispose()` runs.
+	 */
+	get environment(): ResourceHandle<TextureData> | null {
+		return this._environment;
+	}
+
+	set environment(env: ResourceHandle<TextureData> | null) {
+		if (this._environment === env) return;
+		const next = env ? env.retain() : null;
+		this._environment?.release();
+		this._environment = next;
+	}
+
+	/**
+	 * What the renderer draws behind the scene (Three.js `scene.background`): `null` for its default dark blue,
+	 * a linear RGB color, or a texture (an equirectangular 2D image or a cube, sRGB or `rgba16float` HDR; textures
+	 * need `useBackgroundTextures()` from `ather3d/renderer`). HDR and linear textures are tone mapped like the scene;
+	 * sRGB textures and colors are shown as they are. A texture is retained while assigned.
+	 */
+	get background(): SceneBackground {
+		return this._background;
+	}
+
+	set background(bg: SceneBackground) {
+		if (this._background === bg) return;
+		const next = bg && 'retain' in bg ? bg.retain() : bg;
+		const prev = this._background;
+		if (prev && 'release' in prev) prev.release();
+		this._background = next;
 	}
 
 	add(node: SceneNode): this {
@@ -724,6 +1018,8 @@ export class SceneGraph implements Disposable {
 	}
 
 	dispose(): void {
+		this.environment = null;
+		this.background = null;
 		this.root.dispose();
 	}
 

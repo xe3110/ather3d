@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ather3d — WebGPU & WebGL2 Browser Demo</title>
-  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, textures and instancing in a 16.5 KB gzipped core." />
+  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, image-based lighting, HDR sky backgrounds, bump and alpha-tested maps, textures and instancing, with a 22.2 KB gzipped core." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <style>
     html, body { margin: 0; height: 100%; background: #0f141c; color: #e6edf3; font-family: system-ui, sans-serif; overflow: hidden; }
@@ -17,7 +17,7 @@
   </style>
 </head>
 <body>
-  <canvas id="c" aria-label="ather3d 3D scene: PBR, Lambert, Phong, Toon, Physical, Unlit, and custom shader showcase over an instanced floor with multi-light shadows"></canvas>
+  <canvas id="c" aria-label="ather3d 3D scene under a blurred HDR sky: a bump-mapped PBR cube, Lambert, reflective Phong, Toon, Physical, Unlit and custom-shader spheres, and a turning double-sided lattice casting a patterned shadow onto an instanced tiled floor"></canvas>
   <div id="hud">
     <img src="../assets/logo.svg" alt="" />
     <span id="status">ather3d — initializing…</span>

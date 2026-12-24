@@ -78,6 +78,7 @@
     "check:independence": "node scripts/check-independence.mjs",
     "check:isolation": "node scripts/check-isolation.mjs",
     "check:gpu": "node scripts/check-gpu.mjs",
+    "check:gpu:software": "node scripts/check-gpu.mjs --software",
     "test": "npm run test:core && npm run test:companions && node scripts/check-independence.mjs && node scripts/check-isolation.mjs",
     "test:core": "esbuild tests/ather3d.test.ts --bundle --platform=node --format=esm --outfile=dist/ather3d.test.mjs && node --test dist/ather3d.test.mjs",
     "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/companions.test.mjs --log-level=warning && node --test --test-concurrency=1 dist/companions.test.mjs",

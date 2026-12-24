@@ -8,6 +8,7 @@ import {
 import {
 	SceneNode,
 	type GeometryData,
+	type LightAttachment,
 	type MaterialData,
 	type MorphTarget,
 	type ResourceHandle,
@@ -15,10 +16,40 @@ import {
 	type SkeletonData,
 	type TextureData,
 	type TextureFilter,
+	type TextureTransform,
 	type TextureWrap,
 } from '../core/index.ts';
-import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type TrackPath } from '../animation/index.ts';
+import type { MaterialTextureSlot } from '../shading/index.ts';
+import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type NodeTrackPath } from '../animation/index.ts';
 import { registerMaterial, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
+import { isCompressedFormat, type CompressedTextureFormat } from '../hal/index.ts';
+import type { KTX2Info } from './ktx2.ts';
+import type { MeshoptFilter, MeshoptMode } from './meshopt.ts';
+import {
+	extensionMaterial,
+	extractTextureTransform,
+	type GLTFMaterialExtensions,
+	type GLTFTextureColorSpace,
+	type GLTFTextureInfo,
+} from './materials.ts';
+
+export type { KTX2Info } from './ktx2.ts';
+
+/** What the loader asks `decodeDraco` for: one entry per glTF attribute (`POSITION`, `NORMAL`, ...). */
+export interface DracoAttributeRequest {
+	/** The attribute's unique id in the Draco data. */
+	readonly id: number;
+	/** The array type the glTF accessor declares; return the attribute as this type. */
+	readonly type: 'Float32Array' | 'Int8Array' | 'Uint8Array' | 'Int16Array' | 'Uint16Array' | 'Uint32Array';
+	/** Components per vertex (3 for `POSITION`, 2 for `TEXCOORD_0`, ...). */
+	readonly itemSize: number;
+}
+
+/** A decoded Draco mesh: the triangle indices and each requested attribute, keyed like the request. */
+export interface DracoMeshData {
+	readonly indices?: Uint16Array | Uint32Array;
+	readonly attributes: Readonly<Record<string, Float32Array | Int8Array | Uint8Array | Int16Array | Uint16Array | Uint32Array>>;
+}
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -41,6 +72,26 @@ export interface LoadGLTFOptions {
 	readonly baseUri?: string | URL;
 	/** Optional loader for external `.gltf` images, given the resolved URI (defaults to `fetch`). */
 	readonly loadUri?: (uri: string, signal?: AbortSignal) => Promise<Uint8Array>;
+	/**
+	 * Called for each part of the file the loader approximates or skips, such as an unsupported
+	 * optional extension. Defaults to `console.warn`. The messages are also in `warnings` on the result.
+	 */
+	readonly onWarning?: (message: string) => void;
+	/** Load the file's `KHR_lights_punctual` lights (default `true`). */
+	readonly lights?: boolean;
+	/**
+	 * Decodes `KHR_draco_mesh_compression` data with the app's Draco decoder (ather3d bundles none; see
+	 * the README for one built on Google's `draco3d`). Without it, Draco files load from their
+	 * uncompressed fallback if they have one, and are refused if they don't.
+	 */
+	readonly decodeDraco?: (data: Uint8Array, attributes: Readonly<Record<string, DracoAttributeRequest>>) => Promise<DracoMeshData> | DracoMeshData;
+	/**
+	 * Transcodes a `KHR_texture_basisu` (KTX2) texture with the app's Basis Universal transcoder.
+	 * `formats` lists the compressed formats the device can sample, best first; return one of them
+	 * with its `mipmaps`, or `rgba8unorm` texels when the list is empty. Without it, the loader uses
+	 * the texture's PNG/JPEG fallback if it has one, and refuses files that require KTX2.
+	 */
+	readonly transcodeBasis?: (ktx2: Uint8Array, info: KTX2Info, formats: readonly CompressedTextureFormat[]) => Promise<TextureData> | TextureData;
 }
 
 export interface LoadedGLTFScene extends Disposable {
@@ -50,6 +101,13 @@ export interface LoadedGLTFScene extends Disposable {
 	readonly textures: readonly ResourceHandle<TextureData>[];
 	readonly skins: readonly SkeletonData[];
 	readonly animations: readonly AnimationClip[];
+	/**
+	 * Nodes carrying the file's `KHR_lights_punctual` lights. They don't cast shadows (glTF has no
+	 * shadow setting); attach a copy with `castShadow: true` to change that.
+	 */
+	readonly lights: readonly SceneNode[];
+	/** What the loader approximated or skipped, in order (see `LoadGLTFOptions.onWarning`). */
+	readonly warnings: readonly string[];
 	dispose(): void;
 }
 
@@ -109,11 +167,25 @@ export function parseGLB(buffer: ArrayBuffer, signal?: AbortSignal): ParsedGLB {
 	return { version, json, binaryChunk };
 }
 
+interface GLTFMeshoptBufferView {
+	readonly buffer: number;
+	readonly byteOffset?: number;
+	readonly byteLength: number;
+	readonly byteStride: number;
+	readonly count: number;
+	readonly mode: MeshoptMode;
+	readonly filter?: MeshoptFilter;
+}
+
 interface GLTFBufferView {
 	readonly buffer: number;
 	readonly byteOffset?: number;
 	readonly byteLength: number;
 	readonly byteStride?: number;
+	readonly extensions?: {
+		readonly EXT_meshopt_compression?: GLTFMeshoptBufferView;
+		readonly KHR_meshopt_compression?: GLTFMeshoptBufferView;
+	};
 }
 
 interface GLTFAccessor {
@@ -146,6 +218,7 @@ interface GLTFImage {
 interface GLTFTexture {
 	readonly source?: number;
 	readonly sampler?: number;
+	readonly extensions?: { readonly KHR_texture_basisu?: { readonly source: number } };
 }
 
 interface GLTFMaterial {
@@ -154,14 +227,33 @@ interface GLTFMaterial {
 	readonly alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
 	readonly alphaCutoff?: number;
 	readonly emissiveFactor?: [number, number, number];
+	readonly normalTexture?: GLTFTextureInfo;
+	readonly occlusionTexture?: GLTFTextureInfo;
+	readonly emissiveTexture?: GLTFTextureInfo;
 	readonly pbrMetallicRoughness?: {
 		readonly baseColorFactor?: [number, number, number, number];
 		readonly metallicFactor?: number;
 		readonly roughnessFactor?: number;
-		readonly baseColorTexture?: { readonly index: number };
-		readonly metallicRoughnessTexture?: { readonly index: number };
+		readonly baseColorTexture?: GLTFTextureInfo;
+		readonly metallicRoughnessTexture?: GLTFTextureInfo;
 	};
+	readonly extensions?: GLTFMaterialExtensions & { readonly [name: string]: object | undefined };
 }
+
+type RGB = [number, number, number];
+
+/** Extensions that move a material onto the `physical` shading model. */
+const PHYSICAL_EXTENSIONS = [
+	'KHR_materials_clearcoat',
+	'KHR_materials_sheen',
+	'KHR_materials_ior',
+	'KHR_materials_transmission',
+	'KHR_materials_specular',
+	'KHR_materials_iridescence',
+	'KHR_materials_volume',
+	'KHR_materials_anisotropy',
+	'KHR_materials_dispersion',
+] as const;
 
 interface GLTFPrimitive {
 	readonly attributes: Record<string, number>;
@@ -169,6 +261,7 @@ interface GLTFPrimitive {
 	readonly material?: number;
 	readonly mode?: number;
 	readonly targets?: readonly Record<string, number>[];
+	readonly extensions?: { readonly KHR_draco_mesh_compression?: { readonly bufferView: number; readonly attributes: Record<string, number> } };
 }
 
 interface GLTFMesh {
@@ -187,6 +280,17 @@ interface GLTFNode {
 	readonly rotation?: [number, number, number, number];
 	readonly scale?: [number, number, number];
 	readonly matrix?: readonly number[];
+	readonly extensions?: { readonly KHR_lights_punctual?: { readonly light: number } };
+}
+
+/** `KHR_lights_punctual` light: intensity in lux (directional) or candela (point, spot), shining along local -Z. */
+interface GLTFLight {
+	readonly name?: string;
+	readonly type: 'directional' | 'point' | 'spot';
+	readonly color?: [number, number, number];
+	readonly intensity?: number;
+	readonly range?: number;
+	readonly spot?: { readonly innerConeAngle?: number; readonly outerConeAngle?: number };
 }
 
 interface GLTFSkin {
@@ -229,6 +333,28 @@ interface GLTFDocument {
 	readonly bufferViews?: readonly GLTFBufferView[];
 	readonly skins?: readonly GLTFSkin[];
 	readonly animations?: readonly GLTFAnimation[];
+	readonly extensionsUsed?: readonly string[];
+	readonly extensionsRequired?: readonly string[];
+	readonly extensions?: { readonly KHR_lights_punctual?: { readonly lights?: readonly GLTFLight[] } };
+}
+
+/**
+ * Maps a `KHR_lights_punctual` light to an ather3d light. The units already match: the renderer's
+ * lighting is physically based, so lux and candela are used as `intensity` as they are.
+ */
+function toLightAttachment(l: GLTFLight): LightAttachment | undefined {
+	const color: Vec3 = l.color ? [l.color[0], l.color[1], l.color[2]] : [1, 1, 1];
+	const intensity = l.intensity ?? 1;
+	const range = l.range !== undefined && l.range > 0 ? { range: l.range } : {};
+	const direction: Vec3 = [0, 0, -1];
+	if (l.type === 'directional') return { kind: 'directional-light', color, intensity, castShadow: false, direction };
+	if (l.type === 'point') return { kind: 'point-light', color, intensity, castShadow: false, decay: 2, ...range };
+	if (l.type === 'spot') {
+		const outer = Math.min(Math.max(l.spot?.outerConeAngle ?? Math.PI / 4, 1e-3), Math.PI / 2);
+		const inner = Math.min(Math.max(l.spot?.innerConeAngle ?? 0, 0), outer);
+		return { kind: 'spot-light', color, intensity, castShadow: false, direction, angle: outer, penumbra: 1 - inner / outer, decay: 2, ...range };
+	}
+	return undefined;
 }
 
 const TYPE_COMPONENTS: Record<GLTFAccessor['type'], number> = {
@@ -359,6 +485,183 @@ function readAccessorAsIndices(doc: GLTFDocument, buffers: readonly Uint8Array[]
 	const out = use32 ? new Uint32Array(acc.count) : new Uint16Array(acc.count);
 	readAccessorInto(doc, buffers, acc, out, false);
 	return out;
+}
+
+/**
+ * Reads every `JOINTS_n` / `WEIGHTS_n` pair into 4 or 8 bones per vertex. Sets past the first are
+ * kept only when some vertex gives them weight; past 8 bones, each vertex keeps its 8 strongest.
+ */
+function readSkinInfluences(
+	doc: GLTFDocument,
+	buffers: readonly Uint8Array[],
+	attributes: Record<string, number>,
+	vertCount: number,
+	onTrim: (bones: number) => void,
+): { joints: Uint16Array; weights: Float32Array } | undefined {
+	const sets: Array<{ j: Uint16Array; w: Float32Array }> = [];
+	for (let n = 0; attributes[`JOINTS_${n}`] !== undefined && attributes[`WEIGHTS_${n}`] !== undefined; n++) {
+		const w = readAccessorAsFloat32(doc, buffers, attributes[`WEIGHTS_${n}`]!, true);
+		if (n > 0 && !w.some((x) => x !== 0)) continue;
+		sets.push({ j: readAccessorAsUint16(doc, buffers, attributes[`JOINTS_${n}`]!), w });
+	}
+	if (sets.length === 0) return undefined;
+	if (sets.length === 1) return { joints: sets[0]!.j, weights: sets[0]!.w };
+	const total = sets.length * 4;
+	if (total > 8) onTrim(total);
+	const joints = new Uint16Array(vertCount * 8);
+	const weights = new Float32Array(vertCount * 8);
+	const cj = new Array<number>(total);
+	const cw = new Array<number>(total);
+	const order = new Array<number>(total);
+	for (let v = 0; v < vertCount; v++) {
+		for (let s = 0; s < sets.length; s++) {
+			for (let k = 0; k < 4; k++) {
+				cj[s * 4 + k] = sets[s]!.j[v * 4 + k] ?? 0;
+				cw[s * 4 + k] = sets[s]!.w[v * 4 + k] ?? 0;
+			}
+		}
+		for (let i = 0; i < total; i++) order[i] = i;
+		// Skinning divides by the weight sum, so dropping the weakest bones renormalizes the rest.
+		if (total > 8) order.sort((a, b) => cw[b]! - cw[a]!);
+		for (let i = 0; i < 8; i++) {
+			joints[v * 8 + i] = cj[order[i]!]!;
+			weights[v * 8 + i] = cw[order[i]!]!;
+		}
+	}
+	return { joints, weights };
+}
+
+/** Extensions the loader reads (Draco and KTX2 only with the app's decoder). */
+const SUPPORTED_EXTENSIONS = new Set([
+	'KHR_lights_punctual',
+	'KHR_materials_unlit',
+	'KHR_materials_emissive_strength',
+	...PHYSICAL_EXTENSIONS,
+	'KHR_texture_transform',
+	'KHR_mesh_quantization',
+	'EXT_meshopt_compression',
+	'KHR_meshopt_compression',
+]);
+
+/** Throws for a required extension the loader can't read; warns for an optional one it skips. */
+function checkExtensions(doc: GLTFDocument, options: LoadGLTFOptions, warn: (m: string) => void): void {
+	const supported = (name: string): boolean =>
+		SUPPORTED_EXTENSIONS.has(name) ||
+		(name === 'KHR_draco_mesh_compression' && options.decodeDraco !== undefined) ||
+		(name === 'KHR_texture_basisu' && options.transcodeBasis !== undefined);
+	const required = doc.extensionsRequired ?? [];
+	for (const name of required) {
+		if (supported(name)) continue;
+		if (name === 'KHR_draco_mesh_compression') throw new Error('ather3d/gltf: this file needs KHR_draco_mesh_compression; pass a Draco decoder as options.decodeDraco (see the README)');
+		if (name === 'KHR_texture_basisu') throw new Error('ather3d/gltf: this file needs KHR_texture_basisu; pass a Basis Universal transcoder as options.transcodeBasis (see the README)');
+		throw new Error(`ather3d/gltf: this file requires ${name}, which ather3d doesn't support`);
+	}
+	for (const name of doc.extensionsUsed ?? []) {
+		if (supported(name) || required.includes(name)) continue;
+		const fallback = name === 'KHR_draco_mesh_compression' ? '; using the uncompressed meshes' : name === 'KHR_texture_basisu' ? '; using the PNG/JPEG textures' : '';
+		warn(`${name} is not supported; ignoring it${fallback}`);
+	}
+}
+
+const ARRAY_COMPONENT: ReadonlyArray<readonly [DracoAttributeRequest['type'], number]> = [
+	['Int8Array', 5120],
+	['Uint8Array', 5121],
+	['Int16Array', 5122],
+	['Uint16Array', 5123],
+	['Uint32Array', 5125],
+	['Float32Array', 5126],
+];
+
+/**
+ * Returns `doc` and `buffers` with every `EXT_meshopt_compression` buffer view decoded and every
+ * Draco primitive's accessors pointed at its decoded data, so the rest of the loader reads plain data.
+ */
+async function decompress(
+	doc: GLTFDocument,
+	buffers: readonly Uint8Array[],
+	options: LoadGLTFOptions,
+): Promise<{ doc: GLTFDocument; buffers: readonly Uint8Array[] }> {
+	const views = [...(doc.bufferViews ?? [])];
+	const accessors = [...(doc.accessors ?? [])];
+	const out = [...buffers];
+	const add = (bytes: Uint8Array, byteStride?: number): number => {
+		out.push(bytes);
+		views.push({ buffer: out.length - 1, byteLength: bytes.byteLength, ...(byteStride !== undefined ? { byteStride } : {}) });
+		return views.length - 1;
+	};
+	if (views.some((v) => v.extensions?.EXT_meshopt_compression || v.extensions?.KHR_meshopt_compression)) {
+		const { decodeMeshopt } = await import('./meshopt.ts');
+		for (let i = 0; i < views.length; i++) {
+			const v = views[i]!;
+			const khr = v.extensions?.KHR_meshopt_compression;
+			const ext = v.extensions?.EXT_meshopt_compression;
+			if (khr && ext) {
+				throw new Error(`ather3d/gltf: bufferView ${i} cannot use both KHR_meshopt_compression and EXT_meshopt_compression`);
+			}
+			const m = khr ?? ext;
+			if (!m) continue;
+			const extName = khr ? 'KHR_meshopt_compression' : 'EXT_meshopt_compression';
+			const src = out[m.buffer];
+			if (!src) throw new Error(`ather3d/gltf: ${extName} buffer ${m.buffer} is missing`);
+			const at = m.byteOffset ?? 0;
+			const bytes = decodeMeshopt(src.subarray(at, at + m.byteLength), m.count, m.byteStride, m.mode, m.filter ?? 'NONE', extName);
+			out.push(bytes);
+			views[i] = { buffer: out.length - 1, byteLength: bytes.byteLength, ...(v.byteStride !== undefined ? { byteStride: v.byteStride } : {}) };
+		}
+	}
+	const decodeDraco = options.decodeDraco;
+	if (decodeDraco) {
+		for (const mesh of doc.meshes ?? []) {
+			for (const prim of mesh.primitives) {
+				const draco = prim.extensions?.KHR_draco_mesh_compression;
+				if (!draco) continue;
+				const view = views[draco.bufferView];
+				const src = view ? out[view.buffer] : undefined;
+				if (!view || !src) throw new Error(`ather3d/gltf: Draco bufferView ${draco.bufferView} is missing`);
+				const bytes = src.subarray(view.byteOffset ?? 0, (view.byteOffset ?? 0) + view.byteLength);
+				const request: Record<string, DracoAttributeRequest> = {};
+				for (const [name, id] of Object.entries(draco.attributes)) {
+					const acc = prim.attributes[name] !== undefined ? accessors[prim.attributes[name]!] : undefined;
+					if (!acc) continue;
+					const type = ARRAY_COMPONENT.find(([, c]) => c === acc.componentType)?.[0] ?? 'Float32Array';
+					request[name] = { id, type, itemSize: TYPE_COMPONENTS[acc.type] };
+				}
+				const decoded = await decodeDraco(bytes, request);
+				const replace = (index: number, array: ArrayBufferView & { length: number }, what: string): void => {
+					const acc = accessors[index];
+					if (!acc) return;
+					const componentType = ARRAY_COMPONENT.find(([t]) => t === array.constructor.name)?.[1];
+					if (componentType === undefined) throw new Error(`ather3d/gltf: decodeDraco returned an unsupported array for ${what}`);
+					if (array.length !== acc.count * TYPE_COMPONENTS[acc.type]) {
+						throw new Error(`ather3d/gltf: decodeDraco returned ${array.length} values for ${what}; the accessor expects ${acc.count * TYPE_COMPONENTS[acc.type]}`);
+					}
+					const raw = new Uint8Array(array.buffer, array.byteOffset, array.byteLength).slice();
+					const { sparse: _s, byteOffset: _o, ...rest } = acc;
+					accessors[index] = { ...rest, bufferView: add(raw), componentType, normalized: componentType !== 5126 && acc.normalized === true };
+				};
+				for (const name of Object.keys(request)) {
+					const array = decoded.attributes[name];
+					if (!array) throw new Error(`ather3d/gltf: decodeDraco returned no ${name} attribute`);
+					replace(prim.attributes[name]!, array, name);
+				}
+				if (prim.indices !== undefined) {
+					if (!decoded.indices) throw new Error('ather3d/gltf: decodeDraco returned no indices for an indexed primitive');
+					replace(prim.indices, decoded.indices, 'indices');
+				}
+			}
+		}
+	}
+	return { doc: { ...doc, bufferViews: views, accessors }, buffers: out };
+}
+
+/** The same texel bits read as sRGB or as linear: only 8-bit RGBA and compressed formats have both forms. */
+function colorSpaceFormat(format: TextureData['format'], srgb: boolean): TextureData['format'] {
+	if (format === 'rgba8unorm' || format === 'rgba8unorm-srgb') return srgb ? 'rgba8unorm-srgb' : 'rgba8unorm';
+	if (isCompressedFormat(format)) {
+		const base = format.replace(/-srgb$/, '') as CompressedTextureFormat;
+		return srgb ? (`${base}-srgb` as CompressedTextureFormat) : base;
+	}
+	return format;
 }
 
 function computeSmoothNormals(positions: Float32Array, indices: Uint16Array | Uint32Array): Float32Array {
@@ -518,7 +821,7 @@ export async function loadGLTF(
 	options: LoadGLTFOptions = {},
 ): Promise<LoadedGLTFScene> {
 	const signal = options.signal;
-	const doc = rawJson as unknown as GLTFDocument;
+	let doc = rawJson as unknown as GLTFDocument;
 	const castShadow = options.castShadow ?? true;
 	const receiveShadow = options.receiveShadow ?? true;
 
@@ -526,6 +829,12 @@ export async function loadGLTF(
 	const materials: ResourceHandle<MaterialData>[] = [];
 	const geometries: ResourceHandle<GeometryData>[] = [];
 	const root = new SceneNode({ name: 'gltf:root' });
+	const warnings: string[] = [];
+	const warn = (message: string): void => {
+		const text = `ather3d/gltf: ${message}`;
+		warnings.push(text);
+		(options.onWarning ?? console.warn)(text);
+	};
 
 	const cleanupPartial = (): void => {
 		root.dispose();
@@ -536,15 +845,47 @@ export async function loadGLTF(
 
 	try {
 		checkAborted(signal);
+		checkExtensions(doc, options, warn);
+		({ doc, buffers } = await decompress(doc, buffers, options));
+		checkAborted(signal);
 
-		// 1. Decode embedded textures. Base color is sRGB; metallic-roughness holds linear data
-		// (glTF 2.0 §3.9), so a texture is uploaded once per color space its materials need.
+		// 1. Decode embedded textures. Base color, emissive, sheen color and specular color are sRGB;
+		// metallic-roughness, normal, occlusion and single-channel/vector extension maps hold linear
+		// data (glTF 2.0 §3.9). Alpha-only maps (sheenRoughness, specular strength) can share an sRGB
+		// upload when packed into the same texture, because hardware sRGB leaves alpha linear.
 		const srgbTextures = new Set<number>();
 		const linearTextures = new Set<number>();
+		const alphaTextures = new Set<number>();
 		for (const m of doc.materials ?? []) {
 			const p = m.pbrMetallicRoughness;
+			const ext = m.extensions;
 			if (p?.baseColorTexture !== undefined) srgbTextures.add(p.baseColorTexture.index);
 			if (p?.metallicRoughnessTexture !== undefined) linearTextures.add(p.metallicRoughnessTexture.index);
+			if (m.normalTexture !== undefined) linearTextures.add(m.normalTexture.index);
+			if (m.occlusionTexture !== undefined) linearTextures.add(m.occlusionTexture.index);
+			if (m.emissiveTexture !== undefined) srgbTextures.add(m.emissiveTexture.index);
+			const cc = ext?.KHR_materials_clearcoat;
+			if (cc?.clearcoatTexture !== undefined) linearTextures.add(cc.clearcoatTexture.index);
+			if (cc?.clearcoatRoughnessTexture !== undefined) linearTextures.add(cc.clearcoatRoughnessTexture.index);
+			if (cc?.clearcoatNormalTexture !== undefined) linearTextures.add(cc.clearcoatNormalTexture.index);
+			const sh = ext?.KHR_materials_sheen;
+			if (sh?.sheenColorTexture !== undefined) srgbTextures.add(sh.sheenColorTexture.index);
+			if (sh?.sheenRoughnessTexture !== undefined) alphaTextures.add(sh.sheenRoughnessTexture.index);
+			const tr = ext?.KHR_materials_transmission;
+			if (tr?.transmissionTexture !== undefined) linearTextures.add(tr.transmissionTexture.index);
+			const sp = ext?.KHR_materials_specular;
+			if (sp?.specularTexture !== undefined) alphaTextures.add(sp.specularTexture.index);
+			if (sp?.specularColorTexture !== undefined) srgbTextures.add(sp.specularColorTexture.index);
+			const ir = ext?.KHR_materials_iridescence;
+			if (ir?.iridescenceTexture !== undefined) linearTextures.add(ir.iridescenceTexture.index);
+			if (ir?.iridescenceThicknessTexture !== undefined) linearTextures.add(ir.iridescenceThicknessTexture.index);
+			const vol = ext?.KHR_materials_volume;
+			if (vol?.thicknessTexture !== undefined) linearTextures.add(vol.thicknessTexture.index);
+			const an = ext?.KHR_materials_anisotropy;
+			if (an?.anisotropyTexture !== undefined) linearTextures.add(an.anisotropyTexture.index);
+		}
+		for (const idx of alphaTextures) {
+			if (!srgbTextures.has(idx)) linearTextures.add(idx);
 		}
 		const srgbTextureByIndex = new Map<number, ResourceHandle<TextureData>>();
 		const linearTextureByIndex = new Map<number, ResourceHandle<TextureData>>();
@@ -552,8 +893,14 @@ export async function loadGLTF(
 		for (let i = 0; i < gltfTextures.length; i++) {
 			checkAborted(signal);
 			const texDef = gltfTextures[i]!;
-			if (texDef.source === undefined) continue;
-			const imgDef = doc.images?.[texDef.source];
+			const basisSource = texDef.extensions?.KHR_texture_basisu?.source;
+			const transcode = basisSource !== undefined ? options.transcodeBasis : undefined;
+			const source = transcode ? basisSource : texDef.source;
+			if (source === undefined) {
+				if (basisSource !== undefined) warn(`texture ${i} is KTX2 only and no options.transcodeBasis was given; skipping it`);
+				continue;
+			}
+			const imgDef = doc.images?.[source];
 			if (!imgDef) continue;
 
 			let bytes: Uint8Array;
@@ -584,8 +931,23 @@ export async function loadGLTF(
 				continue;
 			}
 			checkAborted(signal);
-			const decode = options.decodeImage ?? defaultDecodeImage;
-			const decoded = await decode(bytes, mime);
+			let decoded: TextureData;
+			if (transcode) {
+				const { readKTX2 } = await import('./ktx2.ts');
+				const info = readKTX2(bytes);
+				const supported = renderer.backend.compressedTextureFormats;
+				// Unorm forms only (the loader picks sRGB or linear per use), best quality first.
+				const formats = (['bc7-rgba-unorm', 'astc-4x4-unorm', 'etc2-rgba8unorm'] as const).filter((f) => supported.has(f));
+				decoded = await transcode(bytes, info, formats);
+				if (isCompressedFormat(decoded.format)) {
+					if (!supported.has(decoded.format)) throw new Error(`ather3d/gltf: transcodeBasis returned ${decoded.format}, which this device can't sample`);
+					if (decoded.width % 4 !== 0 || decoded.height % 4 !== 0) throw new Error(`ather3d/gltf: compressed texture ${i} is ${decoded.width}x${decoded.height}; compressed sizes must be multiples of 4`);
+					decoded = { ...decoded, generateMipmaps: false };
+				}
+			} else {
+				const decode = options.decodeImage ?? defaultDecodeImage;
+				decoded = await decode(bytes, mime);
+			}
 			checkAborted(signal);
 
 			const sampler = texDef.sampler !== undefined ? doc.samplers?.[texDef.sampler] : undefined;
@@ -596,36 +958,60 @@ export async function loadGLTF(
 				wrapS: sampler ? mapWrap(sampler.wrapS) : (decoded.wrapS ?? 'repeat'),
 				wrapT: sampler ? mapWrap(sampler.wrapT) : (decoded.wrapT ?? 'repeat'),
 			};
-			const is8Bit = texData.format === 'rgba8unorm' || texData.format === 'rgba8unorm-srgb';
 			const wantsLinear = linearTextures.has(i);
 			const wantsSrgb = srgbTextures.has(i) || !wantsLinear;
 			if (wantsSrgb) {
-				const srgbData: TextureData = is8Bit ? { ...texData, format: 'rgba8unorm-srgb' } : texData;
+				const srgbData: TextureData = { ...texData, format: colorSpaceFormat(texData.format, true) };
 				const handle = uploadTexture(scene, renderer, `gltf:tex:${i}`, srgbData);
 				textures.push(handle);
 				srgbTextureByIndex.set(i, handle);
 			}
 			if (wantsLinear) {
-				const linearData: TextureData = is8Bit ? { ...texData, format: 'rgba8unorm' } : texData;
+				const linearData: TextureData = { ...texData, format: colorSpaceFormat(texData.format, false) };
 				const handle = uploadTexture(scene, renderer, wantsSrgb ? `gltf:tex:${i}:linear` : `gltf:tex:${i}`, linearData);
 				textures.push(handle);
 				linearTextureByIndex.set(i, handle);
 			}
 		}
 
-		// 2. Register PBR materials
+		// 2. Register PBR and Physical materials
 		const materialByIndex = new Map<number, ResourceHandle<MaterialData>>();
 		const gltfMaterials = doc.materials ?? [];
 		for (let i = 0; i < gltfMaterials.length; i++) {
 			checkAborted(signal);
 			const mDef = gltfMaterials[i]!;
+			const matName = mDef.name ?? `${i}`;
 			const pbr = mDef.pbrMetallicRoughness;
-			const baseTex = pbr?.baseColorTexture !== undefined ? srgbTextureByIndex.get(pbr.baseColorTexture.index) : undefined;
-			const mrTex = pbr?.metallicRoughnessTexture !== undefined ? linearTextureByIndex.get(pbr.metallicRoughnessTexture.index) : undefined;
+			const textureTransforms: Partial<Record<MaterialTextureSlot, TextureTransform>> = {};
+			const resolveTex = (
+				info: GLTFTextureInfo | undefined,
+				slot: MaterialTextureSlot,
+				space: GLTFTextureColorSpace,
+			): ResourceHandle<TextureData> | undefined => {
+				if (!info) return undefined;
+				const handle =
+					space === 'srgb'
+						? srgbTextureByIndex.get(info.index)
+						: space === 'linear'
+							? linearTextureByIndex.get(info.index)
+							: (linearTextureByIndex.get(info.index) ?? srgbTextureByIndex.get(info.index));
+				const xf = extractTextureTransform(info, matName, slot, warn);
+				if (xf) textureTransforms[slot] = xf;
+				return handle;
+			};
+
+			const baseTex = resolveTex(pbr?.baseColorTexture, 'baseColor', 'srgb');
+			const mrTex = resolveTex(pbr?.metallicRoughnessTexture, 'mr', 'linear');
+			const normalTex = resolveTex(mDef.normalTexture, 'normal', 'linear');
+			const occTex = resolveTex(mDef.occlusionTexture, 'occlusion', 'linear');
+			const emissiveTex = resolveTex(mDef.emissiveTexture, 'emissive', 'srgb');
 			const alphaMode =
 				mDef.alphaMode === 'MASK' ? 'mask' :
 				mDef.alphaMode === 'BLEND' ? 'blend' : 'opaque';
-			const matData: MaterialData = {
+			const ext = mDef.extensions ?? {};
+			const emissiveStrength = ext.KHR_materials_emissive_strength?.emissiveStrength ?? 1;
+			const emissiveFactor = mDef.emissiveFactor?.map((c) => c * emissiveStrength) as RGB | undefined;
+			const base: MaterialData = {
 				baseColor: pbr?.baseColorFactor ? [...pbr.baseColorFactor] : [1, 1, 1, 1],
 				metallic: pbr?.metallicFactor ?? 1.0,
 				roughness: pbr?.roughnessFactor ?? 1.0,
@@ -633,10 +1019,30 @@ export async function loadGLTF(
 				doubleSided: mDef.doubleSided === true,
 				alphaMode,
 				...(mDef.alphaCutoff !== undefined ? { alphaCutoff: mDef.alphaCutoff } : {}),
-				...(mDef.emissiveFactor !== undefined ? { emissiveFactor: [...mDef.emissiveFactor] } : {}),
+				...(emissiveFactor !== undefined ? { emissiveFactor } : {}),
 				...(baseTex !== undefined ? { baseColorTexture: baseTex } : {}),
 				...(mrTex !== undefined ? { metallicRoughnessTexture: mrTex } : {}),
+				...(normalTex !== undefined
+					? {
+							normalTexture: normalTex,
+							...(mDef.normalTexture?.scale !== undefined ? { normalScale: mDef.normalTexture.scale } : {}),
+						}
+					: {}),
+				...(occTex !== undefined
+					? {
+							occlusionTexture: occTex,
+							...(mDef.occlusionTexture?.strength !== undefined ? { occlusionStrength: mDef.occlusionTexture.strength } : {}),
+						}
+					: {}),
+				...(emissiveTex !== undefined ? { emissiveTexture: emissiveTex } : {}),
 			};
+			let matData = base;
+			if (ext.KHR_materials_unlit || PHYSICAL_EXTENSIONS.some((name) => ext[name] !== undefined)) {
+				matData = extensionMaterial(base, ext, castShadow, resolveTex);
+			}
+			if (Object.keys(textureTransforms).length > 0) {
+				matData = { ...matData, textureTransforms };
+			}
 			const handle = registerMaterial(scene, mDef.name ?? `gltf:mat:${i}`, matData);
 			materials.push(handle);
 			materialByIndex.set(i, handle);
@@ -689,14 +1095,15 @@ export async function loadGLTF(
 					prim.attributes['TEXCOORD_0'] !== undefined
 						? readAccessorAsFloat32(doc, buffers, prim.attributes['TEXCOORD_0']!)
 						: undefined;
-				const joints =
-					prim.attributes['JOINTS_0'] !== undefined
-						? readAccessorAsUint16(doc, buffers, prim.attributes['JOINTS_0']!)
-						: undefined;
-				const weights =
-					prim.attributes['WEIGHTS_0'] !== undefined
-						? readAccessorAsFloat32(doc, buffers, prim.attributes['WEIGHTS_0']!, true)
-						: undefined;
+				const [uvs1, uvs2, uvs3] = [1, 2, 3].map((k) => {
+					const acc = prim.attributes[`TEXCOORD_${k}`];
+					return acc !== undefined ? readAccessorAsFloat32(doc, buffers, acc) : undefined;
+				});
+				const influences = readSkinInfluences(doc, buffers, prim.attributes, vertCount, (n) =>
+					warn(`mesh "${meshDef.name ?? mi}" uses ${n} bones per vertex; keeping the 8 strongest for each vertex`),
+				);
+				const joints = influences?.joints;
+				const weights = influences?.weights;
 				let morphTargets: MorphTarget[] | undefined;
 				if (prim.targets && prim.targets.length > 0) {
 					morphTargets = prim.targets.map((t) => ({
@@ -709,6 +1116,9 @@ export async function loadGLTF(
 					positions,
 					normals,
 					...(uvs !== undefined ? { uvs } : {}),
+					...(uvs1 !== undefined ? { uvs1 } : {}),
+					...(uvs2 !== undefined ? { uvs2 } : {}),
+					...(uvs3 !== undefined ? { uvs3 } : {}),
 					indices,
 					bounds: computeAABBFromPositions(positions),
 					...(joints !== undefined ? { joints } : {}),
@@ -771,7 +1181,8 @@ export async function loadGLTF(
 			});
 		}
 
-		// Wire node children, meshes, skins, and initial morph weights
+		// Wire node children, meshes, skins, initial morph weights and lights
+		const lights: SceneNode[] = [];
 		for (let ni = 0; ni < gltfNodes.length; ni++) {
 			const nDef = gltfNodes[ni]!;
 			const node = nodeByIndex.get(ni)!;
@@ -820,6 +1231,22 @@ export async function loadGLTF(
 					}
 				}
 			}
+			const lightRef = nDef.extensions?.KHR_lights_punctual;
+			if (lightRef !== undefined && options.lights !== false) {
+				const lDef = doc.extensions?.KHR_lights_punctual?.lights?.[lightRef.light];
+				const attachment = lDef ? toLightAttachment(lDef) : undefined;
+				if (!attachment) {
+					warn(`node "${node.name}" references light ${lightRef.light}, which is missing or of an unknown type`);
+				} else if (!node.attachment) {
+					node.attach(attachment);
+					lights.push(node);
+				} else {
+					// A node holds one attachment, so a light on a mesh node gets a child at the same place.
+					const child = new SceneNode({ name: `${node.name}:${lDef!.name ?? 'light'}`, attachment });
+					node.add(child);
+					lights.push(child);
+				}
+			}
 			if (nDef.children) {
 				for (let ci = 0; ci < nDef.children.length; ci++) {
 					const child = nodeByIndex.get(nDef.children[ci]!);
@@ -830,18 +1257,18 @@ export async function loadGLTF(
 
 		// 6. Build animation clips
 		const animations: AnimationClip[] = [];
-		const VALID_PATHS = new Set<TrackPath>(['translation', 'rotation', 'scale', 'weights']);
+		const VALID_PATHS = new Set<NodeTrackPath>(['translation', 'rotation', 'scale', 'weights']);
 		for (let ai = 0; ai < (doc.animations ?? []).length; ai++) {
 			const aDef = doc.animations![ai]!;
 			const tracks: KeyframeTrack[] = [];
 			let duration = 0;
 			for (const ch of aDef.channels) {
 				if (ch.target.node === undefined) continue;
-				if (!VALID_PATHS.has(ch.target.path as TrackPath)) continue;
+				if (!VALID_PATHS.has(ch.target.path as NodeTrackPath)) continue;
 				const target = nodeByIndex.get(ch.target.node);
 				const sampler = aDef.samplers[ch.sampler];
 				if (!target || !sampler) continue;
-				const path = ch.target.path as TrackPath;
+				const path = ch.target.path as NodeTrackPath;
 				const times = readAccessorAsFloat32(doc, buffers, sampler.input);
 				const values = readAccessorAsFloat32(doc, buffers, sampler.output, path === 'rotation' || path === 'weights');
 				const interpolation: InterpolationMode = sampler.interpolation ?? 'LINEAR';
@@ -877,6 +1304,8 @@ export async function loadGLTF(
 			textures,
 			skins,
 			animations,
+			warnings,
+			lights,
 			dispose,
 			[DISPOSE_SYMBOL](): void {
 				dispose();

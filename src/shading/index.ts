@@ -1,7 +1,9 @@
+import type { MaterialData } from '../core/index.ts';
+
 export type ShaderDataType = 'f32' | 'i32' | 'u32' | 'bool' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f';
 export type VectorDataType = 'vec2f' | 'vec3f' | 'vec4f';
 
-export type ShadingModel = 'unlit' | 'lambert' | 'phong' | 'toon' | 'pbr' | 'physical' | 'custom';
+export type ShadingModel = 'unlit' | 'lambert' | 'phong' | 'toon' | 'matcap' | 'pbr' | 'physical' | 'custom';
 
 export type BuiltinInputName =
 	| 'uv'
@@ -187,6 +189,87 @@ export function vec4FromVec3(rgb: ShaderNode<'vec3f'>, a: ShaderNode<'f32'>): Sh
 
 // ---- Material Graph Contracts & Tree-Shakeable Builders ----
 
+export type MaterialTextureSlot =
+	| 'baseColor'
+	| 'mr'
+	| 'normal'
+	| 'occlusion'
+	| 'emissive'
+	| 'clearcoat'
+	| 'clearcoatRoughness'
+	| 'clearcoatNormal'
+	| 'sheenColor'
+	| 'sheenRoughness'
+	| 'transmission'
+	| 'specular'
+	| 'specularColor'
+	| 'iridescence'
+	| 'iridescenceThickness'
+	| 'thickness'
+	| 'anisotropy'
+	| 'alpha'
+	| 'lightMap'
+	| 'bump'
+	| 'displacement'
+	| 'roughness'
+	| 'metalness'
+	| 'envMap'
+	| 'gradient'
+	| 'matcap';
+
+export interface MaterialTextureSlotMeta {
+	/** Canonical slot index: WGSL texture `@binding(1 + index * 2)` and sampler `@binding(2 + index * 2)`. */
+	readonly index: number;
+	/**
+	 * Slot name. The WGSL texture is `${slot}Tex`, the GLSL sampler `u_${slot}Tex` and the
+	 * `MaterialData` field `${slot}Texture` (`mr` reads `metallicRoughnessTexture`).
+	 */
+	readonly slot: MaterialTextureSlot;
+	/** Texture bound when the slot is empty: a flat normal for normal maps, white otherwise. */
+	readonly fallback?: 'normal';
+}
+
+/** The 12 shared texture slots built-in shading models may sample. Models list extra slots in `ShadingModelDef.textures`. */
+export const MATERIAL_TEXTURE_SLOTS: readonly MaterialTextureSlotMeta[] = [
+	{ index: 0, slot: 'baseColor' },
+	{ index: 1, slot: 'mr' },
+	{ index: 2, slot: 'normal', fallback: 'normal' },
+	{ index: 3, slot: 'occlusion' },
+	{ index: 4, slot: 'emissive' },
+	{ index: 17, slot: 'alpha' },
+	{ index: 18, slot: 'lightMap' },
+	{ index: 19, slot: 'bump' },
+	{ index: 20, slot: 'displacement' },
+	{ index: 21, slot: 'roughness' },
+	{ index: 22, slot: 'metalness' },
+	{ index: 23, slot: 'envMap' },
+];
+
+/** Number of canonical texture slot indices (`0..25`) across all shading models. */
+export const MATERIAL_TEXTURE_SLOT_COUNT = 26;
+
+/** The texture slots a shading model may sample, in index order. */
+export function textureSlotsOf(def: ShadingModelDef): readonly MaterialTextureSlotMeta[] {
+	return def.textures ?? MATERIAL_TEXTURE_SLOTS;
+}
+
+/** The `MaterialData` field holding a slot's texture. */
+export function materialTextureKey(slot: MaterialTextureSlot): string {
+	return slot === 'mr' ? 'metallicRoughnessTexture' : `${slot}Texture`;
+}
+
+export interface MaterialTextureBinding {
+	readonly slot: MaterialTextureSlot;
+	/** Reuse another active slot's bound GPU texture (for example packed ORM, clearcoat R+G, sheen RGB+A, specular RGB+A, iridescence R+G). */
+	readonly sampleFrom?: MaterialTextureSlot;
+	/** UV attribute set (`0` to `3` for `TEXCOORD_0` to `TEXCOORD_3`, default `0`). */
+	readonly uvSet?: 0 | 1 | 2 | 3;
+	/** Index into `u_uvTransforms` (`0 .. uvTransformCount - 1`), or `undefined` for identity UV. */
+	readonly uvTransform?: number;
+	/** `envMap` only: the texture is a cube (`texture_cube` / `samplerCube`), sampled by direction. */
+	readonly cube?: boolean;
+}
+
 export interface MaterialGraph {
 	readonly label: string;
 	readonly shadingModel?: ShadingModel;
@@ -196,9 +279,27 @@ export interface MaterialGraph {
 	readonly receiveShadows: boolean;
 	readonly hasBaseColorTexture?: boolean;
 	readonly hasMetallicRoughnessTexture?: boolean;
+	readonly hasNormalTexture?: boolean;
+	readonly hasOcclusionTexture?: boolean;
+	readonly hasEmissiveTexture?: boolean;
+	/** Active texture bindings (including physical extension maps, shared packed textures, `TEXCOORD_1`, and `KHR_texture_transform` indices). */
+	readonly textures?: readonly MaterialTextureBinding[];
+	/** Number of `KHR_texture_transform` matrices uploaded in `u_uvTransforms` (2 `vec4f`s each). */
+	readonly uvTransformCount?: number;
 	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
 	readonly emissiveFactor?: readonly [number, number, number];
 	readonly customColor?: ShaderNode<'vec4f'>;
+	/** The normal map holds object-space normals (Three.js `ObjectSpaceNormalMap`) instead of tangent-space ones. */
+	readonly objectSpaceNormals?: boolean;
+	/**
+	 * Unlit, Lambert and Phong: blend the environment map into the shaded color the way Three.js's `combine` does
+	 * (with `u_reflectivity` and the specular map's red channel), instead of lighting with it.
+	 */
+	readonly envCombine?: 'multiply' | 'mix' | 'add';
+	/** With `envCombine`: look the environment up along the refracted view ray (`u_refractionRatio`), not the reflected one. */
+	readonly envRefraction?: boolean;
+	/** Both faces are drawn: back faces flip their normal (and normal, bump and clearcoat maps), as glTF and Three.js do. */
+	readonly doubleSided?: boolean;
 }
 
 export interface MaterialGraphBaseOptions {
@@ -206,6 +307,11 @@ export interface MaterialGraphBaseOptions {
 	readonly baseColor?: readonly [number, number, number, number];
 	readonly receiveShadows?: boolean;
 	readonly hasBaseColorTexture?: boolean;
+	readonly hasNormalTexture?: boolean;
+	readonly hasOcclusionTexture?: boolean;
+	readonly hasEmissiveTexture?: boolean;
+	readonly textures?: readonly MaterialTextureBinding[];
+	readonly uvTransformCount?: number;
 	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
 	readonly emissiveFactor?: readonly [number, number, number];
 }
@@ -226,6 +332,11 @@ function buildGraph(shadingModel: ShadingModel, defaultLabel: string, options: S
 		receiveShadows: options.receiveShadows ?? (shadingModel !== 'unlit'),
 		...(options.hasBaseColorTexture !== undefined ? { hasBaseColorTexture: options.hasBaseColorTexture } : {}),
 		...(options.hasMetallicRoughnessTexture !== undefined ? { hasMetallicRoughnessTexture: options.hasMetallicRoughnessTexture } : {}),
+		...(options.hasNormalTexture !== undefined ? { hasNormalTexture: options.hasNormalTexture } : {}),
+		...(options.hasOcclusionTexture !== undefined ? { hasOcclusionTexture: options.hasOcclusionTexture } : {}),
+		...(options.hasEmissiveTexture !== undefined ? { hasEmissiveTexture: options.hasEmissiveTexture } : {}),
+		...(options.textures !== undefined ? { textures: options.textures } : {}),
+		...(options.uvTransformCount !== undefined ? { uvTransformCount: options.uvTransformCount } : {}),
 		...(options.alphaMode !== undefined ? { alphaMode: options.alphaMode } : {}),
 		...(options.emissiveFactor !== undefined ? { emissiveFactor: options.emissiveFactor } : {}),
 		...(options.customColor !== undefined ? { customColor: options.customColor } : {}),
@@ -252,6 +363,11 @@ export function createToonMaterial(options: MaterialGraphBaseOptions = {}): Mate
 	return buildGraph('toon', 'Toon', options);
 }
 
+export function createMatcapMaterial(options: MaterialGraphBaseOptions = {}): MaterialGraph {
+	useShadingModel(matcapShading);
+	return buildGraph('matcap', 'Matcap', { ...options, receiveShadows: false });
+}
+
 export function createStandardPBRMaterial(options: StandardPBROptions = {}): MaterialGraph {
 	return buildGraph('pbr', 'StandardPBR', options);
 }
@@ -271,9 +387,12 @@ export function createCustomMaterial(
 
 // ---- AST Expression Emitter (WGSL & GLSL 300 es) ----
 
+/** Base float count of `MaterialUniforms` without UV transforms (54 floats, padded to 56 = 224 bytes). */
+export const MATERIAL_UNIFORM_FLOATS = 56;
+
 /**
  * Every uniform a material graph may reference, with its type. They make up the fixed
- * 128-byte `MaterialUniforms` block the renderer uploads for each draw. A graph that
+ * 224-byte base `MaterialUniforms` block the renderer uploads for each draw. A graph that
  * references any other name is rejected at compile time, because nothing would upload it.
  * Pass per-material values to custom shaders through `customParams()` (`u_custom0`).
  */
@@ -296,7 +415,28 @@ export const MATERIAL_UNIFORMS: ReadonlyMap<string, ShaderDataType> = new Map<st
 	['u_toonSteps', 'f32'],
 	['u_rimStrength', 'f32'],
 	['u_iridescenceIOR', 'f32'],
+	['u_normalScale', 'f32'],
 	['u_custom0', 'vec4f'],
+	['u_occlusionStrength', 'f32'],
+	['u_normalSignY', 'f32'],
+	['u_clearcoatNormalScale', 'f32'],
+	['u_specularFactor', 'f32'],
+	['u_attenuationColor', 'vec3f'],
+	['u_invAttenuationDist', 'f32'],
+	['u_thickness', 'f32'],
+	['u_dispersion', 'f32'],
+	['u_anisotropy', 'f32'],
+	['u_anisotropyRotation', 'f32'],
+	['u_iridescenceThicknessMin', 'f32'],
+	['u_iridescenceThicknessMax', 'f32'],
+	['u_lightMapIntensity', 'f32'],
+	['u_bumpScale', 'f32'],
+	['u_displacementScale', 'f32'],
+	['u_displacementBias', 'f32'],
+	['u_envMapIntensity', 'f32'],
+	['u_envMapRotation', 'f32'],
+	['u_reflectivity', 'f32'],
+	['u_refractionRatio', 'f32'],
 ]);
 
 function emitInput(name: BuiltinInputName, target: 'wgsl' | 'glsl'): string {
@@ -466,17 +606,24 @@ export const FRAME_LAYOUT = {
 	shadowLight: 43,
 	groundColor: 44,
 	shadowFilter: 47,
-	/** `[1 / atlasWidth, 1 / atlasHeight, shadowTileCount, 0]` */
+	/**
+	 * `[1 / atlasWidth, 1 / atlasHeight, shadowTileCount, w]`. `w` is 0, except with VSM: light bleeding
+	 * reduction in the main pass, the tile's 1 / far in the moment pass, 0 or 1 (blur direction) in the blur passes.
+	 */
 	shadowParams: 48,
 	lights: 52,
 	/** Per-tile light view-projection matrices (`MAX_SHADOW_TILES` × `mat4x4f`). */
 	shadowMatrices: 52 + MAX_LIGHTS * 16,
 	/** Per-tile atlas UV rects `[uOffset, vOffset, uScale, vScale]`. */
 	shadowRects: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 16,
-	/** Per-tile shadow params `[bias, normalBias, perspective (0 | 1), intensity]`. */
+	/** Per-tile shadow params `[bias (VSM: blur radius in texels), normalBias, 1 / far (0 when orthographic), intensity]`. */
 	shadowMeta: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 20,
-	/** Total floats (372 floats = 1488 bytes). */
-	size: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** The camera's unit right vector (world space, `w` = 0). Last in the block, so shaders written before it still match. */
+	cameraRight: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** The camera's unit up vector (world space, `w` = 0). */
+	cameraUp: 56 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** Total floats (380 floats = 1520 bytes). */
+	size: 60 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
 } as const;
 
 const FRAME_WGSL = `struct FrameUniforms {
@@ -495,6 +642,8 @@ const FRAME_WGSL = `struct FrameUniforms {
   shadowMatrices: array<mat4x4f, ${MAX_SHADOW_TILES}>,
   shadowRects: array<vec4f, ${MAX_SHADOW_TILES}>,
   shadowMeta: array<vec4f, ${MAX_SHADOW_TILES}>,
+  cameraRight: vec4f,
+  cameraUp: vec4f,
 }`;
 
 const LIGHT_HELPERS_WGSL = `// xyz: unit vector toward the light; w: distance falloff × spot cone.
@@ -524,12 +673,21 @@ fn primaryLightDir(p: vec3f) -> vec3f {
   return lightSample(0u, p).xyz;
 }`;
 
-const SHADOW_HELPER_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 {
+/**
+ * Shared start of `shadowFactor`: offsets the point along the normal, then picks the light's atlas tile
+ * (for point lights, the cube face that offset point falls in) and its UV. A point light's 6 tiles share
+ * one normal bias and far plane, so the offset is computed from its first tile.
+ */
+const SHADOW_HEAD_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 {
   let lc = frame.lights[li * 4u + 3u];
   if (lc.z < 0.0) { return 1.0; }
   var ti = u32(lc.z);
+  let firstMeta = frame.shadowMeta[ti];
+  var offset = firstMeta.y;
+  if (firstMeta.z > 0.0) { offset = offset * length(frame.lights[li * 4u].xyz - p); }
+  let q = p + N * offset;
   if (lc.w > 1.5) {
-    let d = p - frame.lights[li * 4u].xyz;
+    let d = q - frame.lights[li * 4u].xyz;
     let ad = abs(d);
     var face = 0u;
     if (ad.x >= ad.y && ad.x >= ad.z) {
@@ -542,9 +700,7 @@ const SHADOW_HELPER_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 
     ti = ti + face;
   }
   let tileMeta = frame.shadowMeta[ti];
-  var offset = tileMeta.y;
-  if (tileMeta.z > 0.5) { offset = offset * length(frame.lights[li * 4u].xyz - p); }
-  let lp = frame.shadowMatrices[ti] * vec4f(p + N * offset, 1.0);
+  let lp = frame.shadowMatrices[ti] * vec4f(q, 1.0);
   if (lp.w <= 0.0) { return 1.0; }
   let ndc = lp.xyz / lp.w;
   let local = vec3f(ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5, 0.5), ndc.z);
@@ -554,7 +710,9 @@ const SHADOW_HELPER_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 
   let uvMin = rect.xy + texel * 0.5;
   let uvMax = rect.xy + rect.zw - texel * 0.5;
   let baseUV = rect.xy + local.xy * rect.zw;
-  let dref = local.z - tileMeta.x;
+`;
+
+const SHADOW_HELPER_WGSL = `${SHADOW_HEAD_WGSL}  let dref = local.z - tileMeta.x;
   let r = select(select(2, 1, frame.shadowFilter < 1.5), 0, frame.shadowFilter < 0.5);
   var sum = 0.0;
   var n = 0.0;
@@ -581,7 +739,9 @@ uniform vec4 u_shadowParams;
 uniform vec4 u_lights[${MAX_LIGHTS * 4}];
 uniform mat4 u_shadowMatrices[${MAX_SHADOW_TILES}];
 uniform vec4 u_shadowRects[${MAX_SHADOW_TILES}];
-uniform vec4 u_shadowMeta[${MAX_SHADOW_TILES}];`;
+uniform vec4 u_shadowMeta[${MAX_SHADOW_TILES}];
+uniform vec4 u_cameraRight;
+uniform vec4 u_cameraUp;`;
 
 const LIGHT_HELPERS_GLSL = `vec4 lightSample(int i, vec3 p) {
   vec4 a = u_lights[i * 4];
@@ -608,12 +768,16 @@ vec3 primaryLightDir(vec3 p) {
   return u_lightCount < 0.5 ? vec3(0.0, 1.0, 0.0) : lightSample(0, p).xyz;
 }`;
 
-const SHADOW_HELPER_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
+const SHADOW_HEAD_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
   vec4 lc = u_lights[li * 4 + 3];
   if (lc.z < 0.0) return 1.0;
   int ti = int(lc.z);
+  vec4 firstMeta = u_shadowMeta[ti];
+  float offset = firstMeta.y;
+  if (firstMeta.z > 0.0) offset *= length(u_lights[li * 4].xyz - p);
+  vec3 q = p + N * offset;
   if (lc.w > 1.5) {
-    vec3 d = p - u_lights[li * 4].xyz;
+    vec3 d = q - u_lights[li * 4].xyz;
     vec3 ad = abs(d);
     int face = 0;
     if (ad.x >= ad.y && ad.x >= ad.z) {
@@ -626,9 +790,7 @@ const SHADOW_HELPER_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
     ti += face;
   }
   vec4 tileMeta = u_shadowMeta[ti];
-  float offset = tileMeta.y;
-  if (tileMeta.z > 0.5) offset *= length(u_lights[li * 4].xyz - p);
-  vec4 lp = u_shadowMatrices[ti] * vec4(p + N * offset, 1.0);
+  vec4 lp = u_shadowMatrices[ti] * vec4(q, 1.0);
   if (lp.w <= 0.0) return 1.0;
   vec3 local = lp.xyz / lp.w * 0.5 + 0.5;
   if (any(lessThan(local, vec3(0.0))) || any(greaterThan(local, vec3(1.0)))) return 1.0;
@@ -637,7 +799,9 @@ const SHADOW_HELPER_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
   vec2 uvMin = rect.xy + texel * 0.5;
   vec2 uvMax = rect.xy + rect.zw - texel * 0.5;
   vec2 baseUV = rect.xy + local.xy * rect.zw;
-  float dref = local.z - tileMeta.x;
+`;
+
+const SHADOW_HELPER_GLSL = `${SHADOW_HEAD_GLSL}  float dref = local.z - tileMeta.x;
   int r = u_shadowFilter < 0.5 ? 0 : (u_shadowFilter < 1.5 ? 1 : 2);
   float sum = 0.0;
   float n = 0.0;
@@ -652,6 +816,276 @@ const SHADOW_HELPER_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
   return mix(1.0 - tileMeta.w, 1.0, sum / n);
 }`;
 
+/** WGSL and GLSL 300 es sources of one shader program, as `GraphicsBackend.createShader` takes them. */
+export interface ShaderSources {
+	readonly wgsl: string;
+	readonly glslVertex: string;
+	readonly glslFragment: string;
+}
+
+/** Variance shadow map shaders, from `createVSMShaders` (the renderer's `useVSMShadows` registers them). */
+export interface VSMShaders {
+	/** Main-pass `shadowFactor` and its moment-atlas bindings (WGSL). */
+	readonly wgsl: string;
+	/** Main-pass `shadowFactor` and its moment-atlas sampler (GLSL 300 es). */
+	readonly glsl: string;
+	/** Moment pass: writes depth and depth² of every shadow caster into the moment atlas. */
+	readonly depth: ShaderSources;
+	/** One direction of the separable blur over the moment atlas, kept inside each tile. */
+	readonly blur: ShaderSources;
+}
+
+const SHADOW_PASS_HEAD_WGSL = `${FRAME_WGSL}
+struct ObjectUniforms {
+  modelMatrix: mat4x4f,
+  normalMatrix: mat4x4f,
+}
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(2) @binding(0) var<uniform> obj: ObjectUniforms;
+`;
+
+const SHADOW_VS_GLSL = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+layout(location = 3) in vec4 a_inst0;
+layout(location = 4) in vec4 a_inst1;
+layout(location = 5) in vec4 a_inst2;
+layout(location = 6) in vec4 a_inst3;
+uniform mat4 u_lightViewProj;
+uniform mat4 u_modelMatrix;
+`;
+
+/**
+ * Variance shadow map shaders. Each shadow tile stores depth and depth² (16-bit float), which are
+ * blurred, and the shadow is estimated from them with Chebyshev's inequality: wide, smooth penumbras
+ * at a fixed cost. Pass the result to `compileToWGSL` / `compileToGLSL300` to sample them.
+ */
+export function createVSMShaders(): VSMShaders {
+	return {
+		// Depth: ortho tiles store clip z, perspective tiles eye depth / far (`shadowMeta.z` = 1 / far).
+		// Light bleeding reduction (`shadowParams.w` in the main pass) cuts off the low end of the estimate.
+		wgsl: `@group(0) @binding(1) var shadowMap: texture_2d<f32>;
+@group(0) @binding(2) var shadowSampler: sampler;
+${SHADOW_HEAD_WGSL}  let m = textureSampleLevel(shadowMap, shadowSampler, clamp(baseUV, uvMin, uvMax), 0.0).xy;
+  let e = select(lp.z, lp.w * tileMeta.z, tileMeta.z > 0.0) - m.x;
+  let v = max(m.y - m.x * m.x, 0.00002);
+  let b = frame.shadowParams.w;
+  let lit = select(clamp((v / (v + e * e) - b) / (1.0 - b), 0.0, 1.0), 1.0, e <= 0.0);
+  return mix(1.0 - tileMeta.w, 1.0, lit);
+}`,
+		glsl: `uniform sampler2D u_shadowMap;
+${SHADOW_HEAD_GLSL}  vec2 m = textureLod(u_shadowMap, clamp(baseUV, uvMin, uvMax), 0.0).xy;
+  float e = (tileMeta.z > 0.0 ? lp.w * tileMeta.z : lp.z) - m.x;
+  float v = max(m.y - m.x * m.x, 0.00002);
+  float b = u_shadowParams.w;
+  float lit = e <= 0.0 ? 1.0 : clamp((v / (v + e * e) - b) / (1.0 - b), 0.0, 1.0);
+  return mix(1.0 - tileMeta.w, 1.0, lit);
+}`,
+		// `shadowParams.w` is the tile's 1 / far (0 for orthographic tiles) during the moment pass. Casters draw
+		// their back faces (front-face culling), so a lit surface is always nearer than its own moments.
+		depth: {
+			wgsl: `${SHADOW_PASS_HEAD_WGSL}
+struct VSIn {
+  @location(0) pos: vec3f,
+  @location(3) inst0: vec4f,
+  @location(4) inst1: vec4f,
+  @location(5) inst2: vec4f,
+  @location(6) inst3: vec4f,
+}
+struct VSOut {
+  @builtin(position) pos: vec4f,
+  @location(0) d: f32,
+}
+@vertex
+fn vs_shadow(in: VSIn) -> VSOut {
+  let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
+  let c = frame.lightViewProj * (obj.modelMatrix * (instMat * vec4f(in.pos, 1.0)));
+  let k = frame.shadowParams.w;
+  return VSOut(c, select(c.z, c.w * k, k > 0.0));
+}
+@fragment
+fn fs_shadow(in: VSOut) -> @location(0) vec4f {
+  return vec4f(in.d, in.d * in.d, 0.0, 1.0);
+}`,
+			glslVertex: `${SHADOW_VS_GLSL}uniform vec4 u_shadowParams;
+out float v_d;
+void main() {
+  mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
+  vec4 c = u_lightViewProj * (u_modelMatrix * (instMat * vec4(a_pos, 1.0)));
+  gl_Position = c;
+  v_d = u_shadowParams.w > 0.0 ? c.w * u_shadowParams.w : c.z;
+}`,
+			glslFragment: `#version 300 es
+precision highp float;
+in float v_d;
+out vec4 fragColor;
+void main() {
+  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);
+}`,
+		},
+		// A fullscreen triangle through the (identity) model matrix. `shadowParams.w` is 0 for the
+		// horizontal pass and 1 for the vertical one; each tile's blur radius in texels is `shadowMeta.x`.
+		blur: {
+			wgsl: `${SHADOW_PASS_HEAD_WGSL}@group(0) @binding(1) var shadowMap: texture_2d<f32>;
+@group(0) @binding(2) var shadowSampler: sampler;
+@vertex
+fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
+  return obj.modelMatrix * vec4f(pos, 1.0);
+}
+@fragment
+fn fs_shadow(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let texel = frame.shadowParams.xy;
+  let tile = frame.shadowRects[0].zw;
+  let uv = fc.xy * texel;
+  let cell = floor(uv / tile);
+  let lo = cell * tile + texel * 0.5;
+  let hi = lo + tile - texel;
+  let radius = frame.shadowMeta[min(u32(cell.y * round(1.0 / tile.x) + cell.x), ${MAX_SHADOW_TILES - 1}u)].x;
+  let st = select(vec2f(texel.x, 0.0), vec2f(0.0, texel.y), frame.shadowParams.w > 0.5) * radius * 0.25;
+  var m = vec2f(0.0);
+  var w = 0.0;
+  for (var i = -4; i <= 4; i = i + 1) {
+    let k = exp(-f32(i * i) * 0.125);
+    m = m + k * textureSampleLevel(shadowMap, shadowSampler, clamp(uv + st * f32(i), lo, hi), 0.0).xy;
+    w = w + k;
+  }
+  return vec4f(m / w, 0.0, 1.0);
+}`,
+			glslVertex: `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+uniform mat4 u_modelMatrix;
+void main() {
+  gl_Position = u_modelMatrix * vec4(a_pos, 1.0);
+}`,
+			glslFragment: `#version 300 es
+precision highp float;
+${FRAME_GLSL}
+uniform sampler2D u_shadowMap;
+out vec4 fragColor;
+void main() {
+  vec2 texel = u_shadowParams.xy;
+  vec2 tile = u_shadowRects[0].zw;
+  vec2 uv = gl_FragCoord.xy * texel;
+  vec2 cell = floor(uv / tile);
+  vec2 lo = cell * tile + texel * 0.5;
+  vec2 hi = lo + tile - texel;
+  float radius = u_shadowMeta[min(int(cell.y * round(1.0 / tile.x) + cell.x), ${MAX_SHADOW_TILES - 1})].x;
+  vec2 st = (u_shadowParams.w > 0.5 ? vec2(0.0, texel.y) : vec2(texel.x, 0.0)) * radius * 0.25;
+  vec2 m = vec2(0.0);
+  float w = 0.0;
+  for (int i = -4; i <= 4; i++) {
+    float k = exp(-float(i * i) * 0.125);
+    m += k * textureLod(u_shadowMap, clamp(uv + st * float(i), lo, hi), 0.0).xy;
+    w += k;
+  }
+  fragColor = vec4(m / w, 0.0, 1.0);
+}`,
+		},
+	};
+}
+
+/**
+ * Shaders for `prefilterEnvironment()` (ather3d/renderer): one fullscreen pass per cube face and mip level,
+ * reading a radiance cube bound as the pass input. `shadowParams` holds `[face, roughness, source face size,
+ * this level's size]`. Roughness 0 copies the radiance; above 0 it is the GGX-filtered radiance (64 Hammersley
+ * samples, each from the source mip whose texel matches its solid angle); below 0 the level is diffuse
+ * irradiance ÷ π from the 9 spherical-harmonic terms in `lights[0..8]` (premultiplied by the renderer).
+ * The body is written once, in WGSL with typed `let`s, and turned into GLSL by `toGLSL`.
+ */
+export function createPrefilterShaders(): ShaderSources {
+	const body = `fn faceDir(f: f32, uv: vec2f) -> vec3f {
+  let c: vec2f = uv * 2.0 - 1.0;
+  if (f < 0.5) { return vec3f(1.0, -c.y, -c.x); }
+  if (f < 1.5) { return vec3f(-1.0, -c.y, c.x); }
+  if (f < 2.5) { return vec3f(c.x, 1.0, c.y); }
+  if (f < 3.5) { return vec3f(c.x, -1.0, -c.y); }
+  if (f < 4.5) { return vec3f(c.x, -c.y, 1.0); }
+  return vec3f(-c.x, -c.y, -1.0);
+}
+fn prefilter(n: vec3f, p: vec4f) -> vec3f {
+  if (p.y < 0.0) {
+    return max(frame.lights[0].rgb + frame.lights[1].rgb * n.y + frame.lights[2].rgb * n.z + frame.lights[3].rgb * n.x
+      + frame.lights[4].rgb * (n.x * n.y) + frame.lights[5].rgb * (n.y * n.z) + frame.lights[6].rgb * (3.0 * n.z * n.z - 1.0)
+      + frame.lights[7].rgb * (n.x * n.z) + frame.lights[8].rgb * (n.x * n.x - n.y * n.y), vec3f(0.0));
+  }
+  if (p.y == 0.0) { return textureSampleLevel(shadowMap, shadowSampler, n, 0.0).rgb; }
+  let a2: f32 = p.y * p.y * p.y * p.y;
+  // Texel centers are never exactly ±Z, so cross(+Z, n) never vanishes.
+  let tx: vec3f = normalize(cross(vec3f(0.0, 0.0, 1.0), n));
+  let ty: vec3f = cross(n, tx);
+  let texelSA: f32 = 12.566371 / (6.0 * p.z * p.z);
+  var sum: vec3f = vec3f(0.0);
+  var w: f32 = 0.0;
+  for (var i: u32 = 0u; i < 64u; i = i + 1u) {
+    let phi: f32 = 6.2831853 * f32(i) / 64.0;
+    let xi: f32 = radicalInverse(i);
+    let ct: f32 = sqrt((1.0 - xi) / (1.0 + (a2 - 1.0) * xi));
+    let st: f32 = sqrt(1.0 - ct * ct);
+    let h: vec3f = tx * (st * cos(phi)) + ty * (st * sin(phi)) + n * ct;
+    let l: vec3f = 2.0 * ct * h - n;
+    let nl: f32 = dot(n, l);
+    if (nl > 0.0) {
+      let d: f32 = ct * ct * (a2 - 1.0) + 1.0;
+      let pdf: f32 = a2 / (12.566371 * d * d);
+      let lod: f32 = max(0.5 * log2(1.0 / (64.0 * pdf * texelSA)) + 1.0, 0.0);
+      sum = sum + textureSampleLevel(shadowMap, shadowSampler, l, lod).rgb * nl;
+      w = w + nl;
+    }
+  }
+  return sum / max(w, 0.0001);
+}`;
+	const T: Record<string, string> = { f32: 'float', u32: 'uint', vec2f: 'vec2', vec3f: 'vec3', vec4f: 'vec4' };
+	const toGLSL = (src: string) =>
+		src
+			.replace(/fn (\w+)\(([^)]*)\) -> (\w+) \{/g, (_, name: string, params: string, ret: string) => `${T[ret]} ${name}(${params.replace(/(\w+): (\w+)/g, (_p, n: string, t: string) => `${T[t]} ${n}`)}) {`)
+			.replace(/(?:let|var) (\w+): (\w+) =/g, (_, n: string, t: string) => `${T[t]} ${n} =`)
+			.replace(/vec([234])f\(/g, 'vec$1(')
+			.replaceAll('f32(', 'float(')
+			.replaceAll('textureSampleLevel(shadowMap, shadowSampler, ', 'textureLod(u_shadowMap, ')
+			.replaceAll('frame.', 'u_');
+	return {
+		wgsl: `${SHADOW_PASS_HEAD_WGSL}@group(0) @binding(1) var shadowMap: texture_cube<f32>;
+@group(0) @binding(2) var shadowSampler: sampler;
+@vertex
+fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
+  return obj.modelMatrix * vec4f(pos, 1.0);
+}
+fn radicalInverse(b: u32) -> f32 { return f32(reverseBits(b)) * 2.3283064e-10; }
+${body}
+@fragment
+fn fs_shadow(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let p = frame.shadowParams;
+  return vec4f(prefilter(normalize(faceDir(p.x, fc.xy / p.w)), p), 1.0);
+}`,
+		glslVertex: `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+uniform mat4 u_modelMatrix;
+void main() {
+  gl_Position = u_modelMatrix * vec4(a_pos, 1.0);
+}`,
+		glslFragment: `#version 300 es
+precision highp float;
+${FRAME_GLSL}
+uniform samplerCube u_shadowMap;
+out vec4 fragColor;
+float radicalInverse(uint b) {
+  b = (b << 16u) | (b >> 16u);
+  b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+  b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+  b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+  b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+  return float(b) * 2.3283064e-10;
+}
+${toGLSL(body)}
+void main() {
+  vec4 p = u_shadowParams;
+  fragColor = vec4(prefilter(normalize(faceDir(p.x, gl_FragCoord.xy / p.w)), p), 1.0);
+}`,
+	};
+}
+
 // ---- Shading models (WGSL & GLSL 300 es) ----
 //
 // Each model is a standalone object, so a bundler keeps only the models an app uses.
@@ -662,25 +1096,428 @@ export interface ShadingModelDef {
 	readonly name: ShadingModel;
 	/** Samples the shadow map when the material receives shadows. */
 	readonly lit: boolean;
+	/** Unlit but shades with the normal `N`, so normal and bump maps apply (matcap). */
+	readonly normals?: boolean;
 	/** Can sample a metallic-roughness texture. */
 	readonly metallicRoughness: boolean;
 	readonly wgsl: (graph: MaterialGraph, shadowBlock: string) => string;
 	readonly glsl: (graph: MaterialGraph, shadowBlock: string) => string;
+	/** Every texture slot the model may sample (default `MATERIAL_TEXTURE_SLOTS`). */
+	readonly textures?: readonly MaterialTextureSlotMeta[];
+	/** Writes the `MaterialUniforms` fields that only this model reads. */
+	readonly pack?: (material: MaterialData, out: Float32Array) => void;
 }
 
-function mrWGSL(graph: MaterialGraph): string {
-	const hasMRTex = graph.hasMetallicRoughnessTexture === true;
-	return `  var metallic = ${emitExpr(graph.metallic, 'wgsl')};
-  var roughness = ${emitExpr(graph.roughness, 'wgsl')};
-  ${hasMRTex ? 'let mrSample = textureSample(mrTex, mrSampler, in.uv);\n  roughness = clamp(roughness * mrSample.g, 0.04, 1.0);\n  metallic = clamp(metallic * mrSample.b, 0.0, 1.0);' : ''}`;
+interface ResolvedSlot {
+	readonly slot: MaterialTextureSlot;
+	readonly source: MaterialTextureSlotMeta;
+	readonly uvSet: 0 | 1 | 2 | 3;
+	readonly uvTransform: number | undefined;
+	readonly cube: boolean;
 }
 
-function mrGLSL(graph: MaterialGraph): string {
-	const hasMRTex = graph.hasMetallicRoughnessTexture === true;
-	return `  float metallic = ${emitExpr(graph.metallic, 'glsl')};
-  float roughness = ${emitExpr(graph.roughness, 'glsl')};
-  ${hasMRTex ? 'vec4 mrSample = texture(u_mrTex, v_uv);\n  roughness = clamp(roughness * mrSample.g, 0.04, 1.0);\n  metallic = clamp(metallic * mrSample.b, 0.0, 1.0);' : ''}`;
+interface ResolvedTextures {
+	readonly bySlot: ReadonlyMap<MaterialTextureSlot, ResolvedSlot>;
+	readonly declared: readonly MaterialTextureSlotMeta[];
+	/** Bit `k` set: some slot reads `TEXCOORD_k` (k = 1..3). */
+	readonly uvSets: number;
+	readonly uvTransformCount: number;
 }
+
+/** Whether a model samples a slot it lists (normal and occlusion maps need lighting, `mr` a metallic-roughness model). */
+export function slotAllowedForModel(slot: MaterialTextureSlot, def: ShadingModelDef): boolean {
+	switch (slot) {
+		case 'baseColor':
+		case 'alpha':
+			return true;
+		case 'displacement':
+		case 'envMap':
+			return def.name !== 'custom' && extraMapsOn();
+		case 'emissive':
+			return def.name !== 'custom';
+		case 'bump':
+			return (def.lit || !!def.normals) && extraMapsOn();
+		case 'lightMap':
+			return def.lit && extraMapsOn();
+		case 'normal':
+			return def.lit || !!def.normals;
+		case 'occlusion':
+			return def.lit;
+		case 'mr':
+		case 'roughness':
+		case 'metalness':
+			return def.metallicRoughness;
+		default:
+			return true;
+	}
+}
+
+function resolveGraphTextures(graph: MaterialGraph, def: ShadingModelDef): ResolvedTextures {
+	const raw = new Map<MaterialTextureSlot, MaterialTextureBinding>();
+	if (graph.hasBaseColorTexture) raw.set('baseColor', { slot: 'baseColor' });
+	if (graph.hasMetallicRoughnessTexture) raw.set('mr', { slot: 'mr' });
+	if (graph.hasNormalTexture) raw.set('normal', { slot: 'normal' });
+	if (graph.hasOcclusionTexture) raw.set('occlusion', { slot: 'occlusion' });
+	if (graph.hasEmissiveTexture) raw.set('emissive', { slot: 'emissive' });
+	if (graph.textures) {
+		for (const t of graph.textures) raw.set(t.slot, t);
+	}
+
+	const slots = textureSlotsOf(def);
+	const filtered = new Map<MaterialTextureSlot, MaterialTextureBinding>();
+	for (const meta of slots) {
+		const b = raw.get(meta.slot);
+		if (b && slotAllowedForModel(meta.slot, def)) filtered.set(meta.slot, b);
+	}
+
+	const bySlot = new Map<MaterialTextureSlot, ResolvedSlot>();
+	const declared: MaterialTextureSlotMeta[] = [];
+	let uvSets = 0;
+	const uvCount = Math.max(0, graph.uvTransformCount ?? 0);
+
+	for (const meta of slots) {
+		const b = filtered.get(meta.slot);
+		if (!b) continue;
+		const leader =
+			b.sampleFrom && b.sampleFrom !== meta.slot && filtered.has(b.sampleFrom)
+				? slots.find((m) => m.slot === b.sampleFrom)!
+				: meta;
+		if (leader.slot === meta.slot) declared.push(meta);
+		const uvSet = b.uvSet === 1 || b.uvSet === 2 || b.uvSet === 3 ? b.uvSet : 0;
+		uvSets |= (1 << uvSet) & 14;
+		const uvTransform =
+			b.uvTransform !== undefined && b.uvTransform >= 0 && b.uvTransform < uvCount ? b.uvTransform : undefined;
+		bySlot.set(meta.slot, { slot: meta.slot, source: leader, uvSet, uvTransform, cube: meta.slot === 'envMap' && !!b.cube });
+	}
+
+	return { bySlot, declared, uvSets, uvTransformCount: uvCount };
+}
+
+function slotUV(tex: ResolvedTextures, slot: MaterialTextureSlot, target: 'wgsl' | 'glsl'): string {
+	const s = tex.bySlot.get(slot);
+	const wgsl = target === 'wgsl';
+	const base = `${wgsl ? 'in.' : 'v_'}uv${s?.uvSet || ''}`;
+	if (s?.uvTransform !== undefined) {
+		return wgsl ? `uvXform(${base}, ${s.uvTransform}u)` : `uvXform(${base}, ${s.uvTransform})`;
+	}
+	return base;
+}
+
+/** Joins `line(k)` for every extra UV set (`TEXCOORD_1..3`) the material reads. */
+function uvLines(tex: ResolvedTextures, line: (k: number) => string): string {
+	let out = '';
+	for (let k = 1; k < 4; k++) if (tex.uvSets & (1 << k)) out += line(k);
+	return out;
+}
+
+function sampleSlotAt(tex: ResolvedTextures, slot: MaterialTextureSlot, uvExpr: string, target: 'wgsl' | 'glsl'): string {
+	const s = tex.bySlot.get(slot)!;
+	return target === 'wgsl'
+		? `textureSample(${s.source.slot}Tex, ${s.source.slot}Sampler, ${uvExpr})`
+		: `texture(u_${s.source.slot}Tex, ${uvExpr})`;
+}
+
+function sampleSlot(tex: ResolvedTextures, slot: MaterialTextureSlot, target: 'wgsl' | 'glsl'): string {
+	return sampleSlotAt(tex, slot, slotUV(tex, slot, target), target);
+}
+
+const UV_XFORM_WGSL = `fn uvXform(uv: vec2f, i: u32) -> vec2f {
+  let a = mat.u_uvTransforms[i * 2u];
+  let b = mat.u_uvTransforms[i * 2u + 1u];
+  return vec2f(a.x * uv.x + a.z * uv.y + b.x, a.y * uv.x + a.w * uv.y + b.y);
+}`;
+
+const UV_XFORM_GLSL = `vec2 uvXform(vec2 uv, int i) {
+  vec4 a = u_uvTransforms[i * 2];
+  vec4 b = u_uvTransforms[i * 2 + 1];
+  return vec2(a.x * uv.x + a.z * uv.y + b.x, a.y * uv.x + a.w * uv.y + b.y);
+}`;
+
+function mrWGSL(graph: MaterialGraph, def: ShadingModelDef = pbrShading): string {
+	const tex = resolveGraphTextures(graph, def);
+	return [
+		`  var metallic = ${emitExpr(graph.metallic, 'wgsl')};`,
+		`  var roughness = ${emitExpr(graph.roughness, 'wgsl')};`,
+		tex.bySlot.has('mr')
+			? `  let mrSample = ${sampleSlot(tex, 'mr', 'wgsl')};\n  roughness = roughness * mrSample.g;\n  metallic = metallic * mrSample.b;`
+			: '',
+		tex.bySlot.has('roughness') ? `  roughness = roughness * ${sampleSlot(tex, 'roughness', 'wgsl')}.g;` : '',
+		tex.bySlot.has('metalness') ? `  metallic = metallic * ${sampleSlot(tex, 'metalness', 'wgsl')}.b;` : '',
+		'  roughness = clamp(roughness, 0.04, 1.0);',
+		'  metallic = clamp(metallic, 0.0, 1.0);',
+	]
+		.filter(Boolean)
+		.join('\n');
+}
+
+function mrGLSL(graph: MaterialGraph, def: ShadingModelDef = pbrShading): string {
+	const tex = resolveGraphTextures(graph, def);
+	return [
+		`  float metallic = ${emitExpr(graph.metallic, 'glsl')};`,
+		`  float roughness = ${emitExpr(graph.roughness, 'glsl')};`,
+		tex.bySlot.has('mr')
+			? `  vec4 mrSample = ${sampleSlot(tex, 'mr', 'glsl')};\n  roughness *= mrSample.g;\n  metallic *= mrSample.b;`
+			: '',
+		tex.bySlot.has('roughness') ? `  roughness *= ${sampleSlot(tex, 'roughness', 'glsl')}.g;` : '',
+		tex.bySlot.has('metalness') ? `  metallic *= ${sampleSlot(tex, 'metalness', 'glsl')}.b;` : '',
+		'  roughness = clamp(roughness, 0.04, 1.0);',
+		'  metallic = clamp(metallic, 0.0, 1.0);',
+	]
+		.filter(Boolean)
+		.join('\n');
+}
+
+// Mikkelsen surface-gradient bump mapping from forward UV height differences (world-space slope via normalized dP/dx, dP/dy).
+const PERTURB_BUMP_WGSL = `fn perturbBump(Ng: vec3f, p: vec3f, dH: vec2f) -> vec3f {
+  let dpx = dpdx(p);
+  let dpy = dpdy(p);
+  let lx = dot(dpx, dpx);
+  let ly = dot(dpy, dpy);
+  if (lx < 1e-16 || ly < 1e-16) { return Ng; }
+  let invLx = inverseSqrt(lx);
+  let invLy = inverseSqrt(ly);
+  let sx = dpx * invLx;
+  let sy = dpy * invLy;
+  let r1 = cross(sy, Ng);
+  let r2 = cross(Ng, sx);
+  let det = dot(sx, r1);
+  if (abs(det) < 1e-10) { return Ng; }
+  return normalize(abs(det) * Ng - sign(det) * (dH.x * invLx * r1 + dH.y * invLy * r2));
+}`;
+
+const PERTURB_BUMP_GLSL = `vec3 perturbBump(vec3 Ng, vec3 p, vec2 dH) {
+  vec3 dpx = dFdx(p);
+  vec3 dpy = dFdy(p);
+  float lx = dot(dpx, dpx);
+  float ly = dot(dpy, dpy);
+  if (lx < 1e-16 || ly < 1e-16) return Ng;
+  float invLx = inversesqrt(lx);
+  float invLy = inversesqrt(ly);
+  vec3 sx = dpx * invLx;
+  vec3 sy = dpy * invLy;
+  vec3 r1 = cross(sy, Ng);
+  vec3 r2 = cross(Ng, sx);
+  float det = dot(sx, r1);
+  if (abs(det) < 1e-10) return Ng;
+  return normalize(abs(det) * Ng - sign(det) * (dH.x * invLx * r1 + dH.y * invLy * r2));
+}`;
+
+// Equirectangular maps: lat-long lookup, roughness 0..1 across the whole mip chain, diffuse from the roughest level.
+// Cube maps (from prefilterEnvironment): roughness 0..1 across all levels but the last 4, whose first (8×8) holds irradiance.
+function envHelpersWGSL(t: MaterialTextureSlot, withBRDF: boolean, cube: boolean): string {
+	const maxMip = `f32(max(textureNumLevels(${t}Tex), 1u) - 1u)`;
+	return `${
+		cube
+			? `fn envDir(dir: vec3f) -> vec3f {
+  let d = normalize(dir);
+  let c = cos(mat.u_envMapRotation);
+  let s = sin(mat.u_envMapRotation);
+  return vec3f(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+}
+fn sampleEnv(dir: vec3f, rough: f32) -> vec3f {
+  return textureSampleLevel(${t}Tex, ${t}Sampler, envDir(dir), clamp(rough, 0.0, 1.0) * max(${maxMip} - 4.0, 0.0)).rgb;
+}
+fn envDiffuse(n: vec3f) -> vec3f {
+  return textureSampleLevel(${t}Tex, ${t}Sampler, envDir(n), max(${maxMip} - 3.0, 0.0)).rgb;
+}`
+			: `fn sampleEnv(dir: vec3f, rough: f32) -> vec3f {
+  let d = normalize(dir);
+  let u = fract((atan2(d.z, d.x) + mat.u_envMapRotation) * 0.15915494 + 0.5);
+  let v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;
+  return textureSampleLevel(${t}Tex, ${t}Sampler, vec2f(u, v), clamp(rough, 0.0, 1.0) * ${maxMip}).rgb;
+}
+fn envDiffuse(n: vec3f) -> vec3f {
+  return sampleEnv(n, 1.0);
+}`
+	}${
+		withBRDF
+			? `\nfn envBRDF(F0: vec3f, rough: f32, ndv: f32) -> vec3f {
+  let r = rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+  let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+  let ab = vec2f(-1.04, 1.04) * a004 + r.zw;
+  return F0 * ab.x + vec3f(ab.y);
+}`
+			: ''
+	}`;
+}
+
+function envHelpersGLSL(t: MaterialTextureSlot, withBRDF: boolean, cube: boolean): string {
+	return `${
+		cube
+			? `vec3 envDir(vec3 dir) {
+  vec3 d = normalize(dir);
+  float c = cos(u_envMapRotation);
+  float s = sin(u_envMapRotation);
+  return vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+}
+float envMaxMip() {
+  return floor(log2(float(max(textureSize(u_${t}Tex, 0).x, 1))));
+}
+vec3 sampleEnv(vec3 dir, float rough) {
+  return textureLod(u_${t}Tex, envDir(dir), clamp(rough, 0.0, 1.0) * max(envMaxMip() - 4.0, 0.0)).rgb;
+}
+vec3 envDiffuse(vec3 n) {
+  return textureLod(u_${t}Tex, envDir(n), max(envMaxMip() - 3.0, 0.0)).rgb;
+}`
+			: `vec3 sampleEnv(vec3 dir, float rough) {
+  vec3 d = normalize(dir);
+  float u = fract((atan(d.z, d.x) + u_envMapRotation) * 0.15915494 + 0.5);
+  float v = acos(clamp(d.y, -1.0, 1.0)) * 0.31830989;
+  ivec2 ts = textureSize(u_${t}Tex, 0);
+  float maxMip = floor(log2(float(max(max(ts.x, ts.y), 1))));
+  return textureLod(u_${t}Tex, vec2(u, v), clamp(rough, 0.0, 1.0) * maxMip).rgb;
+}
+vec3 envDiffuse(vec3 n) {
+  return sampleEnv(n, 1.0);
+}`
+	}${
+		withBRDF
+			? `\nvec3 envBRDF(vec3 F0, float rough, float ndv) {
+  vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+  float a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+  vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+  return F0 * ab.x + vec3(ab.y);
+}`
+			: ''
+	}`;
+}
+
+/** Shader code for bump, displacement, light and environment maps, registered by `useExtraMaps()`. */
+interface ExtraMapCode {
+	/** Vertex declarations (GLSL) and displaced local position, or undefined without a displacement map. */
+	disp(tex: ResolvedTextures, wgsl: boolean, uvCount: number): [string, string] | undefined;
+	/** Fragment lines that perturb `N` with a bump map ('' without one). */
+	bump(tex: ResolvedTextures, wgsl: boolean): string;
+	/** `perturbBump`, `sampleEnv` and `envBRDF`, as the material needs them. */
+	helpers(tex: ResolvedTextures, wgsl: boolean, mr: boolean): string;
+	/** The light-map term added to ambient light ('' without a light map). */
+	light(tex: ResolvedTextures, wgsl: boolean): string;
+	/** Metallic-roughness image-based lighting, defining `ibl`. */
+	ibl(wgsl: boolean): string;
+	/**
+	 * Object-space normal maps: the normal matrix's columns (instancing included) passed to the fragment stage, as
+	 * `[outputs, vertex lines, the line setting N]`. GLSL fragment inputs are the outputs with `out` read as `in`.
+	 */
+	osn(tex: ResolvedTextures, wgsl: boolean): [string, string, string];
+	/** The `envCombine` line that blends the environment into `hdr`, looked up around normal `n`, weighted by `k`. */
+	combine(graph: MaterialGraph, wgsl: boolean, n: string, k: string): string;
+}
+
+let extraMaps: ExtraMapCode | undefined;
+let warnedExtraMaps = false;
+
+function extraMapsOn(): boolean {
+	if (!extraMaps && !warnedExtraMaps) {
+		warnedExtraMaps = true;
+		console.warn('ather3d: bump, displacement, light, environment and object-space normal maps need useExtraMaps(); ignoring them.');
+	}
+	return !!extraMaps;
+}
+
+/**
+ * Turns on bump, displacement, light and environment maps: `bumpTexture`, `displacementTexture`,
+ * `lightMapTexture`, `envMapTexture` and `scene.environment`, and `normalMapType: 'object'`. Until it is called these maps are
+ * ignored, with one warning, and their shader code is left out of the bundle.
+ * `importThreeMaterial()` (and so `importThreeScene()`) calls it for you.
+ */
+export function useExtraMaps(): void {
+	extraMaps ??= {
+		disp(tex, wgsl, uvCount) {
+			const d = tex.bySlot.get('displacement');
+			if (!d) return undefined;
+			const t = d.source.slot;
+			const k = (n: string) => (wgsl ? 'mat.' : '') + `u_displacement${n}`;
+			const h = wgsl
+				? `textureSampleLevel(${t}Tex, ${t}Sampler, ${slotUV(tex, 'displacement', 'wgsl')}, 0.0)`
+				: `textureLod(u_${t}Tex, ${slotUV(tex, 'displacement', 'glsl').replace('v_uv', 'a_uv')}, 0.0)`;
+			const decl = wgsl
+				? ''
+				: `\nuniform sampler2D u_${t}Tex;\nuniform float u_displacementScale;\nuniform float u_displacementBias;${d.uvTransform !== undefined ? `\nuniform vec4 u_uvTransforms[${uvCount * 2}];\n${UV_XFORM_GLSL}` : ''}`;
+			return [decl, `${wgsl ? 'in.pos + normalize(in.normal)' : 'a_pos + normalize(a_normal)'} * (${h}.r * ${k('Scale')} + ${k('Bias')})`];
+		},
+		bump(tex, wgsl) {
+			if (!tex.bySlot.has('bump')) return '';
+			const t = wgsl ? 'wgsl' : 'glsl';
+			const [v2, f, d, m, p] = wgsl ? ['let', 'let', 'dpdx', 'mat.', 'in.'] : ['vec2', 'float', 'dFdx', '', 'v_'];
+			const at = (uv: string) => `${sampleSlotAt(tex, 'bump', uv, t)}.r`;
+			return `${v2} bumpUV = ${slotUV(tex, 'bump', t)};\n  ${v2} bDx = ${d}(bumpUV);\n  ${v2} bDy = ${d.replace('x', 'y')}(bumpUV);\n  ${f} bH0 = ${at('bumpUV')};\n  ${v2} bD = (${wgsl ? 'vec2f' : 'vec2'}(${at('bumpUV + bDx')}, ${at('bumpUV + bDy')}) - ${wgsl ? 'vec2f' : 'vec2'}(bH0)) * ${m}u_bumpScale * fd;\n  N = perturbBump(N, ${p}worldPos, bD);`;
+		},
+		helpers(tex, wgsl, mr) {
+			const env = tex.bySlot.get('envMap');
+			return [
+				tex.bySlot.has('bump') ? (wgsl ? PERTURB_BUMP_WGSL : PERTURB_BUMP_GLSL) : '',
+				env ? (wgsl ? envHelpersWGSL : envHelpersGLSL)(env.source.slot, mr, env.cube) : '',
+			].join('\n');
+		},
+		light(tex, wgsl) {
+			return tex.bySlot.has('lightMap')
+				? ` + ${sampleSlot(tex, 'lightMap', wgsl ? 'wgsl' : 'glsl')}.rgb * ${wgsl ? 'mat.' : ''}u_lightMapIntensity`
+				: '';
+		},
+		osn(tex, wgsl) {
+			const k = [0, 1, 2];
+			return [
+				k.map((j) => (wgsl ? `\n  @location(${6 + j}) on${j}: vec3f,` : `\nout vec3 v_on${j};`)).join(''),
+				`\n  ${wgsl ? 'let nm = obj.' : 'mat4 nm = u_'}normalMatrix * instMat;${k.map((j) => `\n  ${wgsl ? 'out.' : 'v_'}on${j} = nm[${j}].xyz;`).join('')}`,
+				`${wgsl ? 'let' : 'vec3'} onm = ${sampleSlot(tex, 'normal', wgsl ? 'wgsl' : 'glsl')}.xyz * 2.0 - ${wgsl ? 'vec3f' : 'vec3'}(1.0);\n  N = normalize(${k.map((j) => `${wgsl ? 'in.' : 'v_'}on${j} * onm.${'xyz'[j]}`).join(' + ')}) * fd;`,
+			];
+		},
+		combine(graph, wgsl, n, k) {
+			const p = wgsl ? 'mat.' : '';
+			const i = wgsl ? 'normalize(in.worldPos - frame.cameraPos)' : 'normalize(v_worldPos - u_cameraPos)';
+			const c = `sampleEnv(${graph.envRefraction ? `refract(${i}, ${n}, ${p}u_refractionRatio)` : `reflect(${i}, ${n})`}, 0.0)`;
+			const w = `${k} * ${p}u_reflectivity`;
+			return graph.envCombine === 'add' ? `hdr = hdr + ${c} * ${w};` : `hdr = mix(hdr, ${graph.envCombine === 'mix' ? '' : 'hdr * '}${c}, ${w});`;
+		},
+		ibl: (wgsl) =>
+			wgsl
+				? 'let envSpec = sampleEnv(reflect(-V, N), roughness) * envBRDF(F0, roughness, ndv);\n  let envDiff = envDiffuse(N) * albedo.rgb * (1.0 - metallic) * (vec3f(1.0) - F0);\n  let ibl = (envDiff * ao + envSpec * mix(1.0, ao, roughness)) * mat.u_envMapIntensity;'
+				: 'vec3 envSpec = sampleEnv(reflect(-V, N), roughness) * envBRDF(F0, roughness, ndv);\n  vec3 envDiff = envDiffuse(N) * albedo.rgb * (1.0 - metallic) * (vec3(1.0) - F0);\n  vec3 ibl = (envDiff * ao + envSpec * mix(1.0, ao, roughness)) * u_envMapIntensity;',
+	};
+}
+
+// Screen-space derivative tangent frame (exact 2×2 UV Jacobian inverse, invariant to dpdy/dFdy sign).
+// T = dP/du and B = dP/dv. Texel row 0 is sampled at v = 0, so "up" in the image is -v: a map's
+// +Y (green) is applied along -B. signY = -1 flips green for DirectX-style maps.
+const PERTURB_NORMAL_WGSL = `fn perturbNormal(Ng: vec3f, p: vec3f, uv: vec2f, mapN: vec3f, scale: f32, signY: f32) -> vec3f {
+  let dp1 = dpdx(p);
+  let dp2 = dpdy(p);
+  let duv1 = dpdx(uv);
+  let duv2 = dpdy(uv);
+  let det = duv1.x * duv2.y - duv1.y * duv2.x;
+  if (abs(det) < 1e-10) { return Ng; }
+  let invDet = 1.0 / det;
+  var T = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
+  var B = (-dp1 * duv2.x + dp2 * duv1.x) * invDet;
+  T = T - Ng * dot(Ng, T);
+  B = B - Ng * dot(Ng, B);
+  let tLen = dot(T, T);
+  let bLen = dot(B, B);
+  if (tLen < 1e-10 || bLen < 1e-10) { return Ng; }
+  T = T * inverseSqrt(tLen);
+  B = B * inverseSqrt(bLen);
+  return normalize(T * (mapN.x * scale) - B * (mapN.y * scale * signY) + Ng * mapN.z);
+}`;
+
+const PERTURB_NORMAL_GLSL = `vec3 perturbNormal(vec3 Ng, vec3 p, vec2 uv, vec3 mapN, float scale, float signY) {
+  vec3 dp1 = dFdx(p);
+  vec3 dp2 = dFdy(p);
+  vec2 duv1 = dFdx(uv);
+  vec2 duv2 = dFdy(uv);
+  float det = duv1.x * duv2.y - duv1.y * duv2.x;
+  if (abs(det) < 1e-10) return Ng;
+  float invDet = 1.0 / det;
+  vec3 T = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
+  vec3 B = (-dp1 * duv2.x + dp2 * duv1.x) * invDet;
+  T = T - Ng * dot(Ng, T);
+  B = B - Ng * dot(Ng, B);
+  float tLen = dot(T, T);
+  float bLen = dot(B, B);
+  if (tLen < 1e-10 || bLen < 1e-10) return Ng;
+  T *= inversesqrt(tLen);
+  B *= inversesqrt(bLen);
+  return normalize(T * (mapN.x * scale) - B * (mapN.y * scale * signY) + Ng * mapN.z);
+}`;
 
 // Opens the per-light loop. Inside it: `L` (unit vector toward the light), `lightColor`
 // (color × intensity), `atten` (distance falloff × spot cone × per-light shadow) and `radiance`.
@@ -688,7 +1525,7 @@ const LOOP_W = `  for (var li = 0u; li < u32(frame.lightCount); li = li + 1u) {
     let ls = lightSample(li, in.worldPos);
     let L = ls.xyz;
     let lightColor = frame.lights[li * 4u + 2u].rgb;
-    let atten = ls.w * shadowFactor(li, in.worldPos, N);
+    let atten = ls.w * shadowFactor(li, in.worldPos, Ng);
     let radiance = lightColor * atten;`;
 
 const LOOP_G = `  for (int li = 0; li < ${MAX_LIGHTS}; li++) {
@@ -696,16 +1533,20 @@ const LOOP_G = `  for (int li = 0; li < ${MAX_LIGHTS}; li++) {
     vec4 ls = lightSample(li, v_worldPos);
     vec3 L = ls.xyz;
     vec3 lightColor = u_lights[li * 4 + 2].rgb;
-    float atten = ls.w * shadowFactor(li, v_worldPos, N);
+    float atten = ls.w * shadowFactor(li, v_worldPos, Ng);
     vec3 radiance = lightColor * atten;`;
+
+/** Three.js's `specularStrength`: the specular map's red channel, or 1. */
+const specStrength = (tex: ResolvedTextures, wgsl: boolean): string => (tex.bySlot.has('specular') ? `${sampleSlot(tex, 'specular', wgsl ? 'wgsl' : 'glsl')}.r` : '1.0');
 
 /** Cook-Torrance GGX metallic-roughness PBR. Always available. */
 export const pbrShading: ShadingModelDef = {
 	name: 'pbr',
 	lit: true,
 	metallicRoughness: true,
-	wgsl: (graph, shadowBlock) => `${mrWGSL(graph)}
-  let N = normalize(in.normal);
+	wgsl: (graph, shadowBlock) => {
+		const hasEnv = resolveGraphTextures(graph, pbrShading).bySlot.has('envMap');
+		return `${mrWGSL(graph)}
   let V = normalize(frame.cameraPos - in.worldPos);
 ${shadowBlock}
   let ndv = max(dot(N, V), 0.001);
@@ -727,10 +1568,13 @@ ${LOOP_W}
     let spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
     direct = direct + (kD * albedo.rgb / 3.14159265 + spec) * radiance * ndl;
   }
-  let hdr = albedo.rgb * ambientAt(N) + direct + mat.u_emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`,
-	glsl: (graph, shadowBlock) => `${mrGLSL(graph)}
-  vec3 N = normalize(v_normal);
+  ${hasEnv ? extraMaps!.ibl(true) : ''}
+  let hdr = albedo.rgb * indirect + direct${hasEnv ? ' + ibl' : ''} + emissive;
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph, shadowBlock) => {
+		const hasEnv = resolveGraphTextures(graph, pbrShading).bySlot.has('envMap');
+		return `${mrGLSL(graph)}
   vec3 V = normalize(u_cameraPos - v_worldPos);
 ${shadowBlock}
   float ndv = max(dot(N, V), 0.001);
@@ -752,8 +1596,10 @@ ${LOOP_G}
     vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
     direct += (kD * albedo.rgb / 3.14159265 + spec) * radiance * ndl;
   }
-  vec3 hdr = albedo.rgb * ambientAt(N) + direct + u_emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`,
+  ${hasEnv ? extraMaps!.ibl(false) : ''}
+  vec3 hdr = albedo.rgb * indirect + direct${hasEnv ? ' + ibl' : ''} + emissive;
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
 };
 
 /** Unlit color: ignores every light. */
@@ -761,10 +1607,45 @@ export const unlitShading: ShadingModelDef = {
 	name: 'unlit',
 	lit: false,
 	metallicRoughness: false,
-	wgsl: () => `  let hdr = albedo.rgb + mat.u_emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`,
-	glsl: () => `  vec3 hdr = albedo.rgb + u_emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`,
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 11, slot: 'specular' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 23, slot: 'envMap' },
+	],
+	wgsl: (graph) => {
+		const tex = resolveGraphTextures(graph, unlitShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		if (hasEnv && graph.envCombine) {
+			return `  var hdr = albedo.rgb + emissive;
+  ${extraMaps!.combine(graph, true, 'normalize(in.normal) * fd', specStrength(tex, true))}
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+		}
+		return hasEnv
+			? `  let envC = sampleEnv(reflect(-normalize(frame.cameraPos - in.worldPos), normalize(in.normal) * fd), 0.0);
+  let hdr = albedo.rgb * mix(vec3f(1.0), envC, mat.u_envMapIntensity) + emissive;
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`
+			: `  let hdr = albedo.rgb + emissive;
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph) => {
+		const tex = resolveGraphTextures(graph, unlitShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		if (hasEnv && graph.envCombine) {
+			return `  vec3 hdr = albedo.rgb + emissive;
+  ${extraMaps!.combine(graph, false, 'normalize(v_normal) * fd', specStrength(tex, false))}
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+		}
+		return hasEnv
+			? `  vec3 envC = sampleEnv(reflect(-normalize(u_cameraPos - v_worldPos), normalize(v_normal) * fd), 0.0);
+  vec3 hdr = albedo.rgb * mix(vec3(1.0), envC, u_envMapIntensity) + emissive;
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`
+			: `  vec3 hdr = albedo.rgb + emissive;
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
 };
 
 /** Lambert: diffuse only. */
@@ -772,22 +1653,45 @@ export const lambertShading: ShadingModelDef = {
 	name: 'lambert',
 	lit: true,
 	metallicRoughness: false,
-	wgsl: (_graph, shadowBlock) => `  let N = normalize(in.normal);
-${shadowBlock}
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 2, slot: 'normal', fallback: 'normal' },
+		{ index: 3, slot: 'occlusion' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 11, slot: 'specular' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 18, slot: 'lightMap' },
+		{ index: 19, slot: 'bump' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 23, slot: 'envMap' },
+	],
+	wgsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, lambertShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		const cl = hasEnv && graph.envCombine ? extraMaps!.combine(graph, true, 'N', specStrength(tex, true)) : '';
+		return `${shadowBlock}
   var direct = vec3f(0.0);
 ${LOOP_W}
     direct = direct + albedo.rgb / 3.14159265 * radiance * max(dot(N, L), 0.0);
   }
-  let hdr = albedo.rgb * ambientAt(N) + direct + mat.u_emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`,
-	glsl: (_graph, shadowBlock) => `  vec3 N = normalize(v_normal);
-${shadowBlock}
+  ${cl ? 'var' : 'let'} hdr = albedo.rgb * (indirect${hasEnv && !cl ? ' + envDiffuse(N) * ao * mat.u_envMapIntensity' : ''}) + direct + emissive;
+  ${cl}
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, lambertShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		const cl = hasEnv && graph.envCombine ? extraMaps!.combine(graph, false, 'N', specStrength(tex, false)) : '';
+		return `${shadowBlock}
   vec3 direct = vec3(0.0);
 ${LOOP_G}
     direct += albedo.rgb / 3.14159265 * radiance * max(dot(N, L), 0.0);
   }
-  vec3 hdr = albedo.rgb * ambientAt(N) + direct + u_emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`,
+  vec3 hdr = albedo.rgb * (indirect${hasEnv && !cl ? ' + envDiffuse(N) * ao * u_envMapIntensity' : ''}) + direct + emissive;
+  ${cl}
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
 };
 
 /** Energy-normalized Blinn-Phong. */
@@ -795,152 +1699,564 @@ export const phongShading: ShadingModelDef = {
 	name: 'phong',
 	lit: true,
 	metallicRoughness: false,
-	wgsl: (_graph, shadowBlock) => `  let N = normalize(in.normal);
-  let V = normalize(frame.cameraPos - in.worldPos);
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 2, slot: 'normal', fallback: 'normal' },
+		{ index: 3, slot: 'occlusion' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 11, slot: 'specular' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 18, slot: 'lightMap' },
+		{ index: 19, slot: 'bump' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 23, slot: 'envMap' },
+	],
+	wgsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, phongShading);
+		const hasSpec = tex.bySlot.has('specular');
+		const hasEnv = tex.bySlot.has('envMap');
+		const cl = hasEnv && graph.envCombine ? extraMaps!.combine(graph, true, 'N', 'specMask') : '';
+		const ibl = hasEnv && !cl;
+		return `  let V = normalize(frame.cameraPos - in.worldPos);
 ${shadowBlock}
   let shininess = max(mat.u_shininess, 1.0);
   let normSpec = (shininess + 8.0) / 25.1327412;
+  ${hasSpec ? `let specMask = ${sampleSlot(tex, 'specular', 'wgsl')}.r;` : 'let specMask = 1.0;'}
   var direct = vec3f(0.0);
 ${LOOP_W}
     let H = normalize(V + L);
     let ndl = max(dot(N, L), 0.0);
-    let spec = mat.u_specularColor * normSpec * pow(max(dot(N, H), 0.0), shininess);
+    let spec = mat.u_specularColor * (normSpec * specMask) * pow(max(dot(N, H), 0.0), shininess);
     direct = direct + (albedo.rgb / 3.14159265 + spec) * radiance * ndl;
   }
-  let hdr = albedo.rgb * ambientAt(N) + direct + mat.u_emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`,
-	glsl: (_graph, shadowBlock) => `  vec3 N = normalize(v_normal);
-  vec3 V = normalize(u_cameraPos - v_worldPos);
+  ${ibl ? 'let phongRough = sqrt(clamp(2.0 / (shininess + 2.0), 0.0, 1.0));\n  let ibl = (albedo.rgb * envDiffuse(N) * ao + sampleEnv(reflect(-V, N), phongRough) * mat.u_specularColor * specMask) * mat.u_envMapIntensity;' : ''}
+  ${cl ? 'var' : 'let'} hdr = albedo.rgb * indirect + direct${ibl ? ' + ibl' : ''} + emissive;
+  ${cl}
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, phongShading);
+		const hasSpec = tex.bySlot.has('specular');
+		const hasEnv = tex.bySlot.has('envMap');
+		const cl = hasEnv && graph.envCombine ? extraMaps!.combine(graph, false, 'N', 'specMask') : '';
+		const ibl = hasEnv && !cl;
+		return `  vec3 V = normalize(u_cameraPos - v_worldPos);
 ${shadowBlock}
   float shininess = max(u_shininess, 1.0);
   float normSpec = (shininess + 8.0) / 25.1327412;
+  ${hasSpec ? `float specMask = ${sampleSlot(tex, 'specular', 'glsl')}.r;` : 'float specMask = 1.0;'}
   vec3 direct = vec3(0.0);
 ${LOOP_G}
     vec3 H = normalize(V + L);
     float ndl = max(dot(N, L), 0.0);
-    vec3 spec = u_specularColor * normSpec * pow(max(dot(N, H), 0.0), shininess);
+    vec3 spec = u_specularColor * (normSpec * specMask) * pow(max(dot(N, H), 0.0), shininess);
     direct += (albedo.rgb / 3.14159265 + spec) * radiance * ndl;
   }
-  vec3 hdr = albedo.rgb * ambientAt(N) + direct + u_emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`,
+  ${ibl ? 'float phongRough = sqrt(clamp(2.0 / (shininess + 2.0), 0.0, 1.0));\n  vec3 ibl = (albedo.rgb * envDiffuse(N) * ao + sampleEnv(reflect(-V, N), phongRough) * u_specularColor * specMask) * u_envMapIntensity;' : ''}
+  vec3 hdr = albedo.rgb * indirect + direct${ibl ? ' + ibl' : ''} + emissive;
+  ${cl}
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
 };
 
-/** Cel shading: each light's diffuse term (including falloff and shadow) snaps to `toonSteps` bands, plus a Fresnel rim. */
+/**
+ * Cel shading: each light's diffuse term (including falloff and shadow) snaps to `toonSteps` bands, plus a
+ * Fresnel rim. With a `gradientTexture`, the band is instead its red channel at `u = N·L × 0.5 + 0.5`
+ * (as Three.js reads `gradientMap`), times the light's falloff and shadow.
+ */
 export const toonShading: ShadingModelDef = {
 	name: 'toon',
 	lit: true,
 	metallicRoughness: false,
-	wgsl: (_graph, shadowBlock) => `  let N = normalize(in.normal);
-  let V = normalize(frame.cameraPos - in.worldPos);
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 2, slot: 'normal', fallback: 'normal' },
+		{ index: 3, slot: 'occlusion' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 18, slot: 'lightMap' },
+		{ index: 19, slot: 'bump' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 23, slot: 'envMap' },
+		{ index: 24, slot: 'gradient' },
+	],
+	wgsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, toonShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		const grad = tex.bySlot.get('gradient')?.source.slot;
+		return `  let V = normalize(frame.cameraPos - in.worldPos);
 ${shadowBlock}
   let steps = max(mat.u_toonSteps, 2.0);
   let rim = pow(1.0 - max(dot(N, V), 0.001), 3.0) * mat.u_rimStrength;
   var direct = vec3f(0.0);
 ${LOOP_W}
-    let band = floor(max(dot(N, L), 0.0) * atten * steps + 0.5) / steps;
+    let band = ${grad ? `textureSampleLevel(${grad}Tex, ${grad}Sampler, vec2f(dot(N, L) * 0.5 + 0.5, 0.5), 0.0).r * atten` : 'floor(max(dot(N, L), 0.0) * atten * steps + 0.5) / steps'};
     direct = direct + albedo.rgb * band * lightColor + mat.u_specularColor * rim * radiance;
   }
-  let hdr = albedo.rgb * ambientAt(N) + direct + mat.u_emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`,
-	glsl: (_graph, shadowBlock) => `  vec3 N = normalize(v_normal);
-  vec3 V = normalize(u_cameraPos - v_worldPos);
+  let hdr = albedo.rgb * (indirect${hasEnv ? ' + envDiffuse(N) * ao * mat.u_envMapIntensity' : ''}) + direct + emissive;
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, toonShading);
+		const hasEnv = tex.bySlot.has('envMap');
+		const grad = tex.bySlot.get('gradient')?.source.slot;
+		return `  vec3 V = normalize(u_cameraPos - v_worldPos);
 ${shadowBlock}
   float steps = max(u_toonSteps, 2.0);
   float rim = pow(1.0 - max(dot(N, V), 0.001), 3.0) * u_rimStrength;
   vec3 direct = vec3(0.0);
 ${LOOP_G}
-    float band = floor(max(dot(N, L), 0.0) * atten * steps + 0.5) / steps;
+    float band = ${grad ? `textureLod(u_${grad}Tex, vec2(dot(N, L) * 0.5 + 0.5, 0.5), 0.0).r * atten` : 'floor(max(dot(N, L), 0.0) * atten * steps + 0.5) / steps'};
     direct += albedo.rgb * band * lightColor + u_specularColor * rim * radiance;
   }
-  vec3 hdr = albedo.rgb * ambientAt(N) + direct + u_emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`,
+  vec3 hdr = albedo.rgb * (indirect${hasEnv ? ' + envDiffuse(N) * ao * u_envMapIntensity' : ''}) + direct + emissive;
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
 };
 
-/** PBR plus clearcoat, sheen, IOR and approximate transmission and iridescence. */
+/**
+ * Matcap: ignores lights and reads the color from a matcap image by the view-space normal, as Three.js's
+ * `MeshMatcapMaterial` does. `matcapTexture` is sRGB with its top row at the top of the sphere (`v = 0`);
+ * without one it shades a vertical gray ramp. Normal and bump maps apply.
+ */
+export const matcapShading: ShadingModelDef = {
+	name: 'matcap',
+	lit: false,
+	normals: true,
+	metallicRoughness: false,
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 2, slot: 'normal', fallback: 'normal' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 19, slot: 'bump' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 25, slot: 'matcap' },
+	],
+	// The view direction and normal in camera space build the lookup frame (Three.js's `matcap_frag`).
+	wgsl: (graph) => {
+		const mc = resolveGraphTextures(graph, matcapShading).bySlot.get('matcap')?.source.slot;
+		return `  let camR = frame.cameraRight.xyz;
+  let camU = frame.cameraUp.xyz;
+  let camB = cross(camR, camU);
+  let Vw = normalize(frame.cameraPos - in.worldPos);
+  let Vc = vec3f(dot(Vw, camR), dot(Vw, camU), dot(Vw, camB));
+  let Nc = vec3f(dot(N, camR), dot(N, camU), dot(N, camB));
+  let mx = normalize(vec3f(Vc.z, 0.0, -Vc.x));
+  let my = cross(Vc, mx);
+  let mcUV = vec2f(dot(mx, Nc), dot(my, Nc)) * 0.495 + 0.5;
+  let mcColor = ${mc ? `textureSample(${mc}Tex, ${mc}Sampler, vec2f(mcUV.x, 1.0 - mcUV.y)).rgb` : 'vec3f(mix(0.2, 0.8, mcUV.y))'};
+  let hdr = albedo.rgb * mcColor + emissive;
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+	},
+	glsl: (graph) => {
+		const mc = resolveGraphTextures(graph, matcapShading).bySlot.get('matcap')?.source.slot;
+		return `  vec3 camR = u_cameraRight.xyz;
+  vec3 camU = u_cameraUp.xyz;
+  vec3 camB = cross(camR, camU);
+  vec3 Vw = normalize(u_cameraPos - v_worldPos);
+  vec3 Vc = vec3(dot(Vw, camR), dot(Vw, camU), dot(Vw, camB));
+  vec3 Nc = vec3(dot(N, camR), dot(N, camU), dot(N, camB));
+  vec3 mx = normalize(vec3(Vc.z, 0.0, -Vc.x));
+  vec3 my = cross(Vc, mx);
+  vec2 mcUV = vec2(dot(mx, Nc), dot(my, Nc)) * 0.495 + 0.5;
+  vec3 mcColor = ${mc ? `texture(u_${mc}Tex, vec2(mcUV.x, 1.0 - mcUV.y)).rgb` : 'vec3(mix(0.2, 0.8, mcUV.y))'};
+  vec3 hdr = albedo.rgb * mcColor + emissive;
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+	},
+};
+
+/**
+ * PBR plus clearcoat, sheen, IOR, dielectric specular (`KHR_materials_specular`), anisotropy
+ * (`KHR_materials_anisotropy`), Beer-Lambert volume absorption (`KHR_materials_volume`),
+ * RGB chromatic dispersion (`KHR_materials_dispersion`), transmission, and iridescence.
+ */
 export const physicalShading: ShadingModelDef = {
 	name: 'physical',
 	lit: true,
 	metallicRoughness: true,
-	wgsl: (graph, shadowBlock) => `${mrWGSL(graph)}
-  let N = normalize(in.normal);
+	// A literal, so bundlers can drop this model from apps that never use it.
+	textures: [
+		{ index: 0, slot: 'baseColor' },
+		{ index: 1, slot: 'mr' },
+		{ index: 2, slot: 'normal', fallback: 'normal' },
+		{ index: 3, slot: 'occlusion' },
+		{ index: 4, slot: 'emissive' },
+		{ index: 5, slot: 'clearcoat' },
+		{ index: 6, slot: 'clearcoatRoughness' },
+		{ index: 7, slot: 'clearcoatNormal', fallback: 'normal' },
+		{ index: 8, slot: 'sheenColor' },
+		{ index: 9, slot: 'sheenRoughness' },
+		{ index: 10, slot: 'transmission' },
+		{ index: 11, slot: 'specular' },
+		{ index: 12, slot: 'specularColor' },
+		{ index: 13, slot: 'iridescence' },
+		{ index: 14, slot: 'iridescenceThickness' },
+		{ index: 15, slot: 'thickness' },
+		{ index: 16, slot: 'anisotropy' },
+		{ index: 17, slot: 'alpha' },
+		{ index: 18, slot: 'lightMap' },
+		{ index: 19, slot: 'bump' },
+		{ index: 20, slot: 'displacement' },
+		{ index: 21, slot: 'roughness' },
+		{ index: 22, slot: 'metalness' },
+		{ index: 23, slot: 'envMap' },
+	],
+	pack: (p, u) => {
+		u[16] = p.sheenColor?.[0] ?? 1;
+		u[17] = p.sheenColor?.[1] ?? 1;
+		u[18] = p.sheenColor?.[2] ?? 1;
+		u[19] = p.sheen ?? 0;
+		u[20] = p.clearcoat ?? 0;
+		u[21] = p.clearcoatRoughness ?? 0.1;
+		u[22] = p.sheenRoughness ?? 0.5;
+		u[23] = p.iridescence ?? 0;
+		u[26] = p.iridescenceIOR ?? 1.3;
+		u[34] = p.clearcoatNormalScale ?? 1;
+		u[35] = p.specularFactor ?? 1;
+		u[36] = p.attenuationColor?.[0] ?? 1;
+		u[37] = p.attenuationColor?.[1] ?? 1;
+		u[38] = p.attenuationColor?.[2] ?? 1;
+		const d = p.attenuationDistance;
+		u[39] = d !== undefined && d > 0 && Number.isFinite(d) ? 1 / d : 0;
+		u[40] = p.thickness ?? 0;
+		u[41] = p.dispersion ?? 0;
+		u[42] = p.anisotropy ?? 0;
+		u[43] = p.anisotropyRotation ?? 0;
+		u[44] = p.iridescenceThicknessRange?.[0] ?? 100;
+		u[45] = p.iridescenceThicknessRange?.[1] ?? 400;
+	},
+	wgsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, physicalShading);
+		const has = (s: MaterialTextureSlot): boolean => tex.bySlot.has(s);
+		const samp = (s: MaterialTextureSlot): string => sampleSlot(tex, s, 'wgsl');
+		const anisoUV = has('anisotropy') ? slotUV(tex, 'anisotropy', 'wgsl') : has('normal') ? slotUV(tex, 'normal', 'wgsl') : 'in.uv';
+		return `${mrWGSL(graph, physicalShading)}
   let V = normalize(frame.cameraPos - in.worldPos);
 ${shadowBlock}
+  var clearcoat = mat.u_clearcoat;
+  ${has('clearcoat') ? `clearcoat = clearcoat * ${samp('clearcoat')}.r;` : ''}
+  var ccR = mat.u_clearcoatRoughness;
+  ${has('clearcoatRoughness') ? `ccR = ccR * ${samp('clearcoatRoughness')}.g;` : ''}
+  ccR = clamp(ccR, 0.04, 1.0);
+  ${has('clearcoatNormal') ? `let Nc = perturbNormal(Ng, in.worldPos, ${slotUV(tex, 'clearcoatNormal', 'wgsl')}, ${samp('clearcoatNormal')}.xyz * 2.0 - vec3f(1.0), mat.u_clearcoatNormalScale * fd, mat.u_normalSignY);` : 'let Nc = Ng;'}
+  var sheenColor = mat.u_sheenColor;
+  ${has('sheenColor') ? `sheenColor = sheenColor * ${samp('sheenColor')}.rgb;` : ''}
+  var sheenRough = mat.u_sheenRoughness;
+  ${has('sheenRoughness') ? `sheenRough = sheenRough * ${samp('sheenRoughness')}.a;` : ''}
+  var transmission = mat.u_transmission;
+  ${has('transmission') ? `transmission = transmission * ${samp('transmission')}.r;` : ''}
+  var specWeight = mat.u_specularFactor;
+  ${has('specular') ? `specWeight = specWeight * ${samp('specular')}.a;` : ''}
+  var iridescence = mat.u_iridescence;
+  ${has('iridescence') ? `iridescence = iridescence * ${samp('iridescence')}.r;` : ''}
+  ${has('iridescenceThickness') ? `let iriThickness = mix(mat.u_iridescenceThicknessMin, mat.u_iridescenceThicknessMax, ${samp('iridescenceThickness')}.g);` : 'let iriThickness = mat.u_iridescenceThicknessMax;'}
+  var thickness = max(mat.u_thickness, 0.0);
+  ${has('thickness') ? `thickness = thickness * ${samp('thickness')}.g;` : ''}
+  var aniso = clamp(mat.u_anisotropy, 0.0, 1.0);
+  let anisoC = cos(mat.u_anisotropyRotation);
+  let anisoS = sin(mat.u_anisotropyRotation);
+  var anisoDir = vec2f(anisoC, anisoS);
+  ${
+		has('anisotropy')
+			? `let anisoSample = ${samp('anisotropy')}.rgb;
+  let anisoRaw = anisoSample.rg * 2.0 - vec2f(1.0);
+  let anisoLen = length(anisoRaw);
+  let anisoUnit = select(vec2f(1.0, 0.0), anisoRaw / anisoLen, anisoLen > 1e-5);
+  anisoDir = vec2f(anisoC * anisoUnit.x - anisoS * anisoUnit.y, anisoS * anisoUnit.x + anisoC * anisoUnit.y);
+  aniso = aniso * anisoSample.b;`
+			: ''
+	}
+  let adp1 = dpdx(in.worldPos);
+  let adp2 = dpdy(in.worldPos);
+  let aduv1 = dpdx(${anisoUV});
+  let aduv2 = dpdy(${anisoUV});
+  let adet = aduv1.x * aduv2.y - aduv1.y * aduv2.x;
+  var baseT = select(vec3f(0.0), (adp1 * aduv2.y - adp2 * aduv1.y) * sign(adet), abs(adet) >= 1e-10);
+  var baseB = select(vec3f(0.0), (-adp1 * aduv2.x + adp2 * aduv1.x) * sign(adet), abs(adet) >= 1e-10);
+  baseT = baseT - N * dot(N, baseT);
+  baseB = baseB - N * dot(N, baseB);
+  if (dot(baseT, baseT) < 1e-10 || dot(baseB, baseB) < 1e-10) {
+    let aUp = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(N.y) > 0.99);
+    baseT = normalize(cross(aUp, N));
+    baseB = normalize(cross(N, baseT));
+  } else {
+    baseT = normalize(baseT);
+    baseB = normalize(baseB);
+  }
+  let anisoT = normalize(baseT * anisoDir.x + baseB * anisoDir.y);
+  let anisoB = normalize(cross(N, anisoT));
+  let tdv = dot(anisoT, V);
+  let bdv = dot(anisoB, V);
+
   let ndv = max(dot(N, V), 0.001);
+  let ccNdv = max(dot(Nc, V), 0.001);
   let a = roughness * roughness;
   let a2 = max(a * a, 0.0001);
+  let at = max(mix(a, 1.0, aniso * aniso), 0.001);
+  let ab = max(a, 0.001);
   let k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+  let halfSpread = (mat.u_ior - 1.0) * 0.025 * max(mat.u_dispersion, 0.0);
+  let iors = max(vec3f(mat.u_ior - halfSpread, mat.u_ior, mat.u_ior + halfSpread), vec3f(1.0));
   let iorRatio = (mat.u_ior - 1.0) / (mat.u_ior + 1.0);
-  let F0 = mix(vec3f(iorRatio * iorRatio), albedo.rgb, metallic);
-  let iriPhase = (1.0 - ndv) * 6.2831853 * mat.u_iridescenceIOR;
+  let iorRatios = (iors - vec3f(1.0)) / (iors + vec3f(1.0));
+  var specTint = mat.u_specularColor;
+  ${has('specularColor') ? `specTint = specTint * ${samp('specularColor')}.rgb;` : ''}
+  var dielecF0 = min(vec3f(iorRatio * iorRatio) * mat.u_specularColor, vec3f(1.0));
+  ${has('specularColor') ? 'dielecF0 = min(vec3f(iorRatio * iorRatio) * specTint, vec3f(1.0));' : ''}
+  if (halfSpread > 0.0) { dielecF0 = min(iorRatios * iorRatios * specTint, vec3f(1.0)); }
+  let F0 = mix(dielecF0 * specWeight, albedo.rgb, metallic);
+  let F90 = vec3f(mix(specWeight, 1.0, metallic));
+  let iriActive = iridescence * clamp(iriThickness * 0.02, 0.0, 1.0);
+  let iriPhase = (1.0 - ndv) * 6.2831853 * mat.u_iridescenceIOR * (iriThickness * 0.0025);
   let iriTint = vec3f(0.5) + vec3f(0.5) * cos(vec3f(iriPhase, iriPhase + 2.094395, iriPhase + 4.18879));
-  let transWeight = mat.u_transmission * (1.0 - metallic);
-  let ccR = clamp(mat.u_clearcoatRoughness, 0.04, 1.0);
+  let transWeight = clamp(transmission, 0.0, 1.0) * (1.0 - metallic);
+  var volAtten = vec3f(1.0);
+  if (transWeight > 0.0 && thickness > 0.0 && mat.u_invAttenuationDist > 0.0) {
+    let cosT = sqrt(max(1.0 - (1.0 - ndv * ndv) / max(mat.u_ior * mat.u_ior, 1.0), 0.04));
+    let pathLen = (thickness * length(obj.modelMatrix[0].xyz)) / cosT;
+    volAtten = pow(clamp(mat.u_attenuationColor, vec3f(0.0001), vec3f(1.0)), vec3f(pathLen * mat.u_invAttenuationDist));
+  }
+  let refrR = refract(-V, N, 1.0 / iors.r);
+  let refrG = refract(-V, N, 1.0 / iors.g);
+  let refrB = refract(-V, N, 1.0 / iors.b);
+  let btdfExp = min(2.0 / max(a2, 0.002), 512.0);
   let ccA2 = max(ccR * ccR * ccR * ccR, 0.0001);
-  let sheenLobe = mat.u_sheen * mat.u_sheenColor * pow(1.0 - ndv, mix(5.0, 1.5, mat.u_sheenRoughness));
+  let sheenLobe = mat.u_sheen * sheenColor * pow(1.0 - ndv, mix(5.0, 1.5, clamp(sheenRough, 0.0, 1.0)));
+  let Fv = F0 + (F90 - F0) * pow(1.0 - ndv, 5.0);
   var direct = vec3f(0.0);
 ${LOOP_W}
     let H = normalize(V + L);
     let ndl = max(dot(N, L), 0.0);
     let ndh = max(dot(N, H), 0.0);
     let vdh = max(dot(V, H), 0.0);
-    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    let D = a2 / (3.14159265 * denom * denom);
-    let G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
-    var F = F0 + (vec3f(1.0) - F0) * pow(1.0 - vdh, 5.0);
-    F = mix(F, F * (vec3f(0.5) + iriTint), mat.u_iridescence);
+    var F = F0 + (F90 - F0) * pow(1.0 - vdh, 5.0);
+    F = mix(F, F * (vec3f(0.5) + iriTint), iriActive);
     let kD = (vec3f(1.0) - F) * (1.0 - metallic) * (1.0 - transWeight);
-    let spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
-    let ccDenom = ndh * ndh * (ccA2 - 1.0) + 1.0;
+    var spec = vec3f(0.0);
+    if (aniso > 1e-4) {
+      let tdl = dot(anisoT, L);
+      let bdl = dot(anisoB, L);
+      let tdh = dot(anisoT, H);
+      let bdh = dot(anisoB, H);
+      let ab2 = at * ab;
+      let af = vec3f(ab * tdh, at * bdh, ab2 * ndh);
+      let aw2 = ab2 / max(dot(af, af), 1e-6);
+      let aD = ab2 * aw2 * aw2 / 3.14159265;
+      let ggxV = ndl * length(vec3f(at * tdv, ab * bdv, ndv));
+      let ggxL = ndv * length(vec3f(at * tdl, ab * bdl, ndl));
+      let aV = clamp(0.5 / max(ggxV + ggxL, 1e-4), 0.0, 1.0);
+      spec = F * (aD * aV);
+    } else {
+      let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+      let D = a2 / (3.14159265 * denom * denom);
+      let G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+      spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+    }
+    let ccNdl = max(dot(Nc, L), 0.0);
+    let ccNdh = max(dot(Nc, H), 0.0);
+    let ccDenom = ccNdh * ccNdh * (ccA2 - 1.0) + 1.0;
     let ccD = ccA2 / (3.14159265 * ccDenom * ccDenom);
     let ccF = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
-    let ccSpec = mat.u_clearcoat * (ccD * ccF) / max(4.0 * ndv * ndl, 0.05);
-    let layer = (kD * albedo.rgb / 3.14159265 + spec) * (1.0 - mat.u_clearcoat * ccF) + vec3f(ccSpec) + sheenLobe / 3.14159265;
-    direct = direct + layer * radiance * ndl;
+    let ccSpec = clearcoat * (ccD * ccF) / max(4.0 * ccNdv * max(ccNdl, 0.001), 0.05);
+    let baseLayer = (kD * albedo.rgb / 3.14159265 + spec + sheenLobe / 3.14159265) * (1.0 - clearcoat * ccF) * ndl + vec3f(ccSpec) * ccNdl;
+    direct = direct + baseLayer * radiance;
+    if (transWeight > 0.0) {
+      let rDots = max(vec3f(dot(refrR, L), dot(refrG, L), dot(refrB, L)), vec3f(0.0));
+      let btdf = pow(rDots, vec3f(btdfExp)) * ((btdfExp + 2.0) * 0.15915494);
+      direct = direct + transWeight * (vec3f(1.0) - Fv) * albedo.rgb * volAtten * btdf * (1.0 - clearcoat * ccF) * radiance;
+    }
   }
-  let Fv = F0 + (vec3f(1.0) - F0) * pow(1.0 - ndv, 5.0);
-  let hdr = albedo.rgb * ambientAt(N) * (1.0 - transWeight * 0.7) + direct + mat.u_emissive;
-  let outAlpha = albedo.a * mix(1.0, max(Fv.r, 0.1), transWeight);
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), outAlpha);`,
-	glsl: (graph, shadowBlock) => `${mrGLSL(graph)}
-  vec3 N = normalize(v_normal);
+  let absorb = select(0.0, clamp(1.0 - (volAtten.r + volAtten.g + volAtten.b) * 0.33333334, 0.0, 1.0), thickness > 0.0);
+  ${
+		has('envMap')
+			? `let iblBent = cross(cross(anisoT, V), anisoT);
+  let iblN = select(N, normalize(mix(N, normalize(iblBent + N * 1e-5), aniso * 0.5)), aniso > 1e-4);
+  var envBrdf = envBRDF(F0, roughness, ndv);
+  envBrdf = mix(envBrdf, envBrdf * (vec3f(0.5) + iriTint), iriActive);
+  let envSpec = sampleEnv(reflect(-V, iblN), roughness) * envBrdf;
+  let envDiff = envDiffuse(N) * albedo.rgb * (1.0 - metallic) * (1.0 - transWeight) * (vec3f(1.0) - Fv);
+  let envRefr = select(vec3f(0.0), vec3f(sampleEnv(refrR, roughness).r, sampleEnv(refrG, roughness).g, sampleEnv(refrB, roughness).b) * albedo.rgb * volAtten * (vec3f(1.0) - Fv) * transWeight, transWeight > 0.0);
+  let ccFv = 0.04 + 0.96 * pow(1.0 - ccNdv, 5.0);
+  let envCC = clearcoat * ccFv * sampleEnv(reflect(-V, Nc), ccR);
+  let envRefl = (envSpec * mix(1.0, ao, roughness) * (1.0 - clearcoat * ccFv) + envCC) * mat.u_envMapIntensity;
+  let ibl = ((envDiff * ao + envRefr) * (1.0 - clearcoat * ccFv)) * mat.u_envMapIntensity + envRefl;`
+			: ''
+	}
+  let hdr = albedo.rgb * mix(vec3f(1.0), volAtten, transWeight) * indirect * (1.0 - transWeight * 0.7 * (1.0 - absorb)) + direct${has('envMap') ? ' + ibl' : ''} + emissive;
+  let fresnelA = max(max(Fv.r, max(Fv.g, Fv.b)), 0.1);
+  let hlVec = direct + emissive${has('envMap') ? ' + envRefl' : ''};
+  let hlAlpha = clamp(max(hlVec.r, max(hlVec.g, hlVec.b)), 0.0, 1.0);
+  let outAlpha = albedo.a * mix(1.0, max(mix(fresnelA, 1.0, absorb), hlAlpha), transWeight);
+  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), outAlpha);`;
+	},
+	glsl: (graph, shadowBlock) => {
+		const tex = resolveGraphTextures(graph, physicalShading);
+		const has = (s: MaterialTextureSlot): boolean => tex.bySlot.has(s);
+		const samp = (s: MaterialTextureSlot): string => sampleSlot(tex, s, 'glsl');
+		const anisoUV = has('anisotropy') ? slotUV(tex, 'anisotropy', 'glsl') : has('normal') ? slotUV(tex, 'normal', 'glsl') : 'v_uv';
+		return `${mrGLSL(graph, physicalShading)}
   vec3 V = normalize(u_cameraPos - v_worldPos);
 ${shadowBlock}
+  float clearcoat = u_clearcoat;
+  ${has('clearcoat') ? `clearcoat *= ${samp('clearcoat')}.r;` : ''}
+  float ccR = u_clearcoatRoughness;
+  ${has('clearcoatRoughness') ? `ccR *= ${samp('clearcoatRoughness')}.g;` : ''}
+  ccR = clamp(ccR, 0.04, 1.0);
+  ${has('clearcoatNormal') ? `vec3 Nc = perturbNormal(Ng, v_worldPos, ${slotUV(tex, 'clearcoatNormal', 'glsl')}, ${samp('clearcoatNormal')}.xyz * 2.0 - vec3(1.0), u_clearcoatNormalScale * fd, u_normalSignY);` : 'vec3 Nc = Ng;'}
+  vec3 sheenColor = u_sheenColor;
+  ${has('sheenColor') ? `sheenColor *= ${samp('sheenColor')}.rgb;` : ''}
+  float sheenRough = u_sheenRoughness;
+  ${has('sheenRoughness') ? `sheenRough *= ${samp('sheenRoughness')}.a;` : ''}
+  float transmission = u_transmission;
+  ${has('transmission') ? `transmission *= ${samp('transmission')}.r;` : ''}
+  float specWeight = u_specularFactor;
+  ${has('specular') ? `specWeight *= ${samp('specular')}.a;` : ''}
+  float iridescence = u_iridescence;
+  ${has('iridescence') ? `iridescence *= ${samp('iridescence')}.r;` : ''}
+  ${has('iridescenceThickness') ? `float iriThickness = mix(u_iridescenceThicknessMin, u_iridescenceThicknessMax, ${samp('iridescenceThickness')}.g);` : 'float iriThickness = u_iridescenceThicknessMax;'}
+  float thickness = max(u_thickness, 0.0);
+  ${has('thickness') ? `thickness *= ${samp('thickness')}.g;` : ''}
+  float aniso = clamp(u_anisotropy, 0.0, 1.0);
+  float anisoC = cos(u_anisotropyRotation);
+  float anisoS = sin(u_anisotropyRotation);
+  vec2 anisoDir = vec2(anisoC, anisoS);
+  ${
+		has('anisotropy')
+			? `vec3 anisoSample = ${samp('anisotropy')}.rgb;
+  vec2 anisoRaw = anisoSample.rg * 2.0 - vec2(1.0);
+  float anisoLen = length(anisoRaw);
+  vec2 anisoUnit = anisoLen > 1e-5 ? anisoRaw / anisoLen : vec2(1.0, 0.0);
+  anisoDir = vec2(anisoC * anisoUnit.x - anisoS * anisoUnit.y, anisoS * anisoUnit.x + anisoC * anisoUnit.y);
+  aniso *= anisoSample.b;`
+			: ''
+	}
+  vec3 adp1 = dFdx(v_worldPos);
+  vec3 adp2 = dFdy(v_worldPos);
+  vec2 aduv1 = dFdx(${anisoUV});
+  vec2 aduv2 = dFdy(${anisoUV});
+  float adet = aduv1.x * aduv2.y - aduv1.y * aduv2.x;
+  vec3 baseT = abs(adet) >= 1e-10 ? (adp1 * aduv2.y - adp2 * aduv1.y) * sign(adet) : vec3(0.0);
+  vec3 baseB = abs(adet) >= 1e-10 ? (-adp1 * aduv2.x + adp2 * aduv1.x) * sign(adet) : vec3(0.0);
+  baseT -= N * dot(N, baseT);
+  baseB -= N * dot(N, baseB);
+  if (dot(baseT, baseT) < 1e-10 || dot(baseB, baseB) < 1e-10) {
+    vec3 aUp = abs(N.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+    baseT = normalize(cross(aUp, N));
+    baseB = normalize(cross(N, baseT));
+  } else {
+    baseT = normalize(baseT);
+    baseB = normalize(baseB);
+  }
+  vec3 anisoT = normalize(baseT * anisoDir.x + baseB * anisoDir.y);
+  vec3 anisoB = normalize(cross(N, anisoT));
+  float tdv = dot(anisoT, V);
+  float bdv = dot(anisoB, V);
+
   float ndv = max(dot(N, V), 0.001);
+  float ccNdv = max(dot(Nc, V), 0.001);
   float a = roughness * roughness;
   float a2 = max(a * a, 0.0001);
+  float at = max(mix(a, 1.0, aniso * aniso), 0.001);
+  float ab = max(a, 0.001);
   float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+  float halfSpread = (u_ior - 1.0) * 0.025 * max(u_dispersion, 0.0);
+  vec3 iors = max(vec3(u_ior - halfSpread, u_ior, u_ior + halfSpread), vec3(1.0));
   float iorRatio = (u_ior - 1.0) / (u_ior + 1.0);
-  vec3 F0 = mix(vec3(iorRatio * iorRatio), albedo.rgb, metallic);
-  float iriPhase = (1.0 - ndv) * 6.2831853 * u_iridescenceIOR;
+  vec3 iorRatios = (iors - vec3(1.0)) / (iors + vec3(1.0));
+  vec3 specTint = u_specularColor;
+  ${has('specularColor') ? `specTint *= ${samp('specularColor')}.rgb;` : ''}
+  vec3 dielecF0 = min(vec3(iorRatio * iorRatio) * u_specularColor, vec3(1.0));
+  ${has('specularColor') ? 'dielecF0 = min(vec3(iorRatio * iorRatio) * specTint, vec3(1.0));' : ''}
+  if (halfSpread > 0.0) dielecF0 = min(iorRatios * iorRatios * specTint, vec3(1.0));
+  vec3 F0 = mix(dielecF0 * specWeight, albedo.rgb, metallic);
+  vec3 F90 = vec3(mix(specWeight, 1.0, metallic));
+  float iriActive = iridescence * clamp(iriThickness * 0.02, 0.0, 1.0);
+  float iriPhase = (1.0 - ndv) * 6.2831853 * u_iridescenceIOR * (iriThickness * 0.0025);
   vec3 iriTint = vec3(0.5) + vec3(0.5) * cos(vec3(iriPhase, iriPhase + 2.094395, iriPhase + 4.18879));
-  float transWeight = u_transmission * (1.0 - metallic);
-  float ccR = clamp(u_clearcoatRoughness, 0.04, 1.0);
+  float transWeight = clamp(transmission, 0.0, 1.0) * (1.0 - metallic);
+  vec3 volAtten = vec3(1.0);
+  if (transWeight > 0.0 && thickness > 0.0 && u_invAttenuationDist > 0.0) {
+    float cosT = sqrt(max(1.0 - (1.0 - ndv * ndv) / max(u_ior * u_ior, 1.0), 0.04));
+    float pathLen = (thickness * length(u_modelMatrix[0].xyz)) / cosT;
+    volAtten = pow(clamp(u_attenuationColor, vec3(0.0001), vec3(1.0)), vec3(pathLen * u_invAttenuationDist));
+  }
+  vec3 refrR = refract(-V, N, 1.0 / iors.r);
+  vec3 refrG = refract(-V, N, 1.0 / iors.g);
+  vec3 refrB = refract(-V, N, 1.0 / iors.b);
+  float btdfExp = min(2.0 / max(a2, 0.002), 512.0);
   float ccA2 = max(ccR * ccR * ccR * ccR, 0.0001);
-  vec3 sheenLobe = u_sheen * u_sheenColor * pow(1.0 - ndv, mix(5.0, 1.5, u_sheenRoughness));
+  vec3 sheenLobe = u_sheen * sheenColor * pow(1.0 - ndv, mix(5.0, 1.5, clamp(sheenRough, 0.0, 1.0)));
+  vec3 Fv = F0 + (F90 - F0) * pow(1.0 - ndv, 5.0);
   vec3 direct = vec3(0.0);
 ${LOOP_G}
     vec3 H = normalize(V + L);
     float ndl = max(dot(N, L), 0.0);
     float ndh = max(dot(N, H), 0.0);
     float vdh = max(dot(V, H), 0.0);
-    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * denom * denom);
-    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
-    vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - vdh, 5.0);
-    F = mix(F, F * (vec3(0.5) + iriTint), u_iridescence);
+    vec3 F = F0 + (F90 - F0) * pow(1.0 - vdh, 5.0);
+    F = mix(F, F * (vec3(0.5) + iriTint), iriActive);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transWeight);
-    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
-    float ccDenom = ndh * ndh * (ccA2 - 1.0) + 1.0;
+    vec3 spec = vec3(0.0);
+    if (aniso > 1e-4) {
+      float tdl = dot(anisoT, L);
+      float bdl = dot(anisoB, L);
+      float tdh = dot(anisoT, H);
+      float bdh = dot(anisoB, H);
+      float ab2 = at * ab;
+      vec3 af = vec3(ab * tdh, at * bdh, ab2 * ndh);
+      float aw2 = ab2 / max(dot(af, af), 1e-6);
+      float aD = ab2 * aw2 * aw2 / 3.14159265;
+      float ggxV = ndl * length(vec3(at * tdv, ab * bdv, ndv));
+      float ggxL = ndv * length(vec3(at * tdl, ab * bdl, ndl));
+      float aV = clamp(0.5 / max(ggxV + ggxL, 1e-4), 0.0, 1.0);
+      spec = F * (aD * aV);
+    } else {
+      float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+      float D = a2 / (3.14159265 * denom * denom);
+      float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+      spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+    }
+    float ccNdl = max(dot(Nc, L), 0.0);
+    float ccNdh = max(dot(Nc, H), 0.0);
+    float ccDenom = ccNdh * ccNdh * (ccA2 - 1.0) + 1.0;
     float ccD = ccA2 / (3.14159265 * ccDenom * ccDenom);
     float ccF = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
-    float ccSpec = u_clearcoat * (ccD * ccF) / max(4.0 * ndv * ndl, 0.05);
-    vec3 layer = (kD * albedo.rgb / 3.14159265 + spec) * (1.0 - u_clearcoat * ccF) + vec3(ccSpec) + sheenLobe / 3.14159265;
-    direct += layer * radiance * ndl;
+    float ccSpec = clearcoat * (ccD * ccF) / max(4.0 * ccNdv * max(ccNdl, 0.001), 0.05);
+    vec3 baseLayer = (kD * albedo.rgb / 3.14159265 + spec + sheenLobe / 3.14159265) * (1.0 - clearcoat * ccF) * ndl + vec3(ccSpec) * ccNdl;
+    direct += baseLayer * radiance;
+    if (transWeight > 0.0) {
+      vec3 rDots = max(vec3(dot(refrR, L), dot(refrG, L), dot(refrB, L)), vec3(0.0));
+      vec3 btdf = pow(rDots, vec3(btdfExp)) * ((btdfExp + 2.0) * 0.15915494);
+      direct += transWeight * (vec3(1.0) - Fv) * albedo.rgb * volAtten * btdf * (1.0 - clearcoat * ccF) * radiance;
+    }
   }
-  vec3 Fv = F0 + (vec3(1.0) - F0) * pow(1.0 - ndv, 5.0);
-  vec3 hdr = albedo.rgb * ambientAt(N) * (1.0 - transWeight * 0.7) + direct + u_emissive;
-  float outAlpha = albedo.a * mix(1.0, max(Fv.r, 0.1), transWeight);
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), outAlpha);`,
+  float absorb = thickness > 0.0 ? clamp(1.0 - (volAtten.r + volAtten.g + volAtten.b) * 0.33333334, 0.0, 1.0) : 0.0;
+  ${
+		has('envMap')
+			? `vec3 iblBent = cross(cross(anisoT, V), anisoT);
+  vec3 iblN = aniso > 1e-4 ? normalize(mix(N, normalize(iblBent + N * 1e-5), aniso * 0.5)) : N;
+  vec3 envBrdf = envBRDF(F0, roughness, ndv);
+  envBrdf = mix(envBrdf, envBrdf * (vec3(0.5) + iriTint), iriActive);
+  vec3 envSpec = sampleEnv(reflect(-V, iblN), roughness) * envBrdf;
+  vec3 envDiff = envDiffuse(N) * albedo.rgb * (1.0 - metallic) * (1.0 - transWeight) * (vec3(1.0) - Fv);
+  vec3 envRefr = transWeight > 0.0 ? vec3(sampleEnv(refrR, roughness).r, sampleEnv(refrG, roughness).g, sampleEnv(refrB, roughness).b) * albedo.rgb * volAtten * (vec3(1.0) - Fv) * transWeight : vec3(0.0);
+  float ccFv = 0.04 + 0.96 * pow(1.0 - ccNdv, 5.0);
+  vec3 envCC = clearcoat * ccFv * sampleEnv(reflect(-V, Nc), ccR);
+  vec3 envRefl = (envSpec * mix(1.0, ao, roughness) * (1.0 - clearcoat * ccFv) + envCC) * u_envMapIntensity;
+  vec3 ibl = ((envDiff * ao + envRefr) * (1.0 - clearcoat * ccFv)) * u_envMapIntensity + envRefl;`
+			: ''
+	}
+  vec3 hdr = albedo.rgb * mix(vec3(1.0), volAtten, transWeight) * indirect * (1.0 - transWeight * 0.7 * (1.0 - absorb)) + direct${has('envMap') ? ' + ibl' : ''} + emissive;
+  float fresnelA = max(max(Fv.r, max(Fv.g, Fv.b)), 0.1);
+  vec3 hlVec = direct + emissive${has('envMap') ? ' + envRefl' : ''};
+  float hlAlpha = clamp(max(hlVec.r, max(hlVec.g, hlVec.b)), 0.0, 1.0);
+  float outAlpha = albedo.a * mix(1.0, max(mix(fresnelA, 1.0, absorb), hlAlpha), transWeight);
+  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), outAlpha);`;
+	},
 };
 
 export const customShading: ShadingModelDef = {
@@ -977,74 +2293,119 @@ export function getShadingModel(name: ShadingModel): ShadingModelDef {
 }
 
 /**
- * Compiles a typed `MaterialGraph` AST purely to WGSL for any shading model
- * (`unlit`, `lambert`, `phong`, `toon`, `pbr`, `physical`, or `custom` AST),
- * sharing one vertex shader, 128-byte `MaterialUniforms`, 3x3 PCF shadows, and ACES tone mapping.
+ * Writes the model-specific `MaterialUniforms` fields for one material. Custom graphs may read the
+ * physical fields, so they get the physical values whenever the physical model is loaded.
  */
-export function compileToWGSL(graph: MaterialGraph): string {
-	assertMaterialUniforms(graph);
-
-	const def = getShadingModel(graph.shadingModel ?? 'pbr');
-	const hasBaseTex = graph.hasBaseColorTexture === true;
-	const hasMRTex = graph.hasMetallicRoughnessTexture === true && def.metallicRoughness;
-	const alphaMask = graph.alphaMode === 'mask';
-	const usesShadows = graph.receiveShadows && def.lit;
-
-	const texBindings = [
-		hasBaseTex ? '@group(1) @binding(1) var baseColorTex: texture_2d<f32>;\n@group(1) @binding(2) var baseColorSampler: sampler;' : '',
-		hasMRTex ? '@group(1) @binding(3) var mrTex: texture_2d<f32>;\n@group(1) @binding(4) var mrSampler: sampler;' : '',
-	].filter(Boolean).join('\n');
-
-	const rawBody = def.wgsl(graph, '');
-	const body = usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, in.worldPos, N)', '1.0');
-
-	return `${FRAME_WGSL}
-struct ObjectUniforms {
-  modelMatrix: mat4x4f,
-  normalMatrix: mat4x4f,
+export function packModelUniforms(def: ShadingModelDef, material: MaterialData, out: Float32Array): void {
+	(def.pack ?? (def.name === 'custom' ? shadingModels?.get('physical')?.pack : undefined))?.(material, out);
 }
-struct MaterialUniforms {
-  u_baseColor: vec4f,
-  u_metallic: f32,
-  u_roughness: f32,
-  u_ior: f32,
-  u_transmission: f32,
-  u_emissive: vec3f,
-  u_alphaCutoff: f32,
-  u_specularColor: vec3f,
-  u_shininess: f32,
-  u_sheenColor: vec3f,
-  u_sheen: f32,
-  u_clearcoat: f32,
-  u_clearcoatRoughness: f32,
-  u_sheenRoughness: f32,
-  u_iridescence: f32,
-  u_toonSteps: f32,
-  u_rimStrength: f32,
-  u_iridescenceIOR: f32,
-  u_pad0: f32,
-  u_custom0: vec4f,
+
+/**
+ * Compiles a typed `MaterialGraph` AST purely to WGSL for any shading model
+ * (`unlit`, `lambert`, `phong`, `toon`, `matcap`, `pbr`, `physical`, or `custom` AST),
+ * sharing one vertex shader, 192-byte base `MaterialUniforms`, PCF shadows, and ACES tone mapping.
+ * With `vsm` (from `createVSMShaders`), shadow receivers sample variance shadow maps instead of PCF.
+ */
+/** Material uniform block, its binding and the material's texture bindings (WGSL group 1). */
+function materialDeclsWGSL(tex: ResolvedTextures): string {
+	const uvCount = tex.uvTransformCount;
+	return `struct MaterialUniforms {
+${[...MATERIAL_UNIFORMS].map(([n, t]) => `  ${n}: ${t},`).join('\n')}${uvCount > 0 ? `\n  u_uvTransforms: array<vec4f, ${uvCount * 2}>,` : ''}
 }
-@group(0) @binding(0) var<uniform> frame: FrameUniforms;
-${usesShadows ? '@group(0) @binding(1) var shadowMap: texture_depth_2d;\n@group(0) @binding(2) var shadowSampler: sampler_comparison;' : ''}
 @group(1) @binding(0) var<uniform> mat: MaterialUniforms;
-${texBindings}
-@group(2) @binding(0) var<uniform> obj: ObjectUniforms;
+${tex.declared
+	.map((m) => `@group(1) @binding(${1 + m.index * 2}) var ${m.slot}Tex: texture_${tex.bySlot.get(m.slot)?.cube ? 'cube' : '2d'}<f32>;\n@group(1) @binding(${2 + m.index * 2}) var ${m.slot}Sampler: sampler;`)
+	.join('\n')}
+${uvCount > 0 ? UV_XFORM_WGSL : ''}`;
+}
 
-struct VSIn {
+/** Material uniforms and samplers (GLSL fragment stage). */
+function materialDeclsGLSL(tex: ResolvedTextures): string {
+	const uvCount = tex.uvTransformCount;
+	return `${[...MATERIAL_UNIFORMS].map(([n, t]) => `uniform ${t === 'f32' ? 'float' : t.slice(0, 4)} ${n};`).join('\n')}${uvCount > 0 ? `\nuniform vec4 u_uvTransforms[${uvCount * 2}];` : ''}
+${tex.declared.map((m) => `uniform sampler${tex.bySlot.get(m.slot)?.cube ? 'Cube' : '2D'} u_${m.slot}Tex;`).join('\n')}`;
+}
+
+/** The vertex inputs every material pipeline reads. */
+const vsInWGSL = (tex: ResolvedTextures): string => `struct VSIn {
   @location(0) pos: vec3f,
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) inst0: vec4f,
   @location(4) inst1: vec4f,
   @location(5) inst2: vec4f,
-  @location(6) inst3: vec4f,
+  @location(6) inst3: vec4f,${uvLines(tex, (k) => `\n  @location(${6 + k}) uv${k}: vec2f,`)}
+}`;
+const vsInGLSL = (tex: ResolvedTextures): string => `layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_inst0;
+layout(location = 4) in vec4 a_inst1;
+layout(location = 5) in vec4 a_inst2;
+layout(location = 6) in vec4 a_inst3;${uvLines(tex, (k) => `\nlayout(location = ${6 + k}) in vec2 a_uv${k};`)}`;
+
+/** `albedo` from the base color, `baseColorTexture` and the alpha map's green channel. */
+function albedoLines(graph: MaterialGraph, tex: ResolvedTextures, wgsl: boolean): string {
+	const t = wgsl ? 'wgsl' : 'glsl';
+	return `  ${wgsl ? 'var' : 'vec4'} albedo = ${emitExpr(graph.baseColor, t)};
+  ${tex.bySlot.has('baseColor') ? `albedo = albedo * ${sampleSlot(tex, 'baseColor', t)};` : ''}
+  ${tex.bySlot.has('alpha') ? `albedo.a = albedo.a * ${sampleSlot(tex, 'alpha', t)}.g;` : ''}`;
 }
+const discardLine = (wgsl: boolean): string => (wgsl ? 'if (albedo.a < mat.u_alphaCutoff) { discard; }' : 'if (albedo.a < u_alphaCutoff) discard;');
+
+export function compileToWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
+	assertMaterialUniforms(graph);
+
+	const def = getShadingModel(graph.shadingModel ?? 'pbr');
+	const tex = resolveGraphTextures(graph, def);
+	const hasBumpTex = tex.bySlot.has('bump');
+	const hasNormalTex = tex.bySlot.has('normal');
+	const hasCCNormalTex = tex.bySlot.has('clearcoatNormal');
+	const hasOccTex = tex.bySlot.has('occlusion');
+	const hasEmissiveTex = tex.bySlot.has('emissive');
+	const alphaMask = graph.alphaMode === 'mask';
+	const usesShadows = graph.receiveShadows && def.lit;
+	const vsmShadows = usesShadows ? vsm : undefined;
+	const uvCount = tex.uvTransformCount;
+
+	const localPosW = extraMaps?.disp(tex, true, uvCount)?.[1] ?? 'in.pos';
+
+	const usesN = def.lit || !!def.normals;
+	const osn = usesN && hasNormalTex && graph.objectSpaceNormals && extraMapsOn() ? extraMaps!.osn(tex, true) : undefined;
+	const normalBlockW = !usesN
+		? ''
+		: hasBumpTex || hasNormalTex
+			? [
+					'var N = Ng;',
+					extraMaps?.bump(tex, true),
+					osn
+						? osn[2]
+						: hasNormalTex
+						? `N = perturbNormal(N, in.worldPos, ${slotUV(tex, 'normal', 'wgsl')}, ${sampleSlot(tex, 'normal', 'wgsl')}.xyz * 2.0 - vec3f(1.0), mat.u_normalScale * fd, mat.u_normalSignY);`
+						: '',
+				]
+					.filter(Boolean)
+					.join('\n  ')
+			: 'let N = Ng;';
+
+	const rawBody = def.wgsl(graph, '');
+	const body = usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, in.worldPos, Ng)', '1.0');
+
+	return `${FRAME_WGSL}
+struct ObjectUniforms {
+  modelMatrix: mat4x4f,
+  normalMatrix: mat4x4f,
+}
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+${usesShadows && !vsmShadows ? '@group(0) @binding(1) var shadowMap: texture_depth_2d;\n@group(0) @binding(2) var shadowSampler: sampler_comparison;' : ''}
+@group(2) @binding(0) var<uniform> obj: ObjectUniforms;
+${materialDeclsWGSL(tex)}
+${vsInWGSL(tex)}
 struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) worldPos: vec3f,
   @location(1) normal: vec3f,
-  @location(2) uv: vec2f,
+  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${osn?.[0] ?? ''}
 }
 
 @vertex
@@ -1052,10 +2413,10 @@ fn vs_main(in: VSIn) -> VSOut {
   var out: VSOut;
   let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
   let worldMat = obj.modelMatrix * instMat;
-  let worldP = worldMat * vec4f(in.pos, 1.0);
+  let worldP = worldMat * vec4f(${localPosW}, 1.0);
   out.worldPos = worldP.xyz;
   out.normal = normalize((obj.normalMatrix * (instMat * vec4f(in.normal, 0.0))).xyz);
-  out.uv = in.uv;
+  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}${osn?.[1] ?? ''}
   out.clipPos = frame.viewProj * worldP;
   return out;
 }
@@ -1070,27 +2431,27 @@ fn acesToneMap(x: vec3f) -> vec3f {
 }
 
 ${LIGHT_HELPERS_WGSL}
-${usesShadows ? SHADOW_HELPER_WGSL : ''}
+${vsmShadows?.wgsl ?? (usesShadows ? SHADOW_HELPER_WGSL : '')}
+${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_WGSL : ''}
+${extraMaps?.helpers(tex, true, def.metallicRoughness) ?? ''}
 
 @fragment
-fn fs_main(in: VSOut) -> @location(0) vec4f {
-  var albedo = ${emitExpr(graph.baseColor, 'wgsl')};
-  ${hasBaseTex ? 'albedo = albedo * textureSample(baseColorTex, baseColorSampler, in.uv);' : ''}
-  ${alphaMask ? 'if (albedo.a < mat.u_alphaCutoff) { discard; }' : ''}
+fn fs_main(in: VSOut${graph.doubleSided ? ', @builtin(front_facing) ff: bool' : ''}) -> @location(0) vec4f {
+  let fd = ${graph.doubleSided ? 'select(-1.0, 1.0, ff)' : '1.0'};
+${albedoLines(graph, tex, true)}
+  ${usesN ? 'let Ng = normalize(in.normal) * fd;' : ''}
+  ${normalBlockW}
+  ${hasOccTex ? `let ao = mix(1.0, ${sampleSlot(tex, 'occlusion', 'wgsl')}.r, mat.u_occlusionStrength);` : def.lit ? 'let ao = 1.0;' : ''}
+  ${def.lit ? `let indirect = (ambientAt(N)${extraMaps?.light(tex, true) ?? ''}) * ao;` : ''}
+  ${hasEmissiveTex ? `let emissive = mat.u_emissive * ${sampleSlot(tex, 'emissive', 'wgsl')}.rgb;` : def.name !== 'custom' ? 'let emissive = mat.u_emissive;' : ''}
+  ${alphaMask ? discardLine(true) : ''}
 ${body}
 }`;
 }
 
 /** Compiles the dedicated depth-only directional shadow pass shader to WGSL. */
 export function compileShadowToWGSL(): string {
-	return `${FRAME_WGSL}
-struct ObjectUniforms {
-  modelMatrix: mat4x4f,
-  normalMatrix: mat4x4f,
-}
-@group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(2) @binding(0) var<uniform> obj: ObjectUniforms;
-
+	return `${SHADOW_PASS_HEAD_WGSL}
 struct VSIn {
   @location(0) pos: vec3f,
   @location(3) inst0: vec4f,
@@ -1107,100 +2468,272 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4f {
 }
 
 /** Compiles the exact same typed `MaterialGraph` AST to GLSL 300 es for every shading model. */
-export function compileToGLSL300(graph: MaterialGraph): { vertex: string; fragment: string } {
+export function compileToGLSL300(graph: MaterialGraph, vsm?: VSMShaders): { vertex: string; fragment: string } {
 	assertMaterialUniforms(graph);
 
 	const def = getShadingModel(graph.shadingModel ?? 'pbr');
-	const hasBaseTex = graph.hasBaseColorTexture === true;
-	const hasMRTex = graph.hasMetallicRoughnessTexture === true && def.metallicRoughness;
+	const tex = resolveGraphTextures(graph, def);
+	const hasBumpTex = tex.bySlot.has('bump');
+	const hasNormalTex = tex.bySlot.has('normal');
+	const hasCCNormalTex = tex.bySlot.has('clearcoatNormal');
+	const hasOccTex = tex.bySlot.has('occlusion');
+	const hasEmissiveTex = tex.bySlot.has('emissive');
 	const alphaMask = graph.alphaMode === 'mask';
 	const usesShadows = graph.receiveShadows && def.lit;
+	const vsmShadows = usesShadows ? vsm : undefined;
+	const uvCount = tex.uvTransformCount;
+
+	const [dispDecl, localPosG] = extraMaps?.disp(tex, false, uvCount) ?? ['', 'a_pos'];
+	const usesN = def.lit || !!def.normals;
+	const osn = usesN && hasNormalTex && graph.objectSpaceNormals && extraMapsOn() ? extraMaps!.osn(tex, false) : undefined;
 
 	const vertex = `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in vec2 a_uv;
-layout(location = 3) in vec4 a_inst0;
-layout(location = 4) in vec4 a_inst1;
-layout(location = 5) in vec4 a_inst2;
-layout(location = 6) in vec4 a_inst3;
+${vsInGLSL(tex)}
 uniform mat4 u_viewProj;
 uniform mat4 u_modelMatrix;
-uniform mat4 u_normalMatrix;
+uniform mat4 u_normalMatrix;${dispDecl}
 out vec3 v_worldPos;
 out vec3 v_normal;
-out vec2 v_uv;
+out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${osn?.[0] ?? ''}
 void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
-  vec4 worldP = u_modelMatrix * (instMat * vec4(a_pos, 1.0));
+  vec4 worldP = u_modelMatrix * (instMat * vec4(${localPosG}, 1.0));
   v_worldPos = worldP.xyz;
   v_normal = normalize((u_normalMatrix * (instMat * vec4(a_normal, 0.0))).xyz);
-  v_uv = a_uv;
+  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}${osn?.[1] ?? ''}
   gl_Position = u_viewProj * worldP;
 }`;
 
+	const normalBlockG = !usesN
+		? ''
+		: hasBumpTex || hasNormalTex
+			? [
+					'vec3 N = Ng;',
+					extraMaps?.bump(tex, false),
+					osn
+						? osn[2]
+						: hasNormalTex
+						? `N = perturbNormal(N, v_worldPos, ${slotUV(tex, 'normal', 'glsl')}, ${sampleSlot(tex, 'normal', 'glsl')}.xyz * 2.0 - vec3(1.0), u_normalScale * fd, u_normalSignY);`
+						: '',
+				]
+					.filter(Boolean)
+					.join('\n  ')
+			: 'vec3 N = Ng;';
+
 	const rawBody = def.glsl(graph, '');
-	const body = usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, v_worldPos, N)', '1.0');
+	const body = usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, v_worldPos, Ng)', '1.0');
 
 	const fragment = `#version 300 es
 precision highp float;
 precision highp sampler2DShadow;
 in vec3 v_worldPos;
 in vec3 v_normal;
-in vec2 v_uv;
+in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}
 ${FRAME_GLSL}
-uniform vec4 u_baseColor;
-uniform float u_metallic;
-uniform float u_roughness;
-uniform float u_ior;
-uniform float u_transmission;
-uniform vec3 u_emissive;
-uniform float u_alphaCutoff;
-uniform vec3 u_specularColor;
-uniform float u_shininess;
-uniform vec3 u_sheenColor;
-uniform float u_sheen;
-uniform float u_clearcoat;
-uniform float u_clearcoatRoughness;
-uniform float u_sheenRoughness;
-uniform float u_iridescence;
-uniform float u_toonSteps;
-uniform float u_rimStrength;
-uniform float u_iridescenceIOR;
-uniform vec4 u_custom0;
-${usesShadows ? 'uniform sampler2DShadow u_shadowMap;' : ''}
-${hasBaseTex ? 'uniform sampler2D u_baseColorTex;' : ''}
-${hasMRTex ? 'uniform sampler2D u_mrTex;' : ''}
+uniform mat4 u_modelMatrix;
+${materialDeclsGLSL(tex)}
+${usesShadows && !vsmShadows ? 'uniform sampler2DShadow u_shadowMap;' : ''}
 out vec4 fragColor;
 vec3 acesToneMap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 ${LIGHT_HELPERS_GLSL}
-${usesShadows ? SHADOW_HELPER_GLSL : ''}
+${vsmShadows?.glsl ?? (usesShadows ? SHADOW_HELPER_GLSL : '')}
+${uvCount > 0 ? UV_XFORM_GLSL : ''}
+${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_GLSL : ''}
+${extraMaps?.helpers(tex, false, def.metallicRoughness) ?? ''}
 void main() {
-  vec4 albedo = ${emitExpr(graph.baseColor, 'glsl')};
-  ${hasBaseTex ? 'albedo *= texture(u_baseColorTex, v_uv);' : ''}
-  ${alphaMask ? 'if (albedo.a < u_alphaCutoff) discard;' : ''}
+  float fd = ${graph.doubleSided ? 'gl_FrontFacing ? 1.0 : -1.0' : '1.0'};
+${albedoLines(graph, tex, false)}
+  ${usesN ? 'vec3 Ng = normalize(v_normal) * fd;' : ''}
+  ${normalBlockG}
+  ${hasOccTex ? `float ao = mix(1.0, ${sampleSlot(tex, 'occlusion', 'glsl')}.r, u_occlusionStrength);` : def.lit ? 'float ao = 1.0;' : ''}
+  ${def.lit ? `vec3 indirect = (ambientAt(N)${extraMaps?.light(tex, false) ?? ''}) * ao;` : ''}
+  ${hasEmissiveTex ? `vec3 emissive = u_emissive * ${sampleSlot(tex, 'emissive', 'glsl')}.rgb;` : def.name !== 'custom' ? 'vec3 emissive = u_emissive;' : ''}
+  ${alphaMask ? discardLine(false) : ''}
 ${body}
 }`;
 
 	return { vertex, fragment };
 }
 
-/** Compiles the dedicated depth-only directional shadow pass shader to GLSL 300 es. */
-export function compileShadowToGLSL300(): { vertex: string; fragment: string } {
+/**
+ * Shadow-pass shader for one material's shadow casters, for materials whose silhouette differs from their
+ * mesh: `alphaMode: 'mask'` (base color, `baseColorTexture` alpha and `alphaTexture` green are tested against
+ * `alphaCutoff`, as in the main pass) and displacement maps (applied in the vertex stage, as in the main pass).
+ * `moments` writes VSM depth moments, as the VSM moment pass does. The graph lists only the textures the
+ * shadow pass needs. Pipelines take `shadowPass: true, shadowMaterial: true`.
+ */
+export function compileShadowCasterToWGSL(graph: MaterialGraph, moments: boolean): string {
+	const tex = resolveGraphTextures(graph, getShadingModel(graph.shadingModel ?? 'pbr'));
+	const mask = graph.alphaMode === 'mask';
+	return `${SHADOW_PASS_HEAD_WGSL}${materialDeclsWGSL(tex)}
+${vsInWGSL(tex)}
+struct VSOut {
+  @builtin(position) clipPos: vec4f,
+  @location(0) d: f32,
+  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}
+}
+@vertex
+fn vs_shadow(in: VSIn) -> VSOut {
+  var out: VSOut;
+  let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
+  let c = frame.lightViewProj * (obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0)));
+  out.clipPos = c;
+  let k = frame.shadowParams.w;
+  out.d = select(c.z, c.w * k, k > 0.0);
+  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}
+  return out;
+}
+@fragment
+fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {
+${mask ? `${albedoLines(graph, tex, true)}\n  ${discardLine(true)}\n` : ''}${moments ? '  return vec4f(in.d, in.d * in.d, 0.0, 1.0);\n' : ''}}`;
+}
+
+/** `compileShadowCasterToWGSL` for GLSL 300 es. */
+export function compileShadowCasterToGLSL300(graph: MaterialGraph, moments: boolean): { vertex: string; fragment: string } {
+	const tex = resolveGraphTextures(graph, getShadingModel(graph.shadingModel ?? 'pbr'));
+	const [dispDecl, localPos] = extraMaps?.disp(tex, false, tex.uvTransformCount) ?? ['', 'a_pos'];
+	const mask = graph.alphaMode === 'mask';
 	return {
 		vertex: `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 3) in vec4 a_inst0;
-layout(location = 4) in vec4 a_inst1;
-layout(location = 5) in vec4 a_inst2;
-layout(location = 6) in vec4 a_inst3;
+${vsInGLSL(tex)}
 uniform mat4 u_lightViewProj;
 uniform mat4 u_modelMatrix;
+uniform vec4 u_shadowParams;${dispDecl}
+out float v_d;
+out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}
 void main() {
+  mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
+  vec4 c = u_lightViewProj * (u_modelMatrix * (instMat * vec4(${localPos}, 1.0)));
+  gl_Position = c;
+  v_d = u_shadowParams.w > 0.0 ? c.w * u_shadowParams.w : c.z;
+  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}
+}`,
+		fragment: `#version 300 es
+precision highp float;
+in float v_d;
+in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}
+${materialDeclsGLSL(tex)}
+${tex.uvTransformCount > 0 ? UV_XFORM_GLSL : ''}
+${moments ? 'out vec4 fragColor;\n' : ''}void main() {
+${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${moments ? '  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);\n' : ''}}`,
+	};
+}
+
+/**
+ * Shaders for `scene.background` textures (the renderer's `useBackgroundTextures` registers them): a fullscreen
+ * triangle, drawn first with no depth test. `'sky'` (2D equirectangular) and `'cube'` look the texture up along the
+ * view ray, from the object uniforms' model matrix (the inverse view-projection), turned by `u_envMapRotation` and
+ * blurred by `u_roughness` like an environment map; `'screen'` stretches the base-color slot over the view. The
+ * color is scaled by `u_envMapIntensity`, then tone mapped when `u_metallic` is 1 (HDR and linear textures).
+ */
+export function createBackgroundShaders(mode: 'sky' | 'cube' | 'screen'): ShaderSources {
+	const screen = mode === 'screen';
+	const meta: MaterialTextureSlotMeta = screen ? { index: 0, slot: 'baseColor' } : { index: 23, slot: 'envMap' };
+	const tex: ResolvedTextures = {
+		bySlot: new Map([[meta.slot, { slot: meta.slot, source: meta, uvSet: 0, uvTransform: screen ? 0 : undefined, cube: mode === 'cube' }]]),
+		declared: [meta],
+		uvSets: 0,
+		uvTransformCount: screen ? 1 : 0,
+	};
+	// Blur: the sky averaged over a cone (tangent radius u_roughness) of 32 golden-angle taps, at a matching mip level.
+	const blur = (w: boolean): string => {
+		const [v3, f, m, vec] = w ? ['let', 'let', 'mat.', 'vec3f'] : ['vec3', 'float', '', 'vec3'];
+		return `${w ? 'fn bgSky(dir: vec3f) -> vec3f' : 'vec3 bgSky(vec3 dir)'} {
+  ${f} b = ${m}u_roughness;
+  if (b <= 0.0) { return sampleEnv(dir, 0.0); }
+  ${v3} n = normalize(dir);
+  ${f} p = step(0.9, abs(n.y));
+  ${v3} t = normalize(cross(${vec}(p, 1.0 - p, 0.0), n));
+  ${v3} s = cross(n, t);
+  ${w ? 'var c = vec3f(0.0);' : 'vec3 c = vec3(0.0);'}
+  for (${w ? 'var i = 0; i < 32; i++' : 'int i = 0; i < 32; i++'}) {
+    ${f} k = ${w ? 'f32' : 'float'}(i);
+    ${f} a = k * 2.39996;
+    c += sampleEnv(n + (t * cos(a) + s * sin(a)) * (sqrt((k + 0.5) / 32.0) * b), b);
+  }
+  return c / 32.0;
+}`;
+	};
+	// The view ray runs from the nearer to the farther of two points on it (so either depth convention works).
+	const ray = (w: boolean): string => {
+		const [v4, v3, m, p, n, cam] = w ? ['let', 'let', 'obj.modelMatrix', 'vec4f', 'in.ndc', 'frame.cameraPos'] : ['vec4', 'vec3', 'u_modelMatrix', 'vec4', 'v_ndc', 'u_cameraPos'];
+		return `${v4} ra = ${m} * ${p}(${n}, 0.25, 1.0);
+  ${v4} rb = ${m} * ${p}(${n}, 0.75, 1.0);
+  ${v3} pa = ra.xyz / ra.w;
+  ${v3} pb = rb.xyz / rb.w;
+  ${v3} d = (pb - pa) * sign(dot(pb - pa, pa + pb - 2.0 * ${cam}));`;
+	};
+	const color = (w: boolean): string =>
+		screen
+			? // d * 0.0 keeps the frame and object uniforms in WebGPU's automatic layout.
+				`${w ? 'let' : 'vec3'} c = ${sampleSlotAt(tex, 'baseColor', `uvXform(${w ? 'vec2f(in.ndc.x, -in.ndc.y)' : 'vec2(v_ndc.x, -v_ndc.y)'} * 0.5 + 0.5, 0${w ? 'u' : ''})`, w ? 'wgsl' : 'glsl')}.rgb * ${w ? 'mat.' : ''}u_envMapIntensity + d * 0.0;`
+			: `${w ? 'let' : 'vec3'} c = bgSky(d) * ${w ? 'mat.' : ''}u_envMapIntensity;`;
+	return {
+		wgsl: `${FRAME_WGSL}
+struct ObjectUniforms {
+  modelMatrix: mat4x4f,
+  normalMatrix: mat4x4f,
+}
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(2) @binding(0) var<uniform> obj: ObjectUniforms;
+${materialDeclsWGSL(tex)}
+${vsInWGSL(tex)}
+struct VSOut {
+  @builtin(position) clipPos: vec4f,
+  @location(0) ndc: vec2f,
+}
+@vertex
+fn vs_main(in: VSIn) -> VSOut {
+  var out: VSOut;
+  out.clipPos = vec4f(in.pos.xy, 0.0, 1.0);
+  out.ndc = in.pos.xy;
+  return out;
+}
+fn acesToneMap(x: vec3f) -> vec3f {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
+${screen ? '' : `${envHelpersWGSL('envMap', false, mode === 'cube')}\n${blur(true)}`}
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4f {
+  ${ray(true)}
+  ${color(true)}
+  return vec4f(pow(select(c, acesToneMap(c), mat.u_metallic > 0.5), vec3f(1.0 / 2.2)), 1.0);
+}`,
+		glslVertex: `#version 300 es
+precision highp float;
+${vsInGLSL(tex)}
+out vec2 v_ndc;
+void main() {
+  v_ndc = a_pos.xy;
+  gl_Position = vec4(a_pos.xy, 0.0, 1.0);
+}`,
+		glslFragment: `#version 300 es
+precision highp float;
+in vec2 v_ndc;
+${FRAME_GLSL}
+uniform mat4 u_modelMatrix;
+${materialDeclsGLSL(tex)}
+out vec4 fragColor;
+vec3 acesToneMap(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+${screen ? UV_XFORM_GLSL : `${envHelpersGLSL('envMap', false, mode === 'cube')}\n${blur(false)}`}
+void main() {
+  ${ray(false)}
+  ${color(false)}
+  fragColor = vec4(pow(u_metallic > 0.5 ? acesToneMap(c) : c, vec3(1.0 / 2.2)), 1.0);
+}`,
+	};
+}
+
+/** Compiles the dedicated depth-only directional shadow pass shader to GLSL 300 es. */
+export function compileShadowToGLSL300(): { vertex: string; fragment: string } {
+	return {
+		vertex: `${SHADOW_VS_GLSL}void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
   gl_Position = u_lightViewProj * (u_modelMatrix * (instMat * vec4(a_pos, 1.0)));
 }`,

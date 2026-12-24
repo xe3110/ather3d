@@ -23,22 +23,39 @@ import type {
 	ResourceHandle,
 	SceneGraph,
 	SceneNode,
+	SkeletonData,
 	TextureData,
+	TextureTransform,
 } from '../core/index.ts';
+import type { Mat4 } from '../math/index.ts';
 import type { deformGeometry } from '../animation/index.ts';
-import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend } from '../hal/index.ts';
+import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineTextureSlot } from '../hal/index.ts';
 import {
+	compileShadowCasterToGLSL300,
+	compileShadowCasterToWGSL,
 	compileShadowToGLSL300,
 	compileShadowToWGSL,
 	compileToGLSL300,
 	compileToWGSL,
+	createBackgroundShaders,
 	createStandardPBRMaterial,
 	FRAME_LAYOUT,
 	getShadingModel,
+	createVSMShaders,
+	MATERIAL_TEXTURE_SLOT_COUNT,
+	MATERIAL_UNIFORM_FLOATS,
+	materialTextureKey,
+	packModelUniforms,
+	slotAllowedForModel,
+	textureSlotsOf,
 	MAX_LIGHTS,
 	MAX_SHADOW_TILES,
 	type CustomShaderSpec,
 	type MaterialGraph,
+	type MaterialTextureBinding,
+	type MaterialTextureSlot,
+	type ShadingModelDef,
+	type VSMShaders,
 } from '../shading/index.ts';
 
 type DirectLight = DirectionalLightAttachment | PointLightAttachment | SpotLightAttachment;
@@ -53,8 +70,167 @@ const POINT_SHADOW_FACES: ReadonlyArray<{ readonly dir: Vec3; readonly up: Vec3 
 	{ dir: [0, 0, -1], up: [0, 1, 0] },
 ];
 
-/** Shadow-map filtering, named after the matching Three.js shadow map types. */
-export type ShadowType = 'basic' | 'pcf' | 'pcf-soft';
+/**
+ * Shadow-map filtering, named after the matching Three.js shadow map types. `'vsm'` (variance shadow
+ * maps) needs `useVSMShadows()` and 16-bit float render targets; without them it falls back to `'pcf-soft'`.
+ */
+export type ShadowType = 'basic' | 'pcf' | 'pcf-soft' | 'vsm';
+
+/** VSM light bleeding reduction: the part of the Chebyshev estimate cut off as fully shadowed. */
+const VSM_BLEED = 0.3;
+
+interface VSMResources {
+	/** Moment atlas the moment pass draws into and the main pass samples. */
+	readonly moments: GPUTextureRef;
+	/** Pipelines of the moment pass: back faces only, and both faces (for double-sided meshes). */
+	readonly depth: readonly [GPUPipelineRef, GPUPipelineRef, GPUPipelineRef];
+	/** Blurs the moment atlas: horizontally into a temp atlas, then vertically back. `fu` is the frame uniforms. */
+	blur(fu: Float32Array): void;
+	dispose(): void;
+}
+
+let vsmSupport: { readonly shaders: VSMShaders; create(b: GraphicsBackend, w: number, h: number): VSMResources } | undefined;
+
+/**
+ * Enables `shadowType: 'vsm'` (variance shadow maps): blurred, smooth shadow edges at a fixed cost per
+ * frame. Call once before rendering; apps that never call it leave VSM out of their bundle.
+ */
+export function useVSMShadows(): void {
+	vsmSupport ??= {
+		shaders: createVSMShaders(),
+		create(b, width, height) {
+			const { depth, blur } = this.shaders;
+			const identity = createMat4();
+			const moments = (label: string): GPUTextureRef => b.createTexture({ label, width, height, format: 'rg16float', usage: 'render-target', wrapS: 'clamp-to-edge', wrapT: 'clamp-to-edge' });
+			const pipeline = (label: string, shaderId: number, isBlur: boolean, cullMode: 'none' | 'front' | 'back' = 'none'): GPUPipelineRef =>
+				b.createPipeline({
+					label,
+					shaderId,
+					cullMode,
+					depthWrite: !isBlur,
+					shadowPass: true,
+					colorTarget: 'rg16float',
+					...(isBlur ? { depthTest: false } : {}),
+				});
+			const a = moments('VSMMoments');
+			const t = moments('VSMBlurTemp');
+			const depthShader = b.createShader({ label: 'VSMMomentPipeline', ...depth });
+			const depthPipes = [pipeline('VSMMomentPipeline', depthShader, false, 'front'), pipeline('VSMMomentPipeline2', depthShader, false), pipeline('VSMMomentPipeline3', depthShader, false, 'back')] as const;
+			const blurPipe = pipeline('VSMBlurPipeline', b.createShader({ label: 'VSMBlurPipeline', ...blur }), true);
+			// A fullscreen triangle in the standard 32-byte vertex layout.
+			const vb = b.createBuffer({ label: 'ather3d:fullscreenTri', byteLength: 96, usage: 'vertex', initialData: new Float32Array([-1, -1, 0, 0, 0, 0, 0, 0, 3, -1, 0, 0, 0, 0, 0, 0, -1, 3, 0, 0, 0, 0, 0, 0]) });
+			const ib = b.createBuffer({ label: 'ather3d:fullscreenTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
+			return {
+				moments: a,
+				depth: depthPipes,
+				blur(fu) {
+					for (let dir = 0; dir < 2; dir++) {
+						fu[FRAME_LAYOUT.shadowParams + 3] = dir;
+						b.setFrameUniforms(fu, dir ? t : a);
+						b.beginPass({ label: dir ? 'VSMBlurV' : 'VSMBlurH', kind: 'shadow', clearColor: [1, 1, 1, 1], colorTexture: dir ? a : t });
+						b.bindPipeline(blurPipe);
+						b.setObjectUniforms(identity, identity);
+						b.bindGeometry(vb, ib, 'uint16');
+						b.drawIndexed(3);
+						b.endPass();
+					}
+				},
+				dispose() {
+					b.destroyTexture(a);
+					b.destroyTexture(t);
+					b.destroyBuffer(vb);
+					b.destroyBuffer(ib);
+					depthPipes.forEach((q) => b.destroyPipeline(q));
+					b.destroyPipeline(blurPipe);
+				},
+			};
+		},
+	};
+}
+
+/** Draws a `scene.background` texture over the whole view; made per renderer by `useBackgroundTextures()`. */
+interface BackgroundResources {
+	/** `mu` is scratch space for the material block (intensity, rotation, blurriness and the tone-map flag). */
+	draw(scene: SceneGraph, viewProj: Mat4, mu: Float32Array): void;
+	dispose(): void;
+}
+
+let backgroundSupport: ((b: GraphicsBackend) => BackgroundResources) | undefined;
+
+/**
+ * Lets `scene.background` be a texture: an equirectangular sky, a cube, or (with `scene.backgroundMapping =
+ * 'screen'`) an image stretched over the view. Call once before rendering; colors work without it, and apps that
+ * never call it leave the background shaders out of their bundle. `importThreeScene()` calls it for a texture background.
+ */
+export function useBackgroundTextures(): void {
+	backgroundSupport ??= (b) => {
+		const pipes = new Map<string, GPUPipelineRef>();
+		const identity = createMat4();
+		const inv = createMat4();
+		// A fullscreen triangle in the standard 32-byte vertex layout.
+		const vb = b.createBuffer({ label: 'ather3d:backgroundTri', byteLength: 96, usage: 'vertex', initialData: new Float32Array([-1, -1, 0, 0, 0, 0, 0, 0, 3, -1, 0, 0, 0, 0, 0, 0, -1, 3, 0, 0, 0, 0, 0, 0]) });
+		const ib = b.createBuffer({ label: 'ather3d:backgroundTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
+		const refs: (GPUTextureRef | null)[] = new Array(MATERIAL_TEXTURE_SLOT_COUNT).fill(null);
+		return {
+			draw(scene, viewProj, mu) {
+				const data = (scene.background as ResourceHandle<TextureData>).value;
+				const tex = _uploadedTextures.get(data);
+				if (!tex) return;
+				const mode = data.cube ? 'cube' : scene.backgroundMapping === 'screen' ? 'screen' : 'sky';
+				const slot = mode === 'screen' ? 0 : 23;
+				let p = pipes.get(mode);
+				if (!p) {
+					const label = `Background:${mode}`;
+					p = b.createPipeline({
+						label,
+						shaderId: b.createShader({ label, ...createBackgroundShaders(mode) }),
+						cullMode: 'none',
+						depthWrite: false,
+						depthTest: false,
+						shadowPass: false,
+						receiveShadows: false,
+						materialTextures: [{ slot, glslName: slot ? 'u_envMapTex' : 'u_baseColorTex', fallback: 'white', ...(mode === 'cube' ? { cube: true } : {}) }],
+					});
+					pipes.set(mode, p);
+				}
+				b.bindPipeline(p);
+				mu.fill(0, 0, MATERIAL_UNIFORM_FLOATS);
+				mu[4] = data.format.endsWith('srgb') ? 0 : 1;
+				mu[5] = scene.backgroundBlurriness;
+				mu[50] = scene.backgroundIntensity;
+				mu[51] = scene.backgroundRotation;
+				packUVTransform(mu, MATERIAL_UNIFORM_FLOATS, scene.backgroundTransform ?? {});
+				refs[slot] = tex;
+				b.setMaterialUniforms(mu.subarray(0, MATERIAL_UNIFORM_FLOATS + (slot ? 0 : 8)), ...refs);
+				refs[slot] = null;
+				invertMat4(inv, viewProj);
+				b.setObjectUniforms(inv, identity);
+				b.bindGeometry(vb, ib, 'uint16');
+				b.drawIndexed(3);
+			},
+			dispose() {
+				for (const p of pipes.values()) b.destroyPipeline(p);
+				b.destroyBuffer(vb);
+				b.destroyBuffer(ib);
+			},
+		};
+	};
+}
+
+/** Writes `t` at `mu[o]` as `u_uvTransforms`' 2 `vec4f`s: `[a, b, c, d]`, `[tx, ty, 0, 0]`. */
+function packUVTransform(mu: Float32Array, o: number, t: TextureTransform): void {
+	const r = t.rotation ?? 0;
+	const c = Math.cos(r);
+	const s = Math.sin(r);
+	const sx = t.scale?.[0] ?? 1;
+	const sy = t.scale?.[1] ?? 1;
+	mu.set(t.matrix ?? [c * sx, s * sx, -s * sy, c * sy, t.offset?.[0] ?? 0, t.offset?.[1] ?? 0], o);
+	mu[o + 6] = mu[o + 7] = 0;
+}
+
+/** Whether `m` mirrors what it draws (negative determinant), which reverses triangle winding. */
+const isMirrored = (m: Mat4): boolean =>
+	m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) - m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) + m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!) < 0;
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -66,6 +242,10 @@ export interface FrameStats {
 	readonly drawCalls: number;
 	readonly triangles: number;
 	readonly gpuBytes: number;
+	/** Skinned or morphed meshes deformed on the GPU this frame. */
+	readonly gpuDeformedMeshes: number;
+	/** Skinned or morphed meshes deformed on the CPU this frame (headless backend, `meshDeformation: 'cpu'`, or past GPU limits). */
+	readonly cpuDeformedMeshes: number;
 }
 
 export interface RendererOptions {
@@ -75,35 +255,109 @@ export interface RendererOptions {
 	readonly ambientIntensity?: number;
 	/** Default depth bias for directional-light shadows (default `0.0025`). */
 	readonly shadowBias?: number;
-	/** Shadow filtering: `basic` (1 tap), `pcf` (3×3, default) or `pcf-soft` (5×5). Can be changed later via `renderer.shadowType`. */
+	/**
+	 * Shadow filtering: `basic` (1 tap), `pcf` (3×3, default), `pcf-soft` (5×5) or `vsm` (blurred variance
+	 * shadow maps; call `useVSMShadows()` first). Can be changed later via `renderer.shadowType`.
+	 */
 	readonly shadowType?: ShadowType;
+	/**
+	 * Where skinned and morphed meshes are deformed: `'gpu'` (default) on the GPU when the backend
+	 * supports it (WebGPU compute or WebGL 2 transform feedback), otherwise on the CPU; `'cpu'` always
+	 * on the CPU. Can be changed later via `renderer.meshDeformation`.
+	 */
+	readonly meshDeformation?: 'gpu' | 'cpu';
 }
 
 interface UploadedGeometry {
 	readonly vertexBuffer: GPUBufferRef;
 	readonly indexBuffer: GPUBufferRef;
 	readonly indexFormat: 'uint16' | 'uint32';
+	/** `TEXCOORD_1..3` buffers (null when the mesh lacks that set). */
+	readonly uvBuffers: readonly (GPUBufferRef | null)[];
+	/** Zeros, bound for a UV set a material reads but the mesh lacks. */
+	zeroUvBuffer: GPUBufferRef | null;
+}
+
+function slotTextureByKey(m: MaterialData, key: string): ResourceHandle<TextureData> | undefined {
+	return (m as unknown as Record<string, ResourceHandle<TextureData> | undefined>)[key];
+}
+
+/** The texture a material holds in a slot, falling back to `sceneEnv` for `'envMap'` on lit materials. */
+function slotTexture(
+	m: MaterialData,
+	slot: MaterialTextureSlot,
+	def?: ShadingModelDef,
+	sceneEnv?: ResourceHandle<TextureData> | null,
+): ResourceHandle<TextureData> | undefined {
+	const direct = slotTextureByKey(m, materialTextureKey(slot));
+	if (direct || slot !== 'envMap' || !def?.lit || !sceneEnv || m.envMapIntensity === 0) return direct;
+	return sceneEnv;
+}
+
+interface MaterialDrawPlan {
+	readonly pipeline: GPUPipelineRef;
+	readonly transforms: readonly TextureTransform[];
+	/** Bit k: reads `TEXCOORD_k` (k = 1..3). */
+	readonly uvSets: number;
+	readonly def: ShadingModelDef;
+}
+
+interface CpuDeformScratch {
+	readonly positions: Float32Array;
+	readonly normals: Float32Array;
+	readonly interleaved: Float32Array;
 }
 
 interface DeformedBufferEntry {
 	readonly geometry: GeometryData;
 	readonly vertexBuffer: GPUBufferRef;
-	readonly positions: Float32Array;
-	readonly normals: Float32Array;
-	readonly interleaved: Float32Array;
+	/** Allocated the first time this mesh is deformed on the CPU. */
+	cpu: CpuDeformScratch | null;
 	jointMatrices: Float32Array;
 	bounds: AABB;
 	/** Last frame this mesh was drawn; entries not drawn in the current frame are freed. */
 	frame: number;
 }
 
+/**
+ * @internal GPU mesh deformer for one backend, made by the factory `useMeshDeformation()` registers.
+ * It writes the same interleaved vertex layout (position, normal, uv) the CPU path uploads.
+ */
+export interface GpuMeshDeformer {
+	/**
+	 * Records the morph + skin deformation of `node`'s mesh from `base` (its uploaded vertex buffer)
+	 * into `out`, and writes conservative local-space bounds of the result into `bounds`. Returns
+	 * `false`, recording nothing, when this mesh has to be deformed on the CPU instead.
+	 */
+	deform(
+		node: SceneNode,
+		geometry: GeometryData,
+		base: GPUBufferRef,
+		morphWeights: Float32Array | undefined,
+		skin: SkeletonData | undefined,
+		meshWorldMatrix: Mat4,
+		out: GPUBufferRef,
+		bounds: AABB,
+	): boolean;
+	/** Submits the recorded work. Called once per frame after every `deform`, before any render pass. */
+	flush(): void;
+	/** Frees what `deform` allocated for `node`. */
+	release(node: SceneNode): void;
+	dispose(): void;
+}
+
+/** @internal Makes a GPU deformer for `backend`, or returns `null` when it can't deform on the GPU. */
+export type GpuMeshDeformerFactory = (backend: GraphicsBackend) => GpuMeshDeformer | null;
+
 /** Morph + skinning deformer. Registered by `useMeshDeformation()` in `ather3d/animation`, so apps without animation don't bundle it. */
 let _meshDeformer: typeof deformGeometry | null = null;
+let _gpuDeformerFactory: GpuMeshDeformerFactory | null = null;
 let _warnedNoDeformer = false;
 
 /** @internal Called by `useMeshDeformation()` in `ather3d/animation`. */
-export function registerMeshDeformer(deformer: typeof deformGeometry): void {
+export function registerMeshDeformer(deformer: typeof deformGeometry, gpu?: GpuMeshDeformerFactory): void {
 	_meshDeformer = deformer;
+	if (gpu) _gpuDeformerFactory = gpu;
 }
 
 const _uploadedGeometries = new WeakMap<GeometryData, UploadedGeometry>();
@@ -143,9 +397,21 @@ export class Renderer implements Disposable {
 	readonly backend: GraphicsBackend;
 	/** Shadow filtering used from the next frame on. */
 	shadowType: ShadowType;
+	/** Where skinned and morphed meshes are deformed from the next frame on (see `RendererOptions.meshDeformation`). */
+	meshDeformation: 'gpu' | 'cpu';
+	/** `undefined` until the first GPU deformation is attempted; `null` when the backend can't deform on the GPU. */
+	private _gpuDeformer: GpuMeshDeformer | null | undefined = undefined;
+	private _gpuDeformed = 0;
+	private _cpuDeformed = 0;
 	private _shadowMap: GPUTextureRef | null = null;
-	private _shadowPipeline: GPUPipelineRef | null = null;
+	/** Shared shadow depth pipelines: back faces only, and both faces (for double-sided meshes). */
+	private _shadowPipelines: readonly [GPUPipelineRef, GPUPipelineRef, GPUPipelineRef] | null = null;
+	private _vsm: VSMResources | null = null;
+	private _background: BackgroundResources | null = null;
+	private _warnedBackground = false;
+	private _warnedVSM = false;
 	private readonly _pipelineCache = new Map<string, GPUPipelineRef>();
+	private readonly _shaderCache = new Map<string, number>();
 	private readonly _instanceBuffers = new Map<Float32Array, GPUBufferRef>();
 	private readonly _deformedBuffers = new Map<SceneNode, DeformedBufferEntry>();
 	private _frameNumber = 0;
@@ -167,7 +433,9 @@ export class Renderer implements Disposable {
 	private readonly _lightVP = createMat4();
 	private readonly _normalMat = createMat4();
 	private readonly _frameUniforms = new Float32Array(FRAME_LAYOUT.size);
-	private readonly _matUniforms = new Float32Array(32);
+	private readonly _matUniforms = new Float32Array(MATERIAL_UNIFORM_FLOATS + MATERIAL_TEXTURE_SLOT_COUNT * 8);
+	private readonly _matTexRefs: Array<GPUTextureRef | null> = new Array(MATERIAL_TEXTURE_SLOT_COUNT).fill(null);
+	private _warnedTexLimit = false;
 	private readonly _customKeyBySpec = new WeakMap<CustomShaderSpec, string>();
 	private readonly _customIdBySource = new Map<string, number>();
 	private readonly _frustum = new Frustum();
@@ -182,6 +450,7 @@ export class Renderer implements Disposable {
 		this._ambientIntensity = options.ambientIntensity ?? 0.14;
 		this._shadowBias = options.shadowBias ?? 0.0025;
 		this.shadowType = options.shadowType ?? 'pcf';
+		this.meshDeformation = options.meshDeformation ?? 'gpu';
 	}
 
 	private _ensureShadowAtlas(neededTiles: number): void {
@@ -192,6 +461,7 @@ export class Renderer implements Disposable {
 		const w = tile * cols;
 		const h = tile * rows;
 		if (this._shadowMap) this.backend.destroyTexture(this._shadowMap);
+		this._disposeVSM();
 		this._shadowMap = this.backend.createTexture({
 			label: 'ShadowAtlas',
 			width: w,
@@ -204,6 +474,23 @@ export class Renderer implements Disposable {
 		this._shadowTileSize = tile;
 		this._shadowAtlasW = w;
 		this._shadowAtlasH = h;
+	}
+
+	/** Creates the VSM resources at the atlas size, or returns `false` (warning once) when VSM can't run. */
+	private _ensureVSM(): boolean {
+		if (!this._vsm && vsmSupport && this.backend.floatRenderTargets !== false) {
+			this._vsm = vsmSupport.create(this.backend, this._shadowAtlasW, this._shadowAtlasH);
+		}
+		if (!this._vsm && !this._warnedVSM) {
+			this._warnedVSM = true;
+			console.warn("ather3d: 'vsm' shadows need useVSMShadows() and EXT_color_buffer_float; using 'pcf-soft'.");
+		}
+		return this._vsm !== null;
+	}
+
+	private _disposeVSM(): void {
+		this._vsm?.dispose();
+		this._vsm = null;
 	}
 
 	get cachedPipelineCount(): number {
@@ -226,15 +513,12 @@ export class Renderer implements Disposable {
 			format: 'depth32float',
 			usage: 'shadow-map',
 		});
-		this._shadowPipeline = this.backend.createPipeline({
-			label: 'ShadowDepthPipeline',
-			shaderId: shadowShaderId,
-			cullMode: 'front',
-			depthWrite: true,
-			shadowPass: true,
-		});
+		const shadowPipe = (cullMode: 'front' | 'none' | 'back'): GPUPipelineRef =>
+			this.backend.createPipeline({ label: 'ShadowDepthPipeline', shaderId: shadowShaderId, cullMode, depthWrite: true, shadowPass: true });
+		// Back faces; both faces (double-sided); back faces of a mirrored mesh, whose winding is reversed.
+		this._shadowPipelines = [shadowPipe('front'), shadowPipe('none'), shadowPipe('back')];
 		// Pre-warm default opaque PBR pipeline for fast first frame
-		this._getOrCreatePipeline(
+		this._buildMaterialPlan(
 			{ baseColor: [1, 1, 1, 1], metallic: 0, roughness: 0.5, castsShadow: true },
 			true,
 			true,
@@ -268,65 +552,238 @@ export class Renderer implements Disposable {
 		return key;
 	}
 
-	private _getOrCreatePipeline(mat: MaterialData, receiveShadows: boolean, reverseZ: boolean): GPUPipelineRef {
+	private _buildMaterialPlan(
+		mat: MaterialData,
+		receiveShadows: boolean,
+		reverseZ: boolean,
+		vsm?: VSMShaders,
+		sceneEnv: ResourceHandle<TextureData> | null = null,
+		caster?: 'depth' | 'moments',
+		mirrored = false,
+	): MaterialDrawPlan {
 		const shading = mat.shading ?? 'pbr';
 		const def = getShadingModel(shading);
 		const customSpec = shading === 'custom' ? mat.customShader : undefined;
 		const customKey = customSpec ? this._customShaderKey(customSpec) : '';
 		const doubleSided = mat.doubleSided === true;
 		const alphaMode = this._effectiveAlphaMode(mat);
-		const hasBaseTex = mat.baseColorTexture !== undefined;
-		const hasMRTex = mat.metallicRoughnessTexture !== undefined && def.metallicRoughness;
 		const usesShadows = receiveShadows && def.lit;
-		const key = `${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${hasBaseTex ? 'bt' : 'nb'}|${hasMRTex ? 'mr' : 'nm'}|${usesShadows ? 'sh' : 'ns'}|${reverseZ ? 'rz' : 'sz'}`;
+		const envCombine = shading === 'unlit' || shading === 'lambert' || shading === 'phong' ? mat.envMapCombine ?? (mat.envMapMode === 'refraction' ? 'multiply' : undefined) : undefined;
+		const envRefraction = !!envCombine && mat.envMapMode === 'refraction';
+		const objectSpaceNormals = mat.normalMapType === 'object';
+		// WebGPU and WebGL 2 guarantee 16 sampled textures per fragment stage (1 reserved for shadowMap when active).
+		const maxDeclared = usesShadows ? 15 : 16;
 
-		const cached = this._pipelineCache.get(key);
-		if (cached) return cached;
+		const bindings: MaterialTextureBinding[] = [];
+		const declaredSlots: PipelineTextureSlot[] = [];
+		const leaderByTexture = new Map<TextureData, { slot: MaterialTextureSlot; index: number }>();
+		const transforms: TextureTransform[] = [];
+		const transformIndexByKey = new Map<string, number>();
+		const slotKeyParts: string[] = [];
+		let uvSets = 0;
 
-		let shaderId: number;
-		if (customSpec?.kind === 'raw') {
-			shaderId = this.backend.createShader({
-				label: `Custom:${customSpec.key}`,
-				wgsl: customSpec.wgsl,
-				glslVertex: customSpec.glslVertex,
-				glslFragment: customSpec.glslFragment,
+		for (const meta of textureSlotsOf(def)) {
+			// A shadow caster samples only what shapes its silhouette.
+			if (caster && meta.slot !== 'displacement' && !(alphaMode === 'mask' && (meta.slot === 'baseColor' || meta.slot === 'alpha'))) continue;
+			// Unlit and Lambert read a specular map only as the environment's weight.
+			if (meta.slot === 'specular' && !envCombine && (shading === 'unlit' || shading === 'lambert')) continue;
+			const handle = slotTexture(mat, meta.slot, def, sceneEnv);
+			if (!handle || !slotAllowedForModel(meta.slot, def)) continue;
+			const texData = handle.value;
+			// Only environment maps sample cube textures.
+			const cube = !!texData.cube;
+			if (cube && meta.slot !== 'envMap') continue;
+			const existingLeader = leaderByTexture.get(texData);
+			if (!existingLeader && declaredSlots.length >= maxDeclared) {
+				if (!this._warnedTexLimit) {
+					this._warnedTexLimit = true;
+					console.warn(
+						`ather3d: material exceeds the 16-texture fragment stage limit; skipping extra texture slot "${meta.slot}" and using its factor.`,
+					);
+				}
+				continue;
+			}
+			if (!existingLeader) {
+				leaderByTexture.set(texData, { slot: meta.slot, index: meta.index });
+				declaredSlots.push({ slot: meta.index, glslName: `u_${meta.slot}Tex`, fallback: meta.fallback ?? 'white', ...(cube ? { cube } : {}) });
+			}
+
+			const xf = mat.textureTransforms?.[meta.slot];
+			const tc = xf?.texCoord;
+			const uvSet = tc === 1 || tc === 2 || tc === 3 ? tc : 0;
+			uvSets |= (1 << uvSet) & 14;
+			let uvTransform: number | undefined;
+			if (xf && (xf.offset !== undefined || xf.rotation !== undefined || xf.scale !== undefined || xf.matrix !== undefined)) {
+				const xfKey = xf.matrix ? `m${xf.matrix.join(',')}` : `${xf.offset?.[0] ?? 0},${xf.offset?.[1] ?? 0},${xf.rotation ?? 0},${xf.scale?.[0] ?? 1},${xf.scale?.[1] ?? 1}`;
+				uvTransform = transformIndexByKey.get(xfKey);
+				if (uvTransform === undefined) {
+					uvTransform = transforms.length;
+					transforms.push(xf);
+					transformIndexByKey.set(xfKey, uvTransform);
+				}
+			}
+
+			bindings.push({
+				slot: meta.slot,
+				...(existingLeader ? { sampleFrom: existingLeader.slot } : {}),
+				...(uvSet ? { uvSet } : {}),
+				...(uvTransform !== undefined ? { uvTransform } : {}),
+				...(cube ? { cube } : {}),
 			});
-		} else {
-			const baseGraph = createStandardPBRMaterial({
-				label: `${shading}:${key}`,
-				receiveShadows: usesShadows,
-				hasBaseColorTexture: hasBaseTex,
-				hasMetallicRoughnessTexture: hasMRTex,
-				alphaMode,
-			});
-			const graph: MaterialGraph = {
-				...baseGraph,
-				shadingModel: shading,
-				...(customSpec?.kind === 'graph' ? { customColor: customSpec.color } : {}),
-			};
-			const glsl = compileToGLSL300(graph);
-			shaderId = this.backend.createShader({
-				label: `${shading}:${key}`,
-				wgsl: compileToWGSL(graph),
-				glslVertex: glsl.vertex,
-				glslFragment: glsl.fragment,
-			});
+			slotKeyParts.push(`${meta.index}:${existingLeader ? existingLeader.index : ''}:${uvSet}:${uvTransform ?? ''}${cube ? 'c' : ''}`);
 		}
 
-		const pipeline = this.backend.createPipeline({
-			label: `Pipeline:${key}`,
-			shaderId,
-			cullMode: doubleSided ? 'none' : 'back',
-			depthWrite: alphaMode !== 'blend',
-			shadowPass: false,
-			alphaBlend: alphaMode === 'blend',
-			reverseZ,
-			hasBaseColorTexture: hasBaseTex,
-			hasMetallicRoughnessTexture: hasMRTex,
-			receiveShadows: usesShadows,
+		const key = `${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}|${slotKeyParts.join(',')}`;
+		const pipeKey = mirrored ? `${key}|m` : key;
+
+		let pipeline = this._pipelineCache.get(pipeKey);
+		if (!pipeline) {
+			let shaderId = this._shaderCache.get(key);
+			if (shaderId !== undefined) {
+				// A mirrored mesh's pipeline differs only in winding: reuse the shader.
+			} else if (customSpec?.kind === 'raw') {
+				shaderId = this.backend.createShader({
+					label: `Custom:${customSpec.key}`,
+					wgsl: customSpec.wgsl,
+					glslVertex: customSpec.glslVertex,
+					glslFragment: customSpec.glslFragment,
+				});
+			} else if (caster) {
+				const graph: MaterialGraph = { ...createStandardPBRMaterial({ label: `caster:${key}`, textures: bindings, uvTransformCount: transforms.length, alphaMode }), shadingModel: shading };
+				const glsl = compileShadowCasterToGLSL300(graph, caster === 'moments');
+				shaderId = this.backend.createShader({ label: `caster:${key}`, wgsl: compileShadowCasterToWGSL(graph, caster === 'moments'), glslVertex: glsl.vertex, glslFragment: glsl.fragment });
+			} else {
+				const baseGraph = createStandardPBRMaterial({
+					label: `${shading}:${key}`,
+					receiveShadows: usesShadows,
+					textures: bindings,
+					uvTransformCount: transforms.length,
+					alphaMode,
+				});
+				const graph: MaterialGraph = {
+					...baseGraph,
+					shadingModel: shading,
+					...(customSpec?.kind === 'graph' ? { customColor: customSpec.color } : {}),
+					...(envCombine ? { envCombine, envRefraction } : {}),
+					...(objectSpaceNormals ? { objectSpaceNormals } : {}),
+					...(doubleSided ? { doubleSided } : {}),
+				};
+				const glsl = compileToGLSL300(graph, vsm);
+				shaderId = this.backend.createShader({
+					label: `${shading}:${key}`,
+					wgsl: compileToWGSL(graph, vsm),
+					glslVertex: glsl.vertex,
+					glslFragment: glsl.fragment,
+				});
+			}
+			this._shaderCache.set(key, shaderId);
+			const winding = mirrored ? { frontFace: 'cw' as const } : {};
+
+			pipeline = this.backend.createPipeline(caster ? {
+				label: `Pipeline:${pipeKey}`,
+				shaderId,
+				...winding,
+				// As the shadow pass draws back faces, double-sided casters draw both (Three.js's shadowSide).
+				cullMode: doubleSided ? 'none' : 'front',
+				depthWrite: true,
+				shadowPass: true,
+				shadowMaterial: true,
+				materialTextures: declaredSlots,
+				uvSets,
+				...(caster === 'moments' ? { colorTarget: 'rg16float' as const } : {}),
+			} : {
+				label: `Pipeline:${pipeKey}`,
+				shaderId,
+				...winding,
+				cullMode: doubleSided ? 'none' : 'back',
+				depthWrite: alphaMode !== 'blend',
+				shadowPass: false,
+				alphaBlend: alphaMode === 'blend',
+				reverseZ,
+				materialTextures: declaredSlots,
+				uvSets,
+				receiveShadows: usesShadows,
+			});
+			this._pipelineCache.set(pipeKey, pipeline);
+		}
+		return { pipeline, transforms, uvSets, def };
+	}
+
+	/**
+	 * The shadow-pass plan for a mesh whose shadow differs from its mesh's shape: an alpha-tested (`mask`)
+	 * material, or a displacement map (with `useExtraMaps()`). `null` for every other mesh, which the shared depth
+	 * pipeline draws. Custom shaders keep the shared pipeline.
+	 */
+	private _casterPlan(mat: MaterialData, moments: boolean, sceneEnv: ResourceHandle<TextureData> | null, mirrored: boolean): MaterialDrawPlan | null {
+		const shading = mat.shading ?? 'pbr';
+		if (shading === 'custom') return null;
+		const mask = this._effectiveAlphaMode(mat) === 'mask';
+		if (!mask && !(mat.displacementTexture && slotAllowedForModel('displacement', getShadingModel(shading)))) return null;
+		return this._buildMaterialPlan(mat, false, false, undefined, sceneEnv, moments ? 'moments' : 'depth', mirrored);
+	}
+
+	/** Uploads a material's uniforms (with `transforms` as its UV-transform list) and textures for the next draws. */
+	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null): void {
+		const mu = this._matUniforms;
+		mu[0] = mat.baseColor[0];
+		mu[1] = mat.baseColor[1];
+		mu[2] = mat.baseColor[2];
+		mu[3] = mat.baseColor[3];
+		mu[4] = mat.metallic;
+		mu[5] = mat.roughness;
+		mu[6] = mat.ior ?? 1.5;
+		mu[7] = mat.transmission ?? 0;
+		mu[8] = mat.emissiveFactor?.[0] ?? 0;
+		mu[9] = mat.emissiveFactor?.[1] ?? 0;
+		mu[10] = mat.emissiveFactor?.[2] ?? 0;
+		mu[11] = mat.alphaCutoff ?? 0.5;
+		mu[12] = mat.specularColor?.[0] ?? 1;
+		mu[13] = mat.specularColor?.[1] ?? 1;
+		mu[14] = mat.specularColor?.[2] ?? 1;
+		mu[15] = mat.shininess ?? 32;
+		mu[24] = mat.toonSteps ?? 4;
+		mu[25] = mat.rimStrength ?? 0;
+		mu[27] = mat.normalScale ?? 1;
+		mu[28] = mat.customParams?.[0] ?? 0;
+		mu[29] = mat.customParams?.[1] ?? 0;
+		mu[30] = mat.customParams?.[2] ?? 0;
+		mu[31] = mat.customParams?.[3] ?? 0;
+		mu[32] = mat.occlusionStrength ?? 1;
+		mu[33] = mat.normalSignY ?? 1;
+		mu[46] = mat.lightMapIntensity ?? 1;
+		mu[47] = mat.bumpScale ?? 1;
+		mu[48] = mat.displacementScale ?? 1;
+		mu[49] = mat.displacementBias ?? 0;
+		const usesSceneEnv = !mat.envMapTexture && def.lit && sceneEnv !== null;
+		mu[50] = (mat.envMapIntensity ?? 1) * (usesSceneEnv ? scene.environmentIntensity : 1);
+		mu[51] = (mat.envMapRotation ?? 0) + (usesSceneEnv ? scene.environmentRotation : 0);
+		mu[52] = mat.envMapReflectivity ?? 1;
+		mu[53] = mat.envMapRefractionRatio ?? 0.98;
+		packModelUniforms(def, mat, mu);
+
+		for (let ti = 0; ti < transforms.length; ti++) packUVTransform(mu, MATERIAL_UNIFORM_FLOATS + ti * 8, transforms[ti]!);
+
+		const texRefs = this._matTexRefs;
+		texRefs.fill(null);
+		for (const meta of textureSlotsOf(def)) {
+			const h = slotTexture(mat, meta.slot, def, sceneEnv);
+			if (h) texRefs[meta.index] = _uploadedTextures.get(h.value) ?? null;
+		}
+		this.backend.setMaterialUniforms(mu.subarray(0, MATERIAL_UNIFORM_FLOATS + transforms.length * 8), ...texRefs);
+	}
+
+	/** The mesh's extra UV buffers, with a shared zero buffer for a set the pipeline reads but the mesh lacks. */
+	private _uvBuffersFor(uploaded: UploadedGeometry, geom: GeometryData, uvSets: number): (GPUBufferRef | null)[] {
+		return uploaded.uvBuffers.map((b, k) => {
+			if (b || !(uvSets & (2 << k))) return b;
+			const vc = Math.max(1, Math.floor(geom.positions.length / 3));
+			return (uploaded.zeroUvBuffer ??= this.backend.createBuffer({
+				label: 'ather3d:zeroUV',
+				byteLength: vc * 8,
+				usage: 'vertex',
+				initialData: new Float32Array(vc * 2),
+			}));
 		});
-		this._pipelineCache.set(key, pipeline);
-		return pipeline;
 	}
 
 	private _getOrCreateInstanceBuffer(instances: Float32Array): GPUBufferRef {
@@ -363,42 +820,65 @@ export class Renderer implements Disposable {
 		let entry = this._deformedBuffers.get(node);
 		const vertCount = Math.floor(geom.positions.length / 3);
 		if (!entry || entry.geometry !== geom) {
-			if (entry) this.backend.destroyBuffer(entry.vertexBuffer);
-			const interleaved = new Float32Array(vertCount * 8);
+			if (entry) this._releaseDeformed(node, entry);
 			const vertexBuffer = this.backend.createBuffer({
 				label: `ather3d:deformed:${node.name || 'mesh'}`,
-				byteLength: interleaved.byteLength,
-				usage: 'vertex',
+				byteLength: vertCount * 32,
+				usage: 'vertex-storage',
 			});
 			entry = {
 				geometry: geom,
 				vertexBuffer,
-				positions: new Float32Array(geom.positions.length),
-				normals: new Float32Array(geom.normals.length),
-				interleaved,
+				cpu: null,
 				jointMatrices: new Float32Array(hasSkin ? attachment.skin!.joints.length * 16 : 0),
 				bounds: geom.bounds,
 				frame: this._frameNumber,
 			};
 			this._deformedBuffers.set(node, entry);
-		} else if (hasSkin && entry.jointMatrices.length < attachment.skin!.joints.length * 16) {
-			entry.jointMatrices = new Float32Array(attachment.skin!.joints.length * 16);
+		}
+		entry.frame = this._frameNumber;
+		const skin = hasSkin ? attachment.skin : undefined;
+		const morphWeights = hasMorph ? attachment.morphWeights : undefined;
+
+		if (this.meshDeformation === 'gpu') {
+			if (this._gpuDeformer === undefined) this._gpuDeformer = _gpuDeformerFactory?.(this.backend) ?? null;
+			const uploaded = _uploadedGeometries.get(geom);
+			const bounds: AABB = { min: [0, 0, 0], max: [0, 0, 0] };
+			let onGpu = false;
+			try {
+				onGpu = !!this._gpuDeformer && !!uploaded && this._gpuDeformer.deform(node, geom, uploaded.vertexBuffer, morphWeights, skin, node.worldMatrix, entry.vertexBuffer, bounds);
+			} catch (err) {
+				// Never fail a frame over it: from now on this renderer deforms on the CPU.
+				console.warn('ather3d: GPU mesh deformation failed, so meshes are deformed on the CPU from now on.', err);
+				this._gpuDeformer = null;
+			}
+			if (onGpu) {
+				entry.bounds = bounds;
+				this._gpuDeformed += 1;
+				return entry;
+			}
 		}
 
-		entry.frame = this._frameNumber;
-		deform(
-			geom,
-			attachment.morphWeights,
-			attachment.skin,
-			node.worldMatrix,
-			entry.positions,
-			entry.normals,
-			entry.jointMatrices,
-		);
-		entry.bounds = computeAABBFromPositions(entry.positions);
-		packInterleaved(entry.positions, entry.normals, geom.uvs, entry.interleaved);
-		this.backend.writeBuffer(entry.vertexBuffer, entry.interleaved, 0);
+		if (hasSkin && entry.jointMatrices.length < attachment.skin!.joints.length * 16) {
+			entry.jointMatrices = new Float32Array(attachment.skin!.joints.length * 16);
+		}
+		const cpu = (entry.cpu ??= {
+			positions: new Float32Array(geom.positions.length),
+			normals: new Float32Array(geom.normals.length),
+			interleaved: new Float32Array(vertCount * 8),
+		});
+		deform(geom, morphWeights, skin, node.worldMatrix, cpu.positions, cpu.normals, entry.jointMatrices);
+		entry.bounds = computeAABBFromPositions(cpu.positions);
+		packInterleaved(cpu.positions, cpu.normals, geom.uvs, cpu.interleaved);
+		this.backend.writeBuffer(entry.vertexBuffer, cpu.interleaved, 0);
+		this._cpuDeformed += 1;
 		return entry;
+	}
+
+	private _releaseDeformed(node: SceneNode, entry: DeformedBufferEntry): void {
+		this._gpuDeformer?.release(node);
+		this.backend.destroyBuffer(entry.vertexBuffer);
+		this._deformedBuffers.delete(node);
 	}
 
 	render(scene: SceneGraph, cameraNode: SceneNode, aspect: number): FrameStats {
@@ -444,8 +924,9 @@ export class Renderer implements Disposable {
 			for (let i = 0; i < n.children.length; i++) collect(n.children[i]!);
 		};
 		collect(scene.root);
-		// The renderer's ambientIntensity is a fallback for scenes without ambient or hemisphere lights.
-		if (!hasAmbientLight) ambientR = ambientG = ambientB = this._ambientIntensity;
+		const sceneEnv = scene.environment;
+		// The renderer's ambientIntensity is a fallback for scenes without ambient, hemisphere or environment IBL.
+		if (!hasAmbientLight && !sceneEnv) ambientR = ambientG = ambientB = this._ambientIntensity;
 
 		// Keep lights in scene order within MAX_LIGHTS, promoting any shadow-casting lights past the cap into the front.
 		const promoted: typeof direct = [];
@@ -467,6 +948,7 @@ export class Renderer implements Disposable {
 			if (plannedTiles + need <= MAX_SHADOW_TILES) plannedTiles += need;
 		}
 		this._ensureShadowAtlas(plannedTiles);
+		const vsm = this.shadowType === 'vsm' && plannedTiles > 0 && this._ensureVSM() ? this._vsm : null;
 
 		const tileSize = this._shadowTileSize;
 		const cols = this._shadowAtlasCols;
@@ -487,7 +969,8 @@ export class Renderer implements Disposable {
 			const o = L0 + i * 16;
 			const m = node.worldMatrix;
 			let px = m[12]!, py = m[13]!, pz = m[14]!;
-			if (light.kind === 'directional-light' && Math.hypot(px, py, pz) < 1e-4 && light.target === undefined) {
+			const aim = light.kind === 'point-light' ? undefined : light.direction;
+			if (light.kind === 'directional-light' && Math.hypot(px, py, pz) < 1e-4 && light.target === undefined && !aim) {
 				// Legacy default for a directional light left at the origin.
 				px = 5; py = 10; pz = 5;
 			}
@@ -498,6 +981,11 @@ export class Renderer implements Disposable {
 			if (light.kind !== 'point-light') {
 				const t = light.target ?? ZERO3;
 				let dx = t[0] - px, dy = t[1] - py, dz = t[2] - pz;
+				if (aim) {
+					dx = m[0]! * aim[0] + m[4]! * aim[1] + m[8]! * aim[2];
+					dy = m[1]! * aim[0] + m[5]! * aim[1] + m[9]! * aim[2];
+					dz = m[2]! * aim[0] + m[6]! * aim[1] + m[10]! * aim[2];
+				}
 				const len = Math.hypot(dx, dy, dz);
 				if (len < 1e-6) { dx = 0; dy = -1; dz = 0; } else { dx /= len; dy /= len; dz /= len; }
 				fu[o + 4] = dx;
@@ -538,7 +1026,7 @@ export class Renderer implements Disposable {
 			const texels = opts?.normalBias ?? 1;
 			const strength = Math.min(Math.max(opts?.intensity ?? 0.75, 0), 1);
 
-			const writeTile = (tile: number, label: string, bias: number, nBias: number, persp: boolean): void => {
+			const writeTile = (tile: number, label: string, bias: number, nBias: number, far: number, persp: boolean): void => {
 				const col = tile % cols;
 				const row = Math.floor(tile / cols);
 				fu.set(this._lightVP, FRAME_LAYOUT.shadowMatrices + tile * 16);
@@ -548,9 +1036,9 @@ export class Renderer implements Disposable {
 				fu[ro + 2] = invCols;
 				fu[ro + 3] = invRows;
 				const mo = FRAME_LAYOUT.shadowMeta + tile * 4;
-				fu[mo] = bias;
+				fu[mo] = vsm ? Math.max(opts?.radius ?? 8, 0) : bias;
 				fu[mo + 1] = nBias;
-				fu[mo + 2] = persp ? 1 : 0;
+				fu[mo + 2] = persp ? 1 / far : 0;
 				fu[mo + 3] = strength;
 				if (tile === 0) firstShadowBias = bias;
 				tilePasses.push({ tile, label, viewport: [col * tileSize, row * tileSize, tileSize, tileSize] });
@@ -565,7 +1053,7 @@ export class Renderer implements Disposable {
 					const face = POINT_SHADOW_FACES[f]!;
 					lookAtMat4(this._lightView, eye, [eye[0] + face.dir[0], eye[1] + face.dir[1], eye[2] + face.dir[2]], face.up);
 					multiplyMat4(this._lightVP, this._lightProj, this._lightView);
-					writeTile(startTile + f, `PointShadowPass:${f}`, bias, nBias, true);
+					writeTile(startTile + f, `PointShadowPass:${f}`, bias, nBias, far, true);
 				}
 			} else if (light.kind === 'spot-light') {
 				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
@@ -577,7 +1065,7 @@ export class Renderer implements Disposable {
 				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
 				const nBias = (texels * 2 * Math.tan(angle + 0.025)) / tileSize;
 				const bias = opts?.bias ?? 0.0001;
-				writeTile(startTile, 'SpotShadowPass', bias, nBias, true);
+				writeTile(startTile, 'SpotShadowPass', bias, nBias, far, true);
 			} else {
 				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
 				const up: Vec3 = Math.abs(dir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
@@ -585,14 +1073,15 @@ export class Renderer implements Disposable {
 				const far = opts?.far ?? 60;
 				const t = light.target ?? ZERO3;
 				const back = far * 0.5;
+				const c = light.direction ? eye : t;
 				const camPos: Vec3 =
-					light.target === undefined ? eye : [t[0] - dir[0] * back, t[1] - dir[1] * back, t[2] - dir[2] * back];
+					light.target === undefined && !light.direction ? eye : [c[0] - dir[0] * back, c[1] - dir[1] * back, c[2] - dir[2] * back];
 				orthoZeroToOne(this._lightProj, -extent, extent, -extent, extent, near, far);
 				lookAtMat4(this._lightView, camPos, [camPos[0] + dir[0], camPos[1] + dir[1], camPos[2] + dir[2]], up);
 				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
 				const nBias = (texels * 2 * extent) / tileSize;
 				const bias = opts?.bias ?? this._shadowBias;
-				writeTile(startTile, 'DirectionalShadowPass', bias, nBias, false);
+				writeTile(startTile, 'DirectionalShadowPass', bias, nBias, far, false);
 			}
 			nextTile += need;
 		}
@@ -602,6 +1091,11 @@ export class Renderer implements Disposable {
 		fu[FRAME_LAYOUT.cameraPos] = camWorld[12]!;
 		fu[FRAME_LAYOUT.cameraPos + 1] = camWorld[13]!;
 		fu[FRAME_LAYOUT.cameraPos + 2] = camWorld[14]!;
+		for (let c = 0; c < 2; c++) {
+			const x = camWorld[c * 4]!, y = camWorld[c * 4 + 1]!, z = camWorld[c * 4 + 2]!;
+			const inv = 1 / (Math.hypot(x, y, z) || 1);
+			fu.set([x * inv, y * inv, z * inv, 0], c ? FRAME_LAYOUT.cameraUp : FRAME_LAYOUT.cameraRight);
+		}
 		fu[FRAME_LAYOUT.lightCount] = lightCount;
 		fu[FRAME_LAYOUT.ambientColor] = ambientR;
 		fu[FRAME_LAYOUT.ambientColor + 1] = ambientG;
@@ -614,42 +1108,46 @@ export class Renderer implements Disposable {
 		fu[FRAME_LAYOUT.groundColor] = groundR;
 		fu[FRAME_LAYOUT.groundColor + 1] = groundG;
 		fu[FRAME_LAYOUT.groundColor + 2] = groundB;
-		fu[FRAME_LAYOUT.shadowFilter] = this.shadowType === 'basic' ? 0 : this.shadowType === 'pcf-soft' ? 2 : 1;
+		fu[FRAME_LAYOUT.shadowFilter] = vsm ? 3 : this.shadowType === 'basic' ? 0 : this.shadowType === 'pcf' ? 1 : 2;
 		fu[FRAME_LAYOUT.shadowParams] = 1 / this._shadowAtlasW;
 		fu[FRAME_LAYOUT.shadowParams + 1] = 1 / this._shadowAtlasH;
 		fu[FRAME_LAYOUT.shadowParams + 2] = tilePasses.length;
-		fu[FRAME_LAYOUT.shadowParams + 3] = 0;
+		const sw = FRAME_LAYOUT.shadowParams + 3;
 
 		// Deform skinned / morphed meshes once, before the shadow and main passes.
 		const frame = ++this._frameNumber;
+		this._gpuDeformed = 0;
+		this._cpuDeformed = 0;
 		for (let i = 0; i < meshes.length; i++) this._updateDeformedMesh(meshes[i]!.node, meshes[i]!.attachment);
+		if (this._gpuDeformed > 0) this._gpuDeformer?.flush();
 		// Free the vertex buffers of deformed meshes that left the scene, were hidden or stopped deforming.
 		if (this._deformedBuffers.size > 0) {
 			for (const [node, d] of this._deformedBuffers) {
-				if (d.frame === frame) continue;
-				this.backend.destroyBuffer(d.vertexBuffer);
-				this._deformedBuffers.delete(node);
+				if (d.frame !== frame) this._releaseDeformed(node, d);
 			}
 		}
 		const deformed = this._deformedBuffers;
 
 		let shadowDrawCalls = 0;
 		const hasShadowLight = tilePasses.length > 0;
-		if (hasShadowLight && this._shadowPipeline !== null) {
+		if (hasShadowLight && this._shadowPipelines !== null) {
 			for (let p = 0; p < tilePasses.length; p++) {
 				const tp = tilePasses[p]!;
 				const matOff = FRAME_LAYOUT.shadowMatrices + tp.tile * 16;
 				fu.set(fu.subarray(matOff, matOff + 16), FRAME_LAYOUT.lightViewProj);
+				fu[sw] = vsm ? fu[FRAME_LAYOUT.shadowMeta + tp.tile * 4 + 2]! : 0;
 				this.backend.setFrameUniforms(fu, this._shadowMap);
 				this.backend.beginPass({
 					label: tp.label,
 					kind: 'shadow',
 					clearColor: [1, 1, 1, 1],
 					depthTexture: this._shadowMap,
+					colorTexture: vsm?.moments ?? null,
 					viewport: tp.viewport,
 					clearDepth: p === 0,
 				});
-				this.backend.bindPipeline(this._shadowPipeline);
+				const shared = vsm?.depth ?? this._shadowPipelines;
+				let bound: GPUPipelineRef | null = null;
 				for (let i = 0; i < meshes.length; i++) {
 					const entry = meshes[i]!;
 					if (!entry.attachment.castShadow) continue;
@@ -657,29 +1155,38 @@ export class Renderer implements Disposable {
 					const instanceCount = instanceCountOf(entry.attachment);
 					if (instanceCount === 0) continue;
 
+					const mat = entry.attachment.material.value;
+					const mirrored = isMirrored(entry.node.worldMatrix);
+					const caster = this._casterPlan(mat, !!vsm, sceneEnv, mirrored);
+					// The shadow pass draws back faces; double-sided meshes draw both, as Three.js's shadowSide does.
+					const pipe = caster?.pipeline ?? shared[mat.doubleSided ? 1 : mirrored ? 2 : 0];
+					if (pipe !== bound) this.backend.bindPipeline((bound = pipe));
+					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv);
 					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
 					const uploaded = _uploadedGeometries.get(geom);
 					if (uploaded) {
 						const vBuf = deformed.get(entry.node)?.vertexBuffer ?? uploaded.vertexBuffer;
 						const instBuf = entry.attachment.instances ? this._getOrCreateInstanceBuffer(entry.attachment.instances) : null;
-						this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+						this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...(caster ? this._uvBuffersFor(uploaded, geom, caster.uvSets) : []));
 					}
 					this.backend.drawIndexed(geom.indices.length, instanceCount);
 					shadowDrawCalls += 1;
 				}
 				this.backend.endPass();
 			}
+			vsm?.blur(fu);
 			// Restore tile 0 matrix in lightViewProj for backward-compatible readers and upload final main-pass frame uniforms.
 			fu.set(fu.subarray(FRAME_LAYOUT.shadowMatrices, FRAME_LAYOUT.shadowMatrices + 16), FRAME_LAYOUT.lightViewProj);
 		}
-		this.backend.setFrameUniforms(fu, this._shadowMap);
+		fu[sw] = vsm ? VSM_BLEED : 0;
+		this.backend.setFrameUniforms(fu, vsm?.moments ?? this._shadowMap);
 
 		// Cull visible meshes and split into opaque (pipeline-sorted) vs transparent (back-to-front)
 		interface DrawItem {
 			readonly node: SceneNode;
 			readonly attachment: MeshAttachment;
-			readonly pipeline: GPUPipelineRef;
+			readonly plan: MaterialDrawPlan;
 			readonly instanceCount: number;
 			readonly viewDepth: number;
 		}
@@ -702,77 +1209,51 @@ export class Renderer implements Disposable {
 			}
 			const mat = entry.attachment.material.value;
 			const receiveSh = entry.attachment.receiveShadow && mat.receiveShadows !== false && hasShadowLight;
-			const pipeline = this._getOrCreatePipeline(mat, receiveSh, useReverseZ);
+			const plan = this._buildMaterialPlan(mat, receiveSh, useReverseZ, vsm ? vsmSupport!.shaders : undefined, sceneEnv, undefined, isMirrored(entry.node.worldMatrix));
 			const wx = entry.node.worldMatrix[12]!;
 			const wy = entry.node.worldMatrix[13]!;
 			const wz = entry.node.worldMatrix[14]!;
 			// View-space Z (more negative = further away)
 			const viewZ = this._view[2]! * wx + this._view[6]! * wy + this._view[10]! * wz + this._view[14]!;
-			const item: DrawItem = { node: entry.node, attachment: entry.attachment, pipeline, instanceCount, viewDepth: viewZ };
+			const item: DrawItem = { node: entry.node, attachment: entry.attachment, plan, instanceCount, viewDepth: viewZ };
 			if (this._effectiveAlphaMode(mat) === 'blend') transparentList.push(item);
 			else opaqueList.push(item);
 		}
 
 		// Minimize GPU pipeline switches for opaque; back-to-front for transparent
-		opaqueList.sort((a, b) => a.pipeline.id - b.pipeline.id);
+		opaqueList.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id);
 		transparentList.sort((a, b) => a.viewDepth - b.viewDepth);
 
 		let drawCalls = 0;
 		let triangles = 0;
 		let lastPipelineId = -1;
 
+		// scene.background: a color is the clear color (linear, shown in the shaders' gamma); a texture is drawn first.
+		const bg = scene.background;
+		const enc = (c: number): number => Math.min(1, Math.max(0, c) ** (1 / 2.2));
 		this.backend.beginPass({
 			label: 'MainPBRPass',
 			kind: 'main',
-			clearColor: [0.06, 0.08, 0.11, 1],
+			clearColor: Array.isArray(bg) ? [enc(bg[0]), enc(bg[1]), enc(bg[2]), 1] : [0.06, 0.08, 0.11, 1],
 			reverseZ: useReverseZ,
 		});
+		if (bg && !Array.isArray(bg)) {
+			if (backgroundSupport) (this._background ??= backgroundSupport(this.backend)).draw(scene, this._viewProj, this._matUniforms);
+			else if (!this._warnedBackground) {
+				this._warnedBackground = true;
+				console.warn('ather3d: scene.background textures need useBackgroundTextures().');
+			}
+		}
 
 		const drawList = (list: readonly DrawItem[]): void => {
 			for (let i = 0; i < list.length; i++) {
 				const item = list[i]!;
-				if (item.pipeline.id !== lastPipelineId) {
-					this.backend.bindPipeline(item.pipeline);
-					lastPipelineId = item.pipeline.id;
+				const { pipeline, transforms, uvSets, def } = item.plan;
+				if (pipeline.id !== lastPipelineId) {
+					this.backend.bindPipeline(pipeline);
+					lastPipelineId = pipeline.id;
 				}
-				const mat = item.attachment.material.value;
-				const mu = this._matUniforms;
-				mu[0] = mat.baseColor[0];
-				mu[1] = mat.baseColor[1];
-				mu[2] = mat.baseColor[2];
-				mu[3] = mat.baseColor[3];
-				mu[4] = mat.metallic;
-				mu[5] = mat.roughness;
-				mu[6] = mat.ior ?? 1.5;
-				mu[7] = mat.transmission ?? 0;
-				mu[8] = mat.emissiveFactor?.[0] ?? 0;
-				mu[9] = mat.emissiveFactor?.[1] ?? 0;
-				mu[10] = mat.emissiveFactor?.[2] ?? 0;
-				mu[11] = mat.alphaCutoff ?? 0.5;
-				mu[12] = mat.specularColor?.[0] ?? 1;
-				mu[13] = mat.specularColor?.[1] ?? 1;
-				mu[14] = mat.specularColor?.[2] ?? 1;
-				mu[15] = mat.shininess ?? 32;
-				mu[16] = mat.sheenColor?.[0] ?? 1;
-				mu[17] = mat.sheenColor?.[1] ?? 1;
-				mu[18] = mat.sheenColor?.[2] ?? 1;
-				mu[19] = mat.sheen ?? 0;
-				mu[20] = mat.clearcoat ?? 0;
-				mu[21] = mat.clearcoatRoughness ?? 0.1;
-				mu[22] = mat.sheenRoughness ?? 0.5;
-				mu[23] = mat.iridescence ?? 0;
-				mu[24] = mat.toonSteps ?? 4;
-				mu[25] = mat.rimStrength ?? 0;
-				mu[26] = mat.iridescenceIOR ?? 1.3;
-				mu[27] = 0;
-				mu[28] = mat.customParams?.[0] ?? 0;
-				mu[29] = mat.customParams?.[1] ?? 0;
-				mu[30] = mat.customParams?.[2] ?? 0;
-				mu[31] = mat.customParams?.[3] ?? 0;
-
-				const baseTexRef = mat.baseColorTexture ? (_uploadedTextures.get(mat.baseColorTexture.value) ?? null) : null;
-				const mrTexRef = mat.metallicRoughnessTexture ? (_uploadedTextures.get(mat.metallicRoughnessTexture.value) ?? null) : null;
-				this.backend.setMaterialUniforms(mu, baseTexRef, mrTexRef);
+				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv);
 
 				normalMatrixFromMat4(this._normalMat, item.node.worldMatrix);
 				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat);
@@ -782,7 +1263,7 @@ export class Renderer implements Disposable {
 				if (uploaded) {
 					const vBuf = deformed.get(item.node)?.vertexBuffer ?? uploaded.vertexBuffer;
 					const instBuf = item.attachment.instances ? this._getOrCreateInstanceBuffer(item.attachment.instances) : null;
-					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf);
+					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...this._uvBuffersFor(uploaded, geom, uvSets));
 				}
 				this.backend.drawIndexed(geom.indices.length, item.instanceCount);
 				drawCalls += 1;
@@ -801,6 +1282,8 @@ export class Renderer implements Disposable {
 			drawCalls,
 			triangles,
 			gpuBytes: this.backend.allocatedBytes + scene.registry.allocatedBytes,
+			gpuDeformedMeshes: this._gpuDeformed,
+			cpuDeformedMeshes: this._cpuDeformed,
 		};
 	}
 
@@ -808,15 +1291,21 @@ export class Renderer implements Disposable {
 		if (this._disposed) return;
 		this._disposed = true;
 		if (this._shadowMap) this.backend.destroyTexture(this._shadowMap);
-		if (this._shadowPipeline) this.backend.destroyPipeline(this._shadowPipeline);
+		this._shadowPipelines?.forEach((q) => this.backend.destroyPipeline(q));
+		this._disposeVSM();
+		this._background?.dispose();
+		this._background = null;
 		for (const p of this._pipelineCache.values()) this.backend.destroyPipeline(p);
 		for (const b of this._instanceBuffers.values()) this.backend.destroyBuffer(b);
 		for (const d of this._deformedBuffers.values()) this.backend.destroyBuffer(d.vertexBuffer);
+		this._gpuDeformer?.dispose();
+		this._gpuDeformer = null;
 		this._pipelineCache.clear();
+		this._shaderCache.clear();
 		this._instanceBuffers.clear();
 		this._deformedBuffers.clear();
 		this._shadowMap = null;
-		this._shadowPipeline = null;
+		this._shadowPipelines = null;
 		this.backend.dispose();
 	}
 
@@ -953,13 +1442,42 @@ export function uploadGeometry(
 		usage: 'index',
 		initialData: geometry.indices,
 	});
+	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3].map((uvs, k) =>
+		uvs
+			? renderer.backend.createBuffer({ label: `${label}:uv${k + 1}`, byteLength: uvs.byteLength, usage: 'vertex', initialData: uvs })
+			: null,
+	);
 	const indexFormat: 'uint16' | 'uint32' = geometry.indices instanceof Uint32Array ? 'uint32' : 'uint16';
-	_uploadedGeometries.set(geometry, { vertexBuffer: vBuf, indexBuffer: iBuf, indexFormat });
+	const record: UploadedGeometry = { vertexBuffer: vBuf, indexBuffer: iBuf, indexFormat, uvBuffers, zeroUvBuffer: null };
+	_uploadedGeometries.set(geometry, record);
 
-	return scene.registry.create(label, geometry, vBuf.descriptor.byteLength + iBuf.descriptor.byteLength, () => {
+	let totalBytes = vBuf.descriptor.byteLength + iBuf.descriptor.byteLength;
+	for (const b of uvBuffers) totalBytes += b?.descriptor.byteLength ?? 0;
+	return scene.registry.create(label, geometry, totalBytes, () => {
 		_uploadedGeometries.delete(geometry);
 		renderer.backend.destroyBuffer(vBuf);
 		renderer.backend.destroyBuffer(iBuf);
+		for (const b of uvBuffers) if (b) renderer.backend.destroyBuffer(b);
+		if (record.zeroUvBuffer) renderer.backend.destroyBuffer(record.zeroUvBuffer);
+	});
+}
+
+/**
+ * Registers a texture already made with `renderer.backend.createTexture` as `texture`, so materials and
+ * `scene.environment` can bind it. Releasing the last reference destroys it. `bytes` is its GPU size.
+ */
+export function adoptTexture(
+	scene: SceneGraph,
+	renderer: Renderer,
+	label: string,
+	texture: TextureData,
+	gpuTex: GPUTextureRef,
+	bytes: number,
+): ResourceHandle<TextureData> {
+	_uploadedTextures.set(texture, gpuTex);
+	return scene.registry.create(label, texture, bytes, () => {
+		_uploadedTextures.delete(texture);
+		renderer.backend.destroyTexture(gpuTex);
 	});
 }
 
@@ -981,25 +1499,27 @@ export function uploadTexture(
 		...(texture.wrapS !== undefined ? { wrapS: texture.wrapS } : {}),
 		...(texture.wrapT !== undefined ? { wrapT: texture.wrapT } : {}),
 		...(texture.generateMipmaps !== undefined ? { generateMipmaps: texture.generateMipmaps } : {}),
+		...(texture.mipmaps !== undefined ? { mipLevels: texture.mipmaps } : {}),
+		...(texture.cube ? { cube: true } : {}),
+		...(texture.anisotropy !== undefined ? { anisotropy: texture.anisotropy } : {}),
 	});
-	_uploadedTextures.set(texture, gpuTex);
-	return scene.registry.create(label, texture, texture.data.byteLength, () => {
-		_uploadedTextures.delete(texture);
-		renderer.backend.destroyTexture(gpuTex);
-	});
+	let bytes = texture.data.byteLength;
+	for (const m of texture.mipmaps ?? []) bytes += m.byteLength;
+	return adoptTexture(scene, renderer, label, texture, gpuTex, bytes);
 }
+
+export { prefilterEnvironment, type PrefilterOptions } from './pmrem.ts';
+export { decodeRGBE } from './hdr.ts';
 
 export function registerMaterial(
 	scene: SceneGraph,
 	label: string,
 	material: MaterialData,
 ): ResourceHandle<MaterialData> {
-	material.baseColorTexture?.retain();
-	material.metallicRoughnessTexture?.retain();
-	material.normalTexture?.retain();
+	// Every `*Texture` field of MaterialData is a texture handle; the material keeps each one alive.
+	const textures = Object.keys(material).filter((k) => k.endsWith('Texture'));
+	for (const k of textures) slotTextureByKey(material, k)?.retain();
 	return scene.registry.create(label, material, 64, () => {
-		material.baseColorTexture?.release();
-		material.metallicRoughnessTexture?.release();
-		material.normalTexture?.release();
+		for (const k of textures) slotTextureByKey(material, k)?.release();
 	});
 }

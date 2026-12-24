@@ -8,6 +8,8 @@ import {
 	physicalMaterial,
 	toonMaterial,
 	unlitMaterial,
+	type GeometryData,
+	type TextureData,
 } from '../src/core/index.ts';
 import { WebGL2Backend, WebGPUBackend, type GraphicsBackend } from '../src/hal/index.ts';
 import {
@@ -15,9 +17,11 @@ import {
 	createBoxGeometry,
 	createCheckerTexture,
 	createSphereGeometry,
+	prefilterEnvironment,
 	registerMaterial,
 	uploadGeometry,
 	uploadTexture,
+	useBackgroundTextures,
 } from '../src/renderer/index.ts';
 import {
 	add,
@@ -31,6 +35,7 @@ import {
 	sin,
 	sub,
 	swizzle1,
+	useExtraMaps,
 	uv,
 	vec3f,
 	vec4FromVec3,
@@ -39,6 +44,88 @@ import {
 } from '../src/shading/index.ts';
 import { OrbitController } from '../src/controls/index.ts';
 import { composeInstanceMatrices, quatFromAxisAngle, type Quat } from '../src/math/index.ts';
+
+/** Direction toward the sun: the sun light, the sky's sun disc and its shadows all agree. */
+const SUN: readonly [number, number, number] = [6, 10, 6];
+
+/**
+ * A procedural HDR sky, as a 2:1 equirectangular `rgba16float` image: blue zenith, bright hazy horizon, dark ground,
+ * and a sun disc (radiance ~60) with a glow, toward `SUN`.
+ */
+function createSkyTexture(width = 256): TextureData {
+	const height = width / 2;
+	const data = new Float32Array(width * height * 4);
+	const len = Math.hypot(...SUN);
+	const [sx, sy, sz] = SUN.map((c) => c / len) as [number, number, number];
+	for (let y = 0; y < height; y++) {
+		const theta = ((y + 0.5) / height) * Math.PI;
+		for (let x = 0; x < width; x++) {
+			const phi = ((x + 0.5) / width - 0.5) * 2 * Math.PI;
+			const dx = Math.sin(theta) * Math.cos(phi), dy = Math.cos(theta), dz = Math.sin(theta) * Math.sin(phi);
+			const up = Math.max(dy, 0);
+			const haze = Math.pow(1 - up, 4);
+			let r = 0.18 + 1.1 * haze, g = 0.36 + 0.95 * haze, b = 0.85 + 0.6 * haze;
+			if (dy < 0) {
+				const k = Math.min(1, -dy * 6);
+				[r, g, b] = [r + (0.2 - r) * k, g + (0.17 - g) * k, b + (0.15 - b) * k];
+			}
+			const cos = dx * sx + dy * sy + dz * sz;
+			const sun = (cos > 0.9993 ? 60 : 0) + Math.pow(Math.max(cos, 0), 220) * 6;
+			data.set([r + sun, g + sun * 0.92, b + sun * 0.8, 1], (y * width + x) * 4);
+		}
+	}
+	return { width, height, format: 'rgba16float', data, wrapS: 'repeat', wrapT: 'clamp-to-edge' };
+}
+
+/** Heights of 8×8 rounded studs, for a bump map (red channel). */
+function createStudTexture(size = 128): TextureData {
+	const data = new Uint8Array(size * size * 4);
+	for (let y = 0; y < size; y++) {
+		for (let x = 0; x < size; x++) {
+			const u = ((x + 0.5) / size) * 8, v = ((y + 0.5) / size) * 8;
+			const d = Math.hypot((u % 1) - 0.5, (v % 1) - 0.5);
+			const h = Math.round(255 * Math.max(0, 1 - (d / 0.4) ** 2));
+			data.set([h, h, h, 255], (y * size + x) * 4);
+		}
+	}
+	return { width: size, height: size, format: 'rgba8unorm', data, generateMipmaps: true };
+}
+
+/** A lattice: amber, with a 5×5 grid of round holes (alpha 0) for alpha-tested shading and shadows. */
+function createLatticeTexture(size = 128): TextureData {
+	const data = new Uint8Array(size * size * 4);
+	for (let y = 0; y < size; y++) {
+		for (let x = 0; x < size; x++) {
+			const u = ((x + 0.5) / size) * 5, v = ((y + 0.5) / size) * 5;
+			const hole = Math.hypot((u % 1) - 0.5, (v % 1) - 0.5) < 0.34;
+			const shade = 200 + Math.round(55 * (y / size));
+			data.set([shade, Math.round(shade * 0.62), Math.round(shade * 0.3), hole ? 0 : 255], (y * size + x) * 4);
+		}
+	}
+	return { width: size, height: size, format: 'rgba8unorm-srgb', data, generateMipmaps: true };
+}
+
+/** One floor tile: white, with a darker grout border. Sampled with anisotropic filtering, it stays sharp far away. */
+function createTileTexture(size = 64): TextureData {
+	const data = new Uint8Array(size * size * 4);
+	for (let y = 0; y < size; y++) {
+		for (let x = 0; x < size; x++) {
+			const edge = Math.min(x, y, size - 1 - x, size - 1 - y) < 2;
+			const c = edge ? 120 : 255;
+			data.set([c, c, c, 255], (y * size + x) * 4);
+		}
+	}
+	return { width: size, height: size, format: 'rgba8unorm-srgb', data, generateMipmaps: true, anisotropy: 8 };
+}
+
+/** A 2×2 quad in the XY plane, facing +Z. */
+const QUAD: GeometryData = {
+	positions: new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]),
+	normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+	uvs: new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]),
+	indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+	bounds: { min: [-1, -1, 0], max: [1, 1, 0] },
+};
 
 export async function mountBrowserDemo(
 	canvas: HTMLCanvasElement,
@@ -51,11 +138,25 @@ export async function mountBrowserDemo(
 		backend = new WebGL2Backend(canvas);
 	}
 
+	// Opt-ins: environment, bump and other extra maps; background textures. Apps that skip them don't bundle them.
+	useExtraMaps();
+	useBackgroundTextures();
+
 	const renderer = new Renderer({ backend, shadowMapSize: 1024, shadowType: 'pcf-soft' });
 	await renderer.init();
 
 	const scene = new SceneGraph();
+	// Image-based lighting and the sky behind the scene, from one prefiltered HDR environment.
+	const envMap = prefilterEnvironment(scene, renderer, 'SkyEnv', createSkyTexture());
+	scene.environment = envMap;
+	scene.environmentIntensity = 0.3;
+	scene.background = envMap;
+	scene.backgroundBlurriness = 0.25;
 	const checkerTex = uploadTexture(scene, renderer, 'CheckerTex', createCheckerTexture(128, 8));
+	const studTex = uploadTexture(scene, renderer, 'StudTex', createStudTexture());
+	const latticeTex = uploadTexture(scene, renderer, 'LatticeTex', createLatticeTexture());
+	const tileTex = uploadTexture(scene, renderer, 'TileTex', createTileTexture());
+	const quadGeo = uploadGeometry(scene, renderer, 'QuadGeo', QUAD);
 	const cubeGeo = uploadGeometry(scene, renderer, 'CubeGeo', createBoxGeometry(1.15));
 	const sphereGeo = uploadGeometry(scene, renderer, 'SphereGeo', createSphereGeometry(0.55, 32, 24));
 	const beaconGeo = uploadGeometry(scene, renderer, 'BeaconGeo', createBoxGeometry(0.22));
@@ -78,6 +179,8 @@ export async function mountBrowserDemo(
 			metallic: 0.15,
 			roughness: 0.35,
 			baseColorTexture: checkerTex,
+			bumpTexture: studTex,
+			bumpScale: 0.6,
 		}),
 	);
 	const goldMat = registerMaterial(
@@ -97,7 +200,8 @@ export async function mountBrowserDemo(
 	const phongMat = registerMaterial(
 		scene,
 		'PhongMat',
-		phongMaterial({ baseColor: [0.16, 0.66, 0.44, 1], specularColor: [1, 1, 1], shininess: 96 }),
+		// Three.js-style reflections (combine: MixOperation): 30% mirror sky over the lit color.
+		phongMaterial({ baseColor: [0.16, 0.66, 0.44, 1], specularColor: [1, 1, 1], shininess: 96, envMapTexture: envMap, envMapCombine: 'mix', envMapReflectivity: 0.3 }),
 	);
 	const toonMat = registerMaterial(
 		scene,
@@ -133,7 +237,13 @@ export async function mountBrowserDemo(
 	const floorMat = registerMaterial(
 		scene,
 		'FloorMat',
-		pbrMaterial({ baseColor: [0.18, 0.22, 0.29, 1], metallic: 0.05, roughness: 0.75, castsShadow: false }),
+		pbrMaterial({ baseColor: [0.36, 0.4, 0.48, 1], metallic: 0.05, roughness: 0.75, castsShadow: false, baseColorTexture: tileTex }),
+	);
+	// Double-sided and alpha-tested: its shadow has the lattice's holes, and both faces light correctly as it turns.
+	const latticeMat = registerMaterial(
+		scene,
+		'LatticeMat',
+		pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0.1, roughness: 0.5, baseColorTexture: latticeTex, alphaMode: 'mask', alphaCutoff: 0.5, doubleSided: true }),
 	);
 
 	// Showcase layout: Hero PBR cube + 6 material spheres arranged in an arc
@@ -175,6 +285,13 @@ export async function mountBrowserDemo(
 		}),
 	];
 
+	const latticeNode = new SceneNode({
+		name: 'Lattice_DoubleSidedMask',
+		position: [-1.1, 1.65, -1.0],
+		scale: [0.85, 0.85, 1],
+		attachment: { kind: 'mesh', geometry: quadGeo, material: latticeMat, castShadow: true, receiveShadow: true },
+	});
+
 	const grid = composeInstanceMatrices(
 		Array.from({ length: 64 }, (_, i) => ({
 			position: [(i % 8) - 3.5, -0.1, Math.floor(i / 8) - 3.5] as [number, number, number],
@@ -189,17 +306,17 @@ export async function mountBrowserDemo(
 	// Multi-light rig: Hemisphere + shadow-casting Sun + orbiting Point + accent Spot
 	const hemi = new SceneNode({
 		name: 'SkyHemiLight',
-		attachment: { kind: 'hemisphere-light', skyColor: [0.45, 0.62, 0.95], groundColor: [0.24, 0.19, 0.16], intensity: 0.36 },
+		attachment: { kind: 'hemisphere-light', skyColor: [0.45, 0.62, 0.95], groundColor: [0.24, 0.19, 0.16], intensity: 0.08 },
 	});
 	const sun = new SceneNode({
 		name: 'SunLight',
-		position: [6, 10, 6],
+		position: [...SUN],
 		attachment: {
 			kind: 'directional-light',
 			color: [1, 0.97, 0.92],
-			intensity: 2.6,
+			intensity: 3,
 			castShadow: true,
-			shadow: { extent: 8, normalBias: 1.5, intensity: 0.78 },
+			shadow: { extent: 8, normalBias: 1.5, intensity: 0.85 },
 		},
 	});
 	const pointLightNode = new SceneNode({
@@ -234,7 +351,7 @@ export async function mountBrowserDemo(
 		attachment: { kind: 'camera', fovRad: (48 * Math.PI) / 180, near: 0.1, far: 100, reverseZ: true },
 	});
 
-	scene.add(cubeNode).add(floorNode).add(hemi).add(sun).add(pointLightNode).add(spotLightNode).add(camera);
+	scene.add(cubeNode).add(latticeNode).add(floorNode).add(hemi).add(sun).add(pointLightNode).add(spotLightNode).add(camera);
 	for (const n of showcaseNodes) scene.add(n);
 
 	const orbit = new OrbitController(camera, canvas, { radius: 7.4, theta: 0.35, phi: 1.08, target: [0, 0.5, 0.5] });
@@ -246,6 +363,8 @@ export async function mountBrowserDemo(
 		angle += 0.012;
 		quatFromAxisAngle(q, [0, 1, 0], angle);
 		cubeNode.setQuaternion(q[0], q[1], q[2], q[3]);
+		quatFromAxisAngle(q, [0, 1, 0], angle * 0.6);
+		latticeNode.setQuaternion(q[0], q[1], q[2], q[3]);
 		pointLightNode.setPosition(Math.cos(angle * 0.9) * 2.6, 1.55 + Math.sin(angle * 1.8) * 0.25, 0.7 + Math.sin(angle * 0.9) * 1.9);
 		if (customMatData.customParams) customMatData.customParams[0] = angle * 2.5;
 		orbit.update();
@@ -260,6 +379,12 @@ export async function mountBrowserDemo(
 			cancelAnimationFrame(rafId);
 			orbit.dispose();
 			checkerTex.release();
+			studTex.release();
+			latticeTex.release();
+			tileTex.release();
+			envMap.release();
+			quadGeo.release();
+			latticeMat.release();
 			cubeGeo.release();
 			sphereGeo.release();
 			beaconGeo.release();

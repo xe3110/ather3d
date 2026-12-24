@@ -77,13 +77,62 @@ const cube = bundle('examples/minimal-pbr-cube.ts');
 if (leaks(cube).length) errors.push(`core example bundle contains devtools code: ${leaks(cube).join(', ')}`);
 ok.push(`core example bundle: ${(cube.length / 1024).toFixed(1)} KiB, devtools markers: none`);
 // Shading models other than PBR must tree-shake out of an app that never creates them.
-const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + mat.u_emissive'].filter((m) => cube.includes(m));
+// 'slot:"iridescenceThickness"' is the physical model's texture slot table; '.clearcoatRoughness??' its uniform packing.
+const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + emissive', 'slot:"iridescenceThickness"', '.clearcoatRoughness??', 'albedo.rgb * mcColor', 'slot:"gradient"', 'slot:"matcap"'].filter((m) => cube.includes(m));
 if (unusedModelMarkers.length) errors.push(`PBR-only example bundle contains unused shading models: ${unusedModelMarkers.join(', ')}`);
-else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, physical) tree-shaken out');
-// Animation and CPU mesh deformation must tree-shake out of an app that never animates.
-const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong'].filter((m) => cube.includes(m));
+else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, matcap, physical) tree-shaken out');
+// Variance shadow maps (shaders, moment atlases, blur passes) must tree-shake out of an app that never calls useVSMShadows().
+const vsmMarkers = ['VSMMomentPipeline', 'VSMBlurH', 'VSMMoments', 'v / (v + e * e)', 'exp(-f32(i * i) * 0.125)'].filter((m) => cube.includes(m));
+if (vsmMarkers.length) errors.push(`example bundle without useVSMShadows() contains VSM code: ${vsmMarkers.join(', ')}`);
+else ok.push('example bundle without useVSMShadows(): VSM shaders and passes tree-shaken out');
+// Bump, displacement, light and environment map shader code must tree-shake out of an app that never calls useExtraMaps().
+const mapMarkers = ['perturbBump', 'sampleEnv', 'envBRDF', 'u_lightMapIntensity`', 'bumpUV', 'onm.', 'refract('].filter((m) => cube.includes(m));
+if (mapMarkers.length) errors.push(`example bundle without useExtraMaps() contains extra-map code: ${mapMarkers.join(', ')}`);
+else ok.push('example bundle without useExtraMaps(): bump, displacement, light, environment and object-space normal map code tree-shaken out');
+// Background textures: their shaders and pass must tree-shake out of an app that never calls useBackgroundTextures().
+const bgMarkers = ['Background:', 'backgroundTri', 'ra.xyz / ra.w', 'bgSky'].filter((m) => cube.includes(m));
+if (bgMarkers.length) errors.push(`example bundle without useBackgroundTextures() contains background code: ${bgMarkers.join(', ')}`);
+else ok.push('example bundle without useBackgroundTextures(): background shaders and pass tree-shaken out');
+// Environment prefiltering, its shaders and the .hdr decoder must tree-shake out of an app that never prefilters.
+const pmremMarkers = ['ather3d:prefilter', 'reverseBits', 'radicalInverse', 'FORMAT=32-bit_rle_rgbe', 'envDiffuse', 'envDir('].filter((m) => cube.includes(m));
+if (pmremMarkers.length) errors.push(`example bundle contains environment prefiltering or .hdr code: ${pmremMarkers.join(', ')}`);
+else ok.push('example bundle without prefilterEnvironment() or decodeRGBE(): prefiltering, its shaders and the .hdr decoder tree-shaken out');
+// Animation and mesh deformation (CPU and GPU) must tree-shake out of an app that never animates.
+const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong', 'MeshDeformPass', 'transformFeedbackVaryings'].filter((m) => cube.includes(m));
 if (animationMarkers.length) errors.push(`PBR-only example bundle contains animation / deformation code: ${animationMarkers.join(', ')}`);
 else ok.push('PBR-only example bundle: animation and mesh deformation tree-shaken out');
+
+// The meshopt decoder and KTX2 reader load on demand: nothing a glTF app loads up front (its entry
+// chunk and every chunk that one imports statically) may contain them.
+const gltfBuild = buildSync({
+	stdin: { contents: "export { loadGLB } from './src/gltf/index.ts';", resolveDir: root, loader: 'ts', sourcefile: 'gltf-app.ts' },
+	bundle: true,
+	minify: true,
+	splitting: true,
+	format: 'esm',
+	target: 'es2022',
+	outdir: path.join(root, 'dist/isolation-gltf'),
+	write: false,
+	metafile: true,
+	logLevel: 'silent',
+});
+const outputs = gltfBuild.metafile.outputs;
+const textOf = (rel) => gltfBuild.outputFiles.find((f) => path.relative(root, f.path) === rel)?.text ?? '';
+const entry = Object.keys(outputs).find((k) => outputs[k].entryPoint);
+const upFront = new Set();
+const visit = (k) => {
+	if (upFront.has(k)) return;
+	upFront.add(k);
+	for (const imp of outputs[k].imports) if (imp.kind === 'import-statement') visit(imp.path);
+};
+if (entry) visit(entry);
+const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file'];
+const eager = lazyMarkers.filter((m) => [...upFront].some((k) => textOf(k).includes(m)));
+const lazy = lazyMarkers.filter((m) => Object.keys(outputs).some((k) => !upFront.has(k) && textOf(k).includes(m)));
+const upFrontKiB = [...upFront].reduce((n, k) => n + outputs[k].bytes, 0) / 1024;
+if (!entry) errors.push('glTF isolation bundle: entry chunk not found');
+else if (eager.length || lazy.length !== lazyMarkers.length) errors.push(`glTF app loads on-demand decoders up front: ${eager.join(', ') || 'none'}; on demand: ${lazy.join(', ') || 'none'}`);
+else ok.push(`glTF app: meshopt decoder and KTX2 reader load on demand (${upFrontKiB.toFixed(1)} KiB up front)`);
 
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });

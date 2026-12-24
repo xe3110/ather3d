@@ -3,6 +3,7 @@
 //
 // Needs Chrome or Chromium with GPU access, so it is not part of `npm test`.
 // Set CHROME_PATH to pick a browser, and CHROME_FLAGS to pass extra flags (space-separated).
+// `--software` runs everything on Chrome's SwiftShader instead of the GPU, as on a machine without one.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -93,6 +94,7 @@ const report = await new Promise((resolve, reject) => {
 			'--no-first-run',
 			'--no-default-browser-check',
 			'--disable-extensions',
+			...(process.argv.includes('--software') ? ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'] : []),
 			...(process.env.CHROME_FLAGS ? process.env.CHROME_FLAGS.split(' ').filter(Boolean) : []),
 			`http://127.0.0.1:${port}/`,
 		];
@@ -117,6 +119,11 @@ for (const backend of ['webgpu', 'webgl2']) {
 	const passed = checks.filter(([, r]) => r.ok).length;
 	console.log(`\n${backend}: ${passed}/${checks.length} checks passed`);
 	for (const [name, r] of checks) console.log(`  ${r.ok ? '✔' : '✖'} ${name}  ${JSON.stringify(r.detail)}`);
+}
+const timing = Object.entries(report.deformTiming ?? {});
+if (timing.length > 0) {
+	console.log('\nDeforming a 50,000-vertex, 60-joint mesh (ms per frame: main thread in render() / until the GPU finished):');
+	for (const [name, t] of timing) console.log(`  ${name.padEnd(12)} ${t.renderMs.toFixed(2)} / ${t.untilIdleMs.toFixed(2)}`);
 }
 for (const [name, rows] of Object.entries(report.maps ?? {})) console.log(`\n${name} (# dark … . bright):\n${rows.join('\n')}`);
 if (report.errors.length > 0) {

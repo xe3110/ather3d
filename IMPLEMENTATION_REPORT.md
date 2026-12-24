@@ -52,7 +52,7 @@
 | Companion packages: MCP server, CodeMode sandbox, devtools bridge | `npm run test:companions` (also inside `npm test`) | **Exit 0 — 13 / 13 passed** (see `DEVTOOLS_MCP_CODEMODE.md` §7) |
 | Zero leakage of companions into core / production bundles | `npm run check:isolation` (also inside `npm test`) | **Exit 0 — `DEV=false` app bundle contains no bridge code** |
 | Bundle size & head-to-head bench (audit tooling; needs local `upstream/three.js`) | `npm run audit:bench-vs-three` | **Exit 0** |
-| Browser demo build | `npm run build:demo` | **Exit 0** — `dist/browser-demo.js`, 63.1 KB minified |
+| Browser demo build | `npm run build:demo` | **Exit 0** — `dist/browser-demo.js`, 131.6 KB minified (it shows every shading model, so none of them tree-shake out) |
 | Live browser smoke check | Headless Chrome 159 loading `examples/browser-demo.html` over loopback HTTP, with and without `?backend=webgl2` | **Pass on both backends** — textured cube, PBR sphere, instanced floor and shadows render; the frames animate; no page errors and no WebGPU or WebGL errors in the console |
 
 ### Test Coverage (`tests/ather3d.test.ts`)
@@ -81,9 +81,9 @@
 
 | Benchmark | Three.js `r188` | `ather3d` `0.2.0` | Factor |
 | --- | ---: | ---: | --- |
-| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`51.75 KB`** | **10.1× / 15.5× smaller** |
-| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`16.53 KB`** | **7.6× / 13.0× smaller** |
-| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`10.30 KB`** | **10.0× / 16.9× smaller** |
+| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`68.55 KB`** | **7.6× / 11.7× smaller** |
+| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`22.23 KB`** | **5.7× / 9.7× smaller** |
+| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`19.86 KB`** | **5.2× / 8.7× smaller** |
 | 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.2–1.4) | **`~1.0 µs`** (0.8–1.0) | **1.1–1.7× faster**, 0 nearest-hit mismatches |
 | BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~61 ms` (60–66) | **`~46 ms`** (45–48) | **~1.3× faster** |
 | 100k-tri Raycast vs. core `Raycaster` (brute force, no BVH) | `~4.9 ms` | **`~1.0 µs`** | **~3,800–5,900× faster** |
