@@ -17,7 +17,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xe3110/ather3d",
+    "url": "git+https://github.com/xe3110/ather3d.git",
     "directory": "packages/mcp"
   },
   "author": "Rishabh Kumar",
@@ -28,7 +28,7 @@
     "node": ">=22.13"
   },
   "bin": {
-    "ather3d-mcp": "./bin/ather3d-mcp.js"
+    "ather3d-mcp": "bin/ather3d-mcp.js"
   },
   "exports": {
     ".": {

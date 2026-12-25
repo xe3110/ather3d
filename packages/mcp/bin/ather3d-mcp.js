@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-// The ather3d-mcp command. It lives outside dist/ on purpose: npm publish checks
-// that a command's file exists before the package is built, and drops the command
-// when it doesn't. This file is always there, and it starts the built CLI.
+// The ather3d-mcp command: starts the built CLI (dist/src/cli.js).
 import { main } from '../dist/src/cli.js';
 
 main().catch((e) => {
