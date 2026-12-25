@@ -238,6 +238,6 @@ export async function runSandboxed(options: SandboxRunOptions): Promise<SandboxO
 			return finish(done({ ...outcome, errors: errs }, typechecked));
 		});
 		child.stdin.on('error', () => {});
-		child.stdin.end(JSON.stringify({ js: stripped.js, prelude: PRELUDE_SOURCE, snapshot: JSON.stringify(options.snapshot), version: options.version ?? '0.1.0', deadline }));
+		child.stdin.end(JSON.stringify({ js: stripped.js, prelude: PRELUDE_SOURCE, snapshot: JSON.stringify(options.snapshot), version: options.version ?? '0.6.0', deadline }));
 	});
 }

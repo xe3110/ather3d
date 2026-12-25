@@ -5,7 +5,7 @@ import { validate, type JsonSchema } from './jsonschema.ts';
 import { TOOLS, type ToolContext, type ToolDefinition } from './tools.ts';
 
 export const SERVER_NAME = '@ather3d/mcp';
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.6.0';
 /** Newest first; the server answers with the client's version when supported. */
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
 
@@ -61,6 +61,7 @@ export class McpServer {
 	private readonly _readOnly: boolean;
 	private readonly _codeMode: boolean;
 	private readonly _assetRoot: string;
+	private _codeModeWarned = false;
 	private readonly _log: (message: string) => void;
 	private readonly _inflight = new Map<JsonRpcId, AbortController>();
 	private _codeModeModule: Promise<CodeModeModule> | null = null;
@@ -87,7 +88,16 @@ export class McpServer {
 	private async _tools(): Promise<ToolDefinition[]> {
 		const tools = TOOLS.filter((t) => !(this._readOnly && t.mutates));
 		if (!this._codeMode) return tools;
-		const { CODEMODE_SDK_DTS, executeCodeMode } = await this._loadCodeMode();
+		let mod: CodeModeModule;
+		try {
+			mod = await this._loadCodeMode();
+		} catch (e) {
+			// @ather3d/codemode is an optional peer: without it, serve every other tool.
+			if (!this._codeModeWarned) this._log(`--enable-codemode: @ather3d/codemode could not be loaded, so execute_codemode is off (${(e as Error).message ?? e})`);
+			this._codeModeWarned = true;
+			return tools;
+		}
+		const { CODEMODE_SDK_DTS, executeCodeMode } = mod;
 		const codemode: ToolDefinition = {
 			name: 'execute_codemode',
 			title: 'Execute CodeMode script',

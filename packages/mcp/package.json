@@ -1,23 +1,60 @@
 {
   "name": "@ather3d/mcp",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "description": "Model Context Protocol server (stdio + Streamable HTTP) for inspecting, profiling and mutating live ather3d scenes via the dev-only WebSocket bridge.",
+  "keywords": [
+    "ather3d",
+    "mcp",
+    "model-context-protocol",
+    "devtools",
+    "agents",
+    "3d",
+    "webgpu"
+  ],
+  "homepage": "https://github.com/xe3110/ather3d/tree/main/packages/mcp#readme",
+  "bugs": {
+    "url": "https://github.com/xe3110/ather3d/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xe3110/ather3d",
+    "directory": "packages/mcp"
+  },
+  "author": "Rishabh Kumar",
+  "license": "MIT",
   "type": "module",
   "sideEffects": false,
-  "license": "MIT",
-  "engines": { "node": ">=22.13" },
-  "bin": { "ather3d-mcp": "./dist/cli.mjs" },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "ather3d-mcp": "./dist/src/cli.js"
+  },
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
     "./api-schema.json": "./generated/api-schema.json"
   },
-  "files": ["src", "generated", "dist"],
+  "files": [
+    "dist",
+    "src",
+    "generated",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/build-packages.mjs mcp"
+  },
   "peerDependencies": {
-    "ather3d": "^0.1.0",
-    "@ather3d/devtools-bridge": "^0.1.0",
-    "@ather3d/codemode": "^0.1.0"
+    "ather3d": "^0.6.0",
+    "@ather3d/devtools-bridge": "^0.6.0",
+    "@ather3d/codemode": "^0.6.0"
   },
   "peerDependenciesMeta": {
-    "@ather3d/codemode": { "optional": true }
+    "@ather3d/codemode": {
+      "optional": true
+    }
   }
 }

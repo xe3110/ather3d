@@ -140,9 +140,9 @@ if (leaks(prod).length) errors.push(`DEV=false bundle still contains devtools co
 if (!leaks(dev).length) errors.push('control failed: DEV=true bundle should contain the bridge (marker check is not working)');
 ok.push(`guarded app: DEV=false ${(prod.length / 1024).toFixed(1)} KiB (no bridge) vs DEV=true ${(dev.length / 1024).toFixed(1)} KiB (bridge +${((dev.length - prod.length) / 1024).toFixed(1)} KiB)`);
 
-if (existsSync(path.join(root, 'packages/mcp/dist/cli.mjs'))) {
-	const cli = read('packages/mcp/dist/cli.mjs');
-	if (!cli.startsWith('#!/usr/bin/env node')) errors.push('packages/mcp/dist/cli.mjs lost its shebang');
+if (existsSync(path.join(root, 'dist/mcp-cli.mjs'))) {
+	const cli = read('dist/mcp-cli.mjs');
+	if (!cli.startsWith('#!/usr/bin/env node')) errors.push('dist/mcp-cli.mjs lost its shebang');
 }
 
 if (errors.length) {

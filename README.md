@@ -531,7 +531,7 @@ This repository also contains companion packages that let AI agents inspect, pro
 - **`@ather3d/codemode`**: sandboxed script execution.
 - **`@ather3d/devtools-bridge`**: a dev-only scene bridge.
 
-They are separate packages, not yet published, and never add bytes to `ather3d` itself. See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md).
+They are separate packages, so they never add bytes or dependencies to `ather3d` itself. They build and pack ready to publish (`npm run check:packages` checks a clean install), but aren't on npm yet. See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md).
 
 ## Developing
 

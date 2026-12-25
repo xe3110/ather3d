@@ -278,6 +278,26 @@ test('mcp: protocol negotiation, read-only surface, validation, resources and ca
 	assert.equal(forcedDry['result'].structuredContent.diff.applied, false);
 });
 
+test('mcp: --enable-codemode without @ather3d/codemode installed still serves every other tool', async () => {
+	const { endpoint } = await makeScene();
+	const logs: string[] = [];
+	const server = new McpServer({ endpoint, enableCodeMode: true, log: (m) => logs.push(m) });
+	// Simulate the optional peer being absent.
+	(server as unknown as { _loadCodeMode: () => Promise<never> })._loadCodeMode = () => Promise.reject(new Error("Cannot find package '@ather3d/codemode'"));
+	const rpc = rpcClient(server);
+	await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+	for (let i = 0; i < 2; i++) {
+		const list = await rpc('tools/list');
+		assert.equal(list['error'], undefined);
+		const names = (list['result'].tools as { name: string }[]).map((t) => t.name);
+		assert.ok(names.includes('inspect_node'));
+		assert.ok(!names.includes('execute_codemode'));
+	}
+	assert.equal(logs.filter((l) => l.includes('@ather3d/codemode could not be loaded')).length, 1);
+	const call = await rpc('tools/call', { name: 'inspect_node', arguments: { id: 'root' } });
+	assert.equal(call['error'], undefined);
+});
+
 test('mcp: compile_material_graph returns WGSL + GLSL or precise diagnostics', () => {
 	const good = compileMaterialGraph(JSON.parse(JSON.stringify(createStandardPBRMaterial({ label: 'Hero' }))));
 	assert.equal(good.ok, true);
@@ -418,7 +438,7 @@ test('mcp: CLI over stdio (demo scene) and argument parsing', async () => {
 		transport: 'http', port: 3333, host: '127.0.0.1', wsPort: 9000, enableCodeMode: true, readOnly: true, scene: 'bridge', assetRoot: process.cwd(), allowOrigins: [],
 	});
 	assert.throws(() => parseArgs(['--transport', 'carrier-pigeon']), /stdio or http/);
-	const child = spawn(process.execPath, [path.join(ROOT, 'packages/mcp/dist/cli.mjs'), '--scene', 'demo', '--enable-codemode'], { stdio: ['pipe', 'pipe', 'pipe'] });
+	const child = spawn(process.execPath, [path.join(ROOT, 'dist/mcp-cli.mjs'), '--scene', 'demo', '--enable-codemode'], { stdio: ['pipe', 'pipe', 'pipe'] });
 	const lines: string[] = [];
 	let buf = '';
 	child.stdout.on('data', (c: Buffer) => {

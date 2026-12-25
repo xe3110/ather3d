@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /// <reference types="node" />
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createLocalEndpoint } from '@ather3d/devtools-bridge';
 import type { SceneEndpoint } from '@ather3d/devtools-bridge/protocol';
 import { createDemoSession } from './demo.ts';
@@ -121,13 +123,33 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	}
 }
 
+/**
+ * True only when this module is the program Node was started with: the published
+ * dist/src/cli.js (directly, without its extension, or through npm's ather3d-mcp
+ * link), the source cli.ts, or the repo bundle dist/mcp-cli.mjs. Both checks must
+ * hold. The file must be the one Node ran, so a consumer's own cli.js that imports
+ * this package never starts a server. Its name must be a CLI name, so a bundle
+ * that merely includes this module (the test bundle, say) doesn't either.
+ */
 const isEntry = (() => {
+	const arg = process.argv[1];
+	if (!arg) return false;
+	const real = (p: string): string | null => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return null;
+		}
+	};
+	let self: string;
 	try {
-		const entry = process.argv[1] ? path.resolve(process.argv[1]) : '';
-		return /(?:^|[\\/])(?:cli\.(?:ts|mjs|js)|ather3d-mcp)$/.test(entry);
+		self = real(fileURLToPath(import.meta.url)) ?? '';
 	} catch {
 		return false;
 	}
+	if (!/^(?:mcp-)?cli\.(?:ts|mjs|js)$/.test(path.basename(self))) return false;
+	const ran = path.resolve(arg);
+	return [ran, ran + '.js', ran + '.mjs', ran + '.ts'].some((p) => real(p) === self);
 })();
 if (isEntry) {
 	main().catch((e: unknown) => {

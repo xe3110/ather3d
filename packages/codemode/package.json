@@ -1,21 +1,55 @@
 {
   "name": "@ather3d/codemode",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "description": "Sandboxed CodeMode for ather3d: agents run one typed TypeScript/JavaScript script against a scoped scene API (permission-restricted Node process, timeouts, memory caps, AbortSignal, dry runs).",
+  "keywords": [
+    "ather3d",
+    "mcp",
+    "codemode",
+    "sandbox",
+    "agents",
+    "3d"
+  ],
+  "homepage": "https://github.com/xe3110/ather3d/tree/main/packages/codemode#readme",
+  "bugs": {
+    "url": "https://github.com/xe3110/ather3d/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xe3110/ather3d",
+    "directory": "packages/codemode"
+  },
+  "author": "Rishabh Kumar",
+  "license": "MIT",
   "type": "module",
   "sideEffects": false,
-  "license": "MIT",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
     "./sdk.d.ts": "./generated/sdk.d.ts"
   },
-  "files": ["src", "generated"],
+  "files": [
+    "dist",
+    "src",
+    "generated",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/build-packages.mjs codemode"
+  },
   "peerDependencies": {
-    "@ather3d/devtools-bridge": "^0.1.0",
+    "@ather3d/devtools-bridge": "^0.6.0",
     "typescript": ">=5.8"
   },
   "peerDependenciesMeta": {
-    "typescript": { "optional": true }
+    "typescript": {
+      "optional": true
+    }
   }
 }

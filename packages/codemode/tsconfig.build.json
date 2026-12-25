@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": ".",
+    "outDir": "./dist",
+    "types": ["node"],
+    "paths": {
+      "ather3d": ["../../dist/lib/index.d.ts"],
+      "ather3d/*": ["../../dist/lib/*/index.d.ts"],
+      "@ather3d/devtools-bridge": ["../devtools-bridge/dist/src/index.d.ts"],
+      "@ather3d/devtools-bridge/*": ["../devtools-bridge/dist/src/*.d.ts"],
+      "@ather3d/codemode": ["../codemode/dist/src/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "generated/**/*.ts"],
+  "exclude": []
+}

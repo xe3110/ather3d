@@ -8,7 +8,7 @@ Three companion packages let AI agents and scripts inspect, profile and change a
 | `@ather3d/mcp` | Node ≥ 22.13 | MCP server with stdio and Streamable HTTP transports. Exposes resources and tools and hosts the WebSocket hub the bridge dials into. |
 | `@ather3d/codemode` | Node ≥ 22.13 | `execute_codemode`: runs one TypeScript/JavaScript script in a sandboxed, permission-restricted process against a typed scene API. Returns `{ ok, result, logs, diff, metrics, errors }`. |
 
-> **Naming:** the core engine is published from the repo root as **`ather3d`**. The spec calls it `@ather3d/core`; it keeps its existing name so the published subpaths (`ather3d/core`, `ather3d/math`, …) and the audit documents stay valid. Companion packages declare `"ather3d": "^0.1.0"` as a **peerDependency**.
+> **Naming:** the core engine is published from the repo root as **`ather3d`**. The spec calls it `@ather3d/core`; it keeps its existing name so the published subpaths (`ather3d/core`, `ather3d/math`, …) and the audit documents stay valid. Companion packages declare `"ather3d": "^0.6.0"` as a **peerDependency**: on `0.x` a caret pins the minor version, so raise the range with each engine minor release. `npm run check:packages` fails when a range doesn't accept the version being published.
 
 ---
 
@@ -22,14 +22,14 @@ ather3d/                          ← core engine ("@ather3d/core"), zero runtim
 ├── packages/
 │   ├── tsconfig.json             companion program (extends root, adds @types/node)
 │   ├── devtools-bridge/          @ather3d/devtools-bridge   peer: ather3d
-│   │   ├── package.json          exports: "." ./src/index.ts · "./protocol" ./src/protocol.ts
+│   │   ├── package.json          exports: "." · "./protocol" → dist/src/*.js (+ .d.ts)
 │   │   └── src/ protocol.ts · session.ts · codegen.ts · index.ts
 │   ├── codemode/                 @ather3d/codemode          peer: @ather3d/devtools-bridge (types), typescript (optional)
-│   │   ├── package.json          exports: "." ./src/index.ts · "./sdk.d.ts" ./generated/sdk.d.ts
+│   │   ├── package.json          exports: "." → dist/src/index.js · "./sdk.d.ts" ./generated/sdk.d.ts
 │   │   ├── src/ sdk-types.ts · prelude.ts · child.ts · runner.ts · index.ts
 │   │   └── generated/ sdk.d.ts · sdk.ts          (from sdk-types.ts by scripts/generate.mjs)
 │   └── mcp/                      @ather3d/mcp               peer: ather3d, @ather3d/devtools-bridge, @ather3d/codemode (optional)
-│       ├── package.json          bin: ather3d-mcp → dist/cli.mjs · exports: "." · "./api-schema.json"
+│       ├── package.json          bin: ather3d-mcp → dist/src/cli.js · exports: "." · "./api-schema.json"
 │       ├── src/ server.ts · tools.ts · jsonschema.ts · ws.ts · materials.ts · assets.ts · demo.ts · cli.ts
 │       │   └── transports/ stdio.ts · http.ts
 │       ├── generated/ api-schema.json · api-schema.ts   (tsc --emitDeclarationOnly over src/)
@@ -240,10 +240,25 @@ execute_codemode description carries the SDK stub: 5283 chars
 | Check | Command | Result |
 | --- | --- | --- |
 | Typecheck: core (`types: []`) and companions (`@types/node`) | `npm run typecheck` | Exit 0, both programs strict |
-| Core tests | `npm run test:core` | 19 / 19 |
-| Companion tests: bridge, codemode, mcp, transports, example | `npm run test:companions` | 13 / 13 |
+| Core tests | `npm run test:core` | 72 / 72 |
+| Companion tests: bridge, codemode, mcp, transports, example | `npm run test:companions` | 14 / 14 |
 | Generated SDK stub / API schema up to date | `node scripts/generate.mjs --check` (inside tests) | Pass |
 | Zero leakage into core and production bundles | `npm run check:isolation` | Pass (§1) |
 | No Three.js anywhere (core and companions) | `npm run check:independence` | Pass |
 
 `npm test` runs all of these in order.
+
+## 8. Publishing
+
+Each package compiles to its own `dist/` (`npm run build:packages`, or `node scripts/build-packages.mjs <name>`): ES2024 JavaScript, `.d.ts` and source maps, with `src/` shipped for the maps. A package type-checks against the *built* typings of what it depends on (`dist/lib` for `ather3d`, then each companion's `dist`), so it never compiles another package's source. `npm pack` and `npm publish` run that build themselves (`prepack`). The repository's own tests use a separately bundled CLI, `dist/mcp-cli.mjs` (`npm run build:mcp`).
+
+Before publishing, run `npm run check:packages`. It packs `ather3d` and the three companions, installs the tarballs offline into an empty project, imports every export, checks each peer range accepts the versions being published, and drives the installed `ather3d-mcp` command over stdio.
+
+Publish in dependency order, after the engine version they require is on npm. The `@ather3d` scope must belong to your npm account or organization, and a scoped package is private unless published with `--access public`:
+
+```bash
+npm publish                                   # ather3d (prepublishOnly builds and tests it)
+cd packages/devtools-bridge && npm publish --access public
+cd ../codemode && npm publish --access public
+cd ../mcp && npm publish --access public
+```
