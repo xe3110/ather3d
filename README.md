@@ -522,7 +522,7 @@ How to read these numbers:
 - Rebuilding a GPU-made `prefilterEnvironment()` cube after a device loss (call it again; a CPU-made one is restored like any texture)
 - `.hdr` files with old-style run-length encoding or an orientation other than `-Y height +X width` (`decodeRGBE()` throws on them)
 - Live video textures in the Three.js importer (a `<video>` imports as the frame it shows), and image-backed textures outside the browser (Node has no canvas to read them with; pass pixel data or a `resolveTexture`)
-- Clustered or deferred lighting (planned for v0.5)
+- Clustered or deferred lighting (planned)
 
 ## Agent devtools (MCP + CodeMode)
 
@@ -531,7 +531,13 @@ This repository also contains companion packages that let AI agents inspect, pro
 - **`@ather3d/codemode`**: sandboxed script execution.
 - **`@ather3d/devtools-bridge`**: a dev-only scene bridge.
 
-They are separate packages, so they never add bytes or dependencies to `ather3d` itself. They build and pack ready to publish (`npm run check:packages` checks a clean install), but aren't on npm yet. See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md).
+They are separate packages on npm, so they never add bytes or dependencies to `ather3d` itself. Install them as dev dependencies:
+
+```bash
+npm install --save-dev @ather3d/mcp @ather3d/devtools-bridge @ather3d/codemode
+```
+
+See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md) for setup, and [`packages/mcp/README.md`](packages/mcp/README.md) for registering the server with an MCP client.
 
 ## Developing
 
