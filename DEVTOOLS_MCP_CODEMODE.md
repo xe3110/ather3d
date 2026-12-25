@@ -29,7 +29,7 @@ ather3d/                          ← core engine ("@ather3d/core"), zero runtim
 │   │   ├── src/ sdk-types.ts · prelude.ts · child.ts · runner.ts · index.ts
 │   │   └── generated/ sdk.d.ts · sdk.ts          (from sdk-types.ts by scripts/generate.mjs)
 │   └── mcp/                      @ather3d/mcp               peer: ather3d, @ather3d/devtools-bridge, @ather3d/codemode (optional)
-│       ├── package.json          bin: ather3d-mcp → dist/src/cli.js · exports: "." · "./api-schema.json"
+│       ├── package.json          bin: ather3d-mcp → bin/ather3d-mcp.js (starts dist/src/cli.js) · exports: "." · "./api-schema.json"
 │       ├── src/ server.ts · tools.ts · jsonschema.ts · ws.ts · materials.ts · assets.ts · demo.ts · cli.ts
 │       │   └── transports/ stdio.ts · http.ts
 │       ├── generated/ api-schema.json · api-schema.ts   (tsc --emitDeclarationOnly over src/)

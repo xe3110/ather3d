@@ -5,7 +5,7 @@ import { validate, type JsonSchema } from './jsonschema.ts';
 import { TOOLS, type ToolContext, type ToolDefinition } from './tools.ts';
 
 export const SERVER_NAME = '@ather3d/mcp';
-export const SERVER_VERSION = '0.6.0';
+export const SERVER_VERSION = '0.6.1';
 /** Newest first; the server answers with the client's version when supported. */
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
 

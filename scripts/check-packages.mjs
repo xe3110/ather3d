@@ -2,7 +2,7 @@
 // tarballs into an empty project (offline: nothing else is fetched), then imports every export, checks each peer range
 // accepts the versions being published, and runs the installed `ather3d-mcp` command over stdio.
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,9 +34,23 @@ try {
 			if (!satisfies(versions[dep], range)) errors.push(`${m.name}: peer ${dep}@${range} does not accept ${versions[dep]}`);
 		}
 
+	// npm publish checks that each command's file exists before prepack builds the package, and silently drops
+	// a command whose file is missing then. So a command must point at a file kept in the repo, not into dist/.
+	for (const [i, m] of manifests.entries())
+		for (const [name, file] of Object.entries(m.bin ?? {})) {
+			if (/^(?:\.\/)?dist\//.test(file)) errors.push(`${m.name}: command ${name} points into dist/ (${file}); npm publish can drop it`);
+			else if (!existsSync(path.join(root, 'packages', PACKAGES[i], file))) errors.push(`${m.name}: command ${name} file ${file} does not exist`);
+		}
+
 	if (errors.length) throw new Error('stop');
 	const tarballs = [JSON.parse(npm(['pack', '--json', '--pack-destination', work], root))[0].filename];
 	for (const p of PACKAGES) tarballs.push(JSON.parse(npm(['pack', '--json', '--pack-destination', work, '--ignore-scripts'], path.join(root, 'packages', p)))[0].filename);
+	// Each packed package keeps its commands.
+	for (const [i, m] of manifests.entries()) {
+		if (!m.bin) continue;
+		const packed = JSON.parse(execFileSync('tar', ['-xOzf', path.join(work, tarballs[i + 1]), 'package/package.json'], { encoding: 'utf8' }));
+		for (const name of Object.keys(m.bin)) if (!packed.bin?.[name]) errors.push(`${m.name}: the packed package lost its ${name} command`);
+	}
 	const app = path.join(work, 'app');
 	execFileSync(process.execPath, ['-e', `require('fs').mkdirSync(${JSON.stringify(app)})`]);
 	writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'consumer', private: true, type: 'module' }));
