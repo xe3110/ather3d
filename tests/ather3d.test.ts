@@ -14,7 +14,7 @@ import {
 	toonMaterial,
 	unlitMaterial,
 } from '../src/core/index.ts';
-import type { GeometryData, MaterialData, TextureData, TextureTransform } from '../src/core/index.ts';
+import type { GeometryData, MaterialData, MeshAttachment, TextureData, TextureTransform } from '../src/core/index.ts';
 import {
 	HeadlessMockBackend,
 	WebGL2Backend,
@@ -139,6 +139,8 @@ import { khrMeshoptBin, khrMeshoptExpected, khrMeshoptGLTF, meshoptBin, meshoptE
 import { etc1sKTX2, opaqueKTX2, uastcKTX2 } from './fixtures/ktx2.ts';
 import { B44, B44A, DWAA, DWAB, NONE, PIZ, PXR24, RLE, ZIP, ZIPS, ZSTD, halfBits, writeEXR, type WPart } from './exr-writer.ts';
 import { ht256EXR, ht32EXR, htYCEXR, lj2kEXR, lj2kFloatEXR, lj2kLegacyEXR } from './fixtures/exr.ts';
+import { lineGeometry, lineIndices, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial, usePrimitives } from '../src/primitives/index.ts';
+import { raycastSprite } from '../src/spatial/index.ts';
 import { importThreeAnimations, importThreeGeometry, importThreeLight, importThreeMaterial, importThreeScene, importThreeTexture, threeFovRad, whenThreeImagesReady } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
 import type { ThreeAnimationClipLike, ThreeGeometryLike, ThreeKeyframeTrackLike, ThreeMaterialLike, ThreeObject3DLike, ThreeTextureLike } from '../src/interop-three/index.ts';
@@ -1065,7 +1067,7 @@ test('Partial writeBuffer preserves full buffer for replay & WebGL2 writeTexture
 	glBackend.dispose();
 });
 
-test('loadGLTF decodes data: URI images, skips POINTS/LINES primitives, and triangulates TRIANGLE_STRIP', async () => {
+test('loadGLTF decodes data: URI images, imports POINTS/LINES primitives as points and lines, and triangulates TRIANGLE_STRIP', async () => {
 	const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]);
 	const bin = new Uint8Array(positions.buffer);
 	const gltf = {
@@ -1077,8 +1079,8 @@ test('loadGLTF decodes data: URI images, skips POINTS/LINES primitives, and tria
 			{
 				name: 'MixedMesh',
 				primitives: [
-					{ attributes: { POSITION: 0 }, mode: 0 }, // POINTS -> skipped
-					{ attributes: { POSITION: 0 }, mode: 1 }, // LINES -> skipped
+					{ attributes: { POSITION: 0 }, mode: 0 }, // POINTS
+					{ attributes: { POSITION: 0 }, mode: 1 }, // LINES
 					{ attributes: { POSITION: 0 }, mode: 5, material: 0 }, // TRIANGLE_STRIP -> 2 triangles (6 indices)
 				],
 			},
@@ -1104,8 +1106,8 @@ test('loadGLTF decodes data: URI images, skips POINTS/LINES primitives, and tria
 	});
 	assert.equal(seenMime, 'image/png', 'data: URI decoded with MIME type');
 	assert.equal(loaded.textures.length, 1);
-	assert.equal(loaded.geometries.length, 1, 'POINTS and LINES primitives skipped');
-	assert.equal(loaded.geometries[0]!.value.indices.length, 6, '4-vertex TRIANGLE_STRIP triangulated into 6 indices');
+	assert.deepEqual(loaded.geometries.map((g) => g.value.topology), ['points', 'lines', undefined], 'POINTS and LINES primitives imported as points and lines');
+	assert.equal(loaded.geometries[2]!.value.indices.length, 6, '4-vertex TRIANGLE_STRIP triangulated into 6 indices');
 	loaded.dispose();
 	assert.equal(scene.registry.allocatedBytes, 0);
 });
@@ -1355,8 +1357,12 @@ test('Custom graphs may only reference MaterialUniforms fields (anything else wo
 	assert.throws(() => compileToWGSL(wrongType), /"u_custom0" as f32, but MaterialUniforms defines it as vec4f/);
 	const wgsl = compileToWGSL(createCustomMaterial(vec4FromVec3(uniform('u_emissive', 'vec3f', [0, 0, 0]), f32(1))));
 	const struct = wgsl.slice(wgsl.indexOf('struct MaterialUniforms'), wgsl.indexOf('}', wgsl.indexOf('struct MaterialUniforms')));
-	assert.match(struct, /u_envMapRotation: f32,\s*u_reflectivity: f32,\s*u_refractionRatio: f32,\s*$/, 'struct ends at 216 bytes (224 with padding)');
-	assert.equal(MATERIAL_UNIFORM_FLOATS, 56, 'the renderer uploads the padded 224 bytes');
+	assert.match(
+		struct,
+		/u_refractionRatio: f32,\s*u_pointSize: f32,\s*u_rotation: f32,\s*u_dashSize: f32,\s*u_gapSize: f32,\s*u_dashScale: f32,\s*u_dashOffset: f32,\s*$/,
+		'struct ends at 240 bytes: the points\' size, sprites\' rotation, then the dash pattern',
+	);
+	assert.equal(MATERIAL_UNIFORM_FLOATS, 60, 'the renderer uploads the padded 240 bytes');
 });
 
 test('Renderer executes all 7 shading models + raw custom shader, auto-blends transmissive physical, and packs 224-byte uniforms', async () => {
@@ -1568,7 +1574,7 @@ test('Lit shaders loop over lights and sample shadows in the fragment shader on 
 	const noShadow = compileToWGSL(createLambertMaterial({ receiveShadows: false }));
 	assert.ok(!/fn shadowFactor|shadowMap/.test(noShadow), 'no shadow code when shadows are off');
 	assert.match(compileToWGSL(createStandardPBRMaterial()), new RegExp(`lights: array<vec4f, ${MAX_LIGHTS * 4}>`));
-	assert.equal(FRAME_LAYOUT.size * 4, 1664, 'frame uniform block is 1664 bytes');
+	assert.equal(FRAME_LAYOUT.size * 4, 1680, 'frame uniform block is 1680 bytes');
 });
 
 test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube faces + extra casters with per-pass WebGPU frame slots', async () => {
@@ -1584,7 +1590,7 @@ test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube f
 		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
 		createBindGroup: ({ entries }) => {
 			const e0 = entries[0]?.resource as { offset?: number; size?: number } | undefined;
-			if (e0 && e0.size === 1664 && e0.offset !== undefined) frameOffsets.push(e0.offset);
+			if (e0 && e0.size === 1680 && e0.offset !== undefined) frameOffsets.push(e0.offset);
 			return {};
 		},
 		createCommandEncoder: () => ({
@@ -3762,7 +3768,7 @@ test('Three.js map types: alpha, lightMap, bump, displacement, separate roughnes
 	renderer.render(scene, cam, 1);
 
 	const mu = backend.lastMaterialUniforms!;
-	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS + 8, '56 base floats + 1 displacement UV transform');
+	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS + 8, '60 base floats + 1 displacement UV transform');
 	assert.ok(Math.abs(mu[46]! - 2.25) < 1e-6, 'u_lightMapIntensity at 46');
 	assert.ok(Math.abs(mu[47]! - 0.35) < 1e-6, 'u_bumpScale at 47');
 	assert.ok(Math.abs(mu[48]! - 0.75) < 1e-6, 'u_displacementScale at 48');
@@ -3770,7 +3776,7 @@ test('Three.js map types: alpha, lightMap, bump, displacement, separate roughnes
 	assert.ok(Math.abs(mu[50]! - 1.5) < 1e-6, 'u_envMapIntensity at 50');
 	assert.ok(Math.abs(mu[51]! - 0.8) < 1e-6, 'u_envMapRotation at 51');
 	assert.ok(Math.abs(mu[52]! - 1) < 1e-6 && Math.abs(mu[53]! - 0.98) < 1e-6, 'u_reflectivity and u_refractionRatio defaults at 52 and 53');
-	assert.ok(Math.abs(mu[56]! - 2) < 1e-6 && Math.abs(mu[59]! - 2) < 1e-6, 'UV transform starts at float 56');
+	assert.ok(Math.abs(mu[60]! - 2) < 1e-6 && Math.abs(mu[63]! - 2) < 1e-6, 'UV transform starts at float 60');
 
 	const shaders = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()];
 	const pbrShader = shaders.at(-1)!;
@@ -4553,7 +4559,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 	const g = createMatcapMaterial({ textures: [{ slot: 'matcap' }, { slot: 'normal' }, { slot: 'bump' }, { slot: 'occlusion' }, { slot: 'lightMap' }, { slot: 'envMap' }] });
 	const w = compileToWGSL(g);
 	const gl = compileToGLSL300(g);
-	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n  probe: array<vec4f, 9>,\n\}/, 'the camera basis, then the light probe, close the frame struct');
+	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n  probe: array<vec4f, 9>,\n  viewport: vec4f,\n\}/, 'the camera basis, the light probe, then the viewport close the frame struct');
 	assert.match(w, /@group\(1\) @binding\(51\) var matcapTex: texture_2d<f32>;/);
 	assert.match(w, /let camB = cross\(camR, camU\);/);
 	assert.match(w, /let mx = normalize\(vec3f\(Vc\.z, 0\.0, -Vc\.x\)\);\n  let my = cross\(Vc, mx\);/);
@@ -4573,7 +4579,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 	assert.match(compileToGLSL300(createMatcapMaterial()).fragment, /vec3 mcColor = vec3\(mix\(0\.2, 0\.8, mcUV\.y\)\);/);
 	assert.ok(!compileToWGSL(createUnlitMaterial({ textures: [{ slot: 'normal' }, { slot: 'matcap' }] })).includes('perturbNormal'), 'unlit still skips normal maps');
 
-	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.probe, FRAME_LAYOUT.size], [372, 376, 380, 416]);
+	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.probe, FRAME_LAYOUT.viewport, FRAME_LAYOUT.size], [372, 376, 380, 416, 420]);
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -6968,4 +6974,796 @@ test('importThreeAnimations: the old multi-material "materials[i]" target, playe
 	mixer.setTime(0.25);
 	assert.equal(inner.opacity, 0.75);
 	mixer.dispose();
+});
+
+// ---- Lines, points and sprites ----
+
+const hit0 = (): RaycastHit => ({ node: null, triangleIndex: -1, distance: 0, point: [0, 0, 0], u: 0, v: 0 });
+const meshNode = (name: string, geometry: GeometryData, material: MaterialData, opts: { position?: Vec3; scale?: Vec3 } = {}): SceneNode => {
+	const reg = new ResourceRegistry();
+	return new SceneNode({
+		name,
+		...(opts.position ? { position: opts.position } : {}),
+		...(opts.scale ? { scale: opts.scale } : {}),
+		attachment: { kind: 'mesh', geometry: reg.create(name, geometry, 0, () => {}), material: reg.create(name, material, 0, () => {}), castShadow: true, receiveShadow: false },
+	});
+};
+
+test('lineIndices, lineGeometry, pointsGeometry and spriteGeometry build what Three.js\'s LineSegments, Line, LineLoop, Points and Sprite draw', () => {
+	assert.deepEqual([...lineIndices(5, 'segments')], [0, 1, 2, 3], 'pairs; an odd last point is left out');
+	assert.deepEqual([...lineIndices(4, 'strip')], [0, 1, 1, 2, 2, 3]);
+	assert.deepEqual([...lineIndices(3, 'loop')], [0, 1, 1, 2, 2, 0]);
+	assert.deepEqual([...lineIndices(1, 'loop')], []);
+	assert.ok(lineIndices(70000, 'strip') instanceof Uint32Array, '32-bit indices past 65535 vertices');
+	const line = lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'strip', { colors: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+	assert.equal(line.topology, 'lines');
+	assert.deepEqual([...line.colors!], [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], 'RGB colors get alpha 1');
+	assert.deepEqual([...line.bounds.max], [1, 1, 0]);
+	const pts = pointsGeometry([0, 0, 0, 2, 3, 4], { colors: [1, 1, 1, 0.5, 0, 0, 0, 1] });
+	assert.equal(pts.topology, 'points');
+	assert.deepEqual([...pts.indices], [0, 1]);
+	assert.deepEqual([...pts.colors!], [1, 1, 1, 0.5, 0, 0, 0, 1], 'RGBA colors kept');
+	const sprite = spriteGeometry([0.5, 0]);
+	assert.equal(sprite.topology, 'sprite');
+	assert.deepEqual([...sprite.positions], [-0.5, 0, 0, 0.5, 0, 0, 0.5, 1, 0, -0.5, 1, 0], 'center (0.5, 0): anchored at the bottom middle');
+	assert.deepEqual([...sprite.uvs!], [0, 1, 1, 1, 1, 0, 0, 0], 'UV (0, 0) at the top left');
+	const pm = pointsMaterial({ pointSize: 4, sizeAttenuation: false });
+	assert.deepEqual([pm.shading, pm.pointSize, pm.sizeAttenuation], ['unlit', 4, false]);
+	assert.equal(spriteMaterial({ rotation: 1 }).alphaMode, 'blend', 'sprites blend by default, as SpriteMaterial is transparent');
+	assert.equal(spriteMaterial({ alphaMode: 'mask' }).alphaMode, 'mask');
+});
+
+test('Point and sprite shaders: camera-facing quads in WGSL and GLSL; lines keep the mesh vertex shader', () => {
+	usePrimitives();
+	const points = { ...createUnlitMaterial(), primitive: 'points' as const };
+	const w = compileToWGSL(points);
+	assert.match(w, /fn vs_main\(in: VSIn, @builtin\(vertex_index\) vi: u32\)/);
+	assert.match(w, /if \(mat\.u_pointSize > 0\.0 && frame\.viewport\.z > 0\.5\) \{ px = px \* frame\.viewport\.y \* 0\.5 \/ c\.w; \}/, 'attenuated: size × height ÷ 2 ÷ depth, perspective only');
+	assert.match(w, /out\.clipPos = vec4f\(c\.xy \+ q \* px \/ frame\.viewport\.xy \* c\.w, c\.zw\);/);
+	const g = compileToGLSL300(points);
+	assert.match(g.vertex, /uniform vec4 u_viewport;/);
+	assert.match(g.vertex, /\(gl_VertexID & 3\) == 1 \|\| \(gl_VertexID & 3\) == 2/);
+	assert.match(g.vertex, /gl_Position = vec4\(c\.xy \+ q \* px \/ u_viewport\.xy \* c\.w, c\.zw\);/);
+	const sprite = { ...createUnlitMaterial(), primitive: 'sprite' as const };
+	assert.match(compileToWGSL(sprite), /let worldP = vec4f\(ctr\.xyz \+ frame\.cameraRight\.xyz \* a\.x \+ frame\.cameraUp\.xyz \* a\.y, 1\.0\);/);
+	assert.match(compileToWGSL(sprite), /if \(mat\.u_pointSize < 0\.0\) \{ a = a \* \(frame\.viewProj \* ctr\)\.w; \}/, 'kept on-screen size: scaled by depth');
+	assert.match(compileToGLSL300(sprite).vertex, /a = vec2\(cs \* a\.x - sn \* a\.y, sn \* a\.x \+ cs \* a\.y\);/);
+	assert.ok(!compileToWGSL(createUnlitMaterial()).includes('vertex_index'), 'meshes and lines: no quad code');
+	assert.match(compileToWGSL({ ...createUnlitMaterial(), vertexColors: true, primitive: 'points' as const }), /out\.color = in\.color;/, 'points keep vertex colors');
+});
+
+test('Renderer: lines draw a line list, points a quad a point, sprites unculled quads; lines and points cast shadows', async () => {
+	const backend = new HeadlessMockBackend();
+	Object.defineProperty(backend, 'canvas', { value: { width: 320, height: 200 } });
+	const pipes: PipelineDescriptor[] = [];
+	const create = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipes.push(d), create(d));
+	const draws: Array<[number, number]> = [];
+	const draw = backend.drawIndexed.bind(backend);
+	backend.drawIndexed = (n, i = 1) => (draws.push([n, i]), draw(n, i));
+	const indexUploads: number[][] = [];
+	const createBuffer = backend.createBuffer.bind(backend);
+	backend.createBuffer = (d) => {
+		if (d.usage === 'index' && d.initialData) indexUploads.push([...(d.initialData as Uint16Array)]);
+		return createBuffer(d);
+	};
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const add = (name: string, geometry: GeometryData, material: MaterialData, position: Vec3): void => {
+		scene.add(new SceneNode({ name, position, attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, name, geometry), material: registerMaterial(scene, name, material), castShadow: true, receiveShadow: true } }));
+	};
+	add('L', lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'loop'), unlitMaterial(), [-2, 0, 0]);
+	add('P', pointsGeometry([0, 0, 0, 0.5, 0, 0, 0, 0.5, 0]), pointsMaterial({ pointSize: 6, sizeAttenuation: false }), [0, 0, 0]);
+	add('S', spriteGeometry(), spriteMaterial({ rotation: 0.5 }), [2, 0, 0]);
+	add('B', createBoxGeometry(1), pbrMaterial(), [0, -2, 0]);
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	draws.length = 0;
+	const stats = renderer.render(scene, cam, 1.6);
+	assert.deepEqual(indexUploads.slice(-4, -1), [[0, 1, 1, 2, 2, 0], [0, 1, 2, 0, 2, 3], [0, 1, 2, 0, 2, 3]], 'a loop of 3 segments; points bind one quad\'s indices');
+	assert.equal(stats.shadowDrawCalls, 3, 'the box, the lines and the points cast shadows; the sprite, as in Three.js, doesn\'t');
+	const casters = pipes.filter((d) => d.shadowPass && d.shadowMaterial);
+	assert.deepEqual(casters.map((d) => d.topology).sort(), ['line-list', 'point-quads'], 'lines and points have their own shadow casters');
+	assert.equal(casters.find((d) => d.topology === 'point-quads')!.cullMode, 'none', 'a point\'s shadow faces the light');
+	assert.equal(stats.drawCalls, 4);
+	assert.equal(stats.triangles, 12, 'only the box\'s triangles count as triangles');
+	assert.ok(draws.some(([n, i]) => n === 6 && i === 3), 'points: 6 indices, once for each of the 3 points');
+	assert.ok(draws.some(([n, i]) => n === 6 && i === 1), 'the line loop and the sprite draw their indices once');
+	const line = pipes.find((d) => d.label.startsWith('Pipeline:lines|'))!;
+	const point = pipes.find((d) => d.label.startsWith('Pipeline:points|'))!;
+	const sprite = pipes.find((d) => d.label.startsWith('Pipeline:sprite|'))!;
+	assert.equal(line.topology, 'line-list');
+	assert.equal(point.topology, 'point-quads');
+	assert.equal(point.cullMode, 'none', 'quads face the camera, whatever the winding');
+	assert.equal(sprite.topology, undefined, 'sprites are triangles');
+	assert.equal(sprite.cullMode, 'none');
+	assert.ok(sprite.alphaBlend);
+	const fu = backend.lastFrameUniforms!;
+	const vp = [...fu.subarray(FRAME_LAYOUT.viewport, FRAME_LAYOUT.viewport + 4)];
+	assert.deepEqual(vp.slice(0, 3), [320, 200, 2], 'viewport size and a reverse-Z perspective camera');
+	assert.ok(Math.abs(vp[3]! - 100 / Math.tan(0.5)) < 1e-3, 'pixels a world unit spans at depth 1: half the height ÷ tan(fov / 2)');
+	// The sprite is drawn last (blended): its rotation, and the sign that says it shrinks with distance.
+	const mu = backend.lastMaterialUniforms!;
+	assert.deepEqual([mu[54], mu[55]], [1, 0.5]);
+
+	// A sprite is culled by a cube its turned quad fits in: here turned to face a camera looking along +X.
+	scene.add(new SceneNode({ name: 'Wide', position: [0, 0, 30], scale: [40, 1, 0.01], attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'W', spriteGeometry()), material: registerMaterial(scene, 'W', spriteMaterial()), castShadow: false, receiveShadow: false } }));
+	const side = new SceneNode({ name: 'Side', position: [-10, 0, 15], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], -Math.PI / 2), attachment: { kind: 'camera', fovRad: 0.4, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(side);
+	const before = renderer.render(scene, side, 1).culledNodes;
+	assert.ok(before <= 4, `the 40-wide sprite faces the side camera, so it is in view (${before} culled)`);
+	backend.createPipeline = create;
+});
+
+test('Points with a positive size shrink with distance; 1 pixel wide WebGPU points become quads: layouts step once a point', async () => {
+	const descs: Array<Record<string, unknown>> = [];
+	const dev: GPUDeviceLike = {
+		queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+		createBuffer: () => ({ destroy() {} }),
+		createTexture: () => ({ createView: () => ({}), destroy() {} }),
+		createSampler: () => ({}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: (d) => (descs.push(d), { getBindGroupLayout: () => ({}) }),
+		createBindGroup: () => ({}),
+		createCommandEncoder: () => ({ beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, drawIndexed() {}, end() {} }), finish: () => ({}) }),
+	};
+	const gpu = new WebGPUBackend({ width: 8, height: 8 } as unknown as HTMLCanvasElement, { device: dev, context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) } });
+	await gpu.init();
+	const shaderId = gpu.createShader({ label: 's', wgsl: '', glslVertex: '', glslFragment: '' });
+	const make = (topology?: 'line-list' | 'point-quads' | 'segment-quads', uvSets?: number, quadCorners = false): Record<string, unknown> => {
+		gpu.createPipeline({ label: 'p', shaderId, cullMode: 'none', depthWrite: true, shadowPass: false, ...(topology ? { topology } : {}), ...(uvSets ? { uvSets } : {}), ...(quadCorners ? { quadCorners } : {}) });
+		return descs.at(-1)!;
+	};
+	type Layout = { arrayStride: number; stepMode: string };
+	const tri = make();
+	assert.equal((tri['primitive'] as { topology: string }).topology, 'triangle-list');
+	assert.equal(((make('line-list')['primitive']) as { topology: string }).topology, 'line-list');
+	const quad = make('point-quads', 16);
+	assert.equal((quad['primitive'] as { topology: string }).topology, 'triangle-list');
+	const buffers = (quad['vertex'] as { buffers: Layout[] }).buffers;
+	assert.deepEqual(buffers.map((b) => [b.arrayStride, b.stepMode]), [[32, 'instance'], [0, 'instance'], [16, 'instance']], 'vertices and colors step a point; every point reads the one instance matrix');
+	const triBuffers = (tri['vertex'] as { buffers: Layout[] }).buffers;
+	assert.deepEqual(triBuffers.map((b) => [b.arrayStride, b.stepMode]), [[32, 'vertex'], [64, 'instance']]);
+	// Wide lines: a segment an instance, both its ends in each buffer (the end at locations 11 to 13), the distances
+	// in a buffer of their own (location 14).
+	type Attr = { shaderLocation: number; offset: number };
+	const seg = (make('segment-quads', 16)['vertex'] as { buffers: Array<Layout & { attributes: Attr[] }> }).buffers;
+	assert.deepEqual(seg.map((b) => [b.arrayStride, b.stepMode]), [[64, 'instance'], [0, 'instance'], [32, 'instance'], [8, 'instance']]);
+	assert.deepEqual(seg[0]!.attributes.map((a) => [a.shaderLocation, a.offset]), [[0, 0], [1, 12], [2, 24], [11, 32], [12, 56]]);
+	assert.deepEqual(seg[2]!.attributes.map((a) => [a.shaderLocation, a.offset]), [[10, 0], [13, 16]]);
+	assert.deepEqual(seg[3]!.attributes.map((a) => [a.shaderLocation, a.offset]), [[14, 0]]);
+	// Their quads' corners as vertices (instanced meshes): the quads step a vertex, the instance matrix an instance.
+	const segC = (make('segment-quads', 16, true)['vertex'] as { buffers: Layout[] }).buffers;
+	assert.deepEqual(segC.map((b) => [b.arrayStride, b.stepMode]), [[64, 'vertex'], [64, 'instance'], [32, 'vertex'], [8, 'vertex']]);
+	const ptC = (make('point-quads', 16, true)['vertex'] as { buffers: Layout[] }).buffers;
+	assert.deepEqual(ptC.map((b) => [b.arrayStride, b.stepMode]), [[32, 'vertex'], [64, 'instance'], [16, 'vertex']]);
+	gpu.dispose();
+
+	// WebGL 2: the divisors, the identity instance matrix as constant attributes, and gl.LINES.
+	const calls: string[] = [];
+	const gl = new Proxy({ TRIANGLES: 4, LINES: 1, UNSIGNED_SHORT: 0x1403, ARRAY_BUFFER: 0x8892, createBuffer: () => ({}), createTexture: () => ({}), createFramebuffer: () => ({}), createProgram: () => ({}), createShader: () => ({}), getShaderParameter: () => true, getProgramParameter: () => true, getUniformLocation: () => ({}),
+		vertexAttribDivisor: (i: number, d: number) => calls.push(`div${i}=${d}`),
+		vertexAttribPointer: (i: number, _n: number, _t: number, _norm: boolean, stride: number, offset: number) => calls.push(`ptr${i}=${stride}@${offset}`),
+		vertexAttrib4f: (i: number, ...v: number[]) => calls.push(`const${i}=${v.join(',')}`),
+		drawElementsInstanced: (mode: number, n: number, _t: number, _o: number, inst: number) => calls.push(`draw${mode}:${n}x${inst}`),
+	} as Record<string, unknown>, { get(t, p: string) { return p in t ? t[p] : () => {}; } }) as unknown as WebGL2RenderingContext;
+	const webgl = new WebGL2Backend({ width: 8, height: 8 } as unknown as HTMLCanvasElement, { gl });
+	await webgl.init();
+	const sid = webgl.createShader({ label: 's', wgsl: '', glslVertex: '', glslFragment: '' });
+	const vb = webgl.createBuffer({ label: 'v', byteLength: 32, usage: 'vertex' });
+	const ib = webgl.createBuffer({ label: 'i', byteLength: 12, usage: 'index' });
+	webgl.beginPass({ label: 'm', kind: 'main', clearColor: [0, 0, 0, 1] });
+	webgl.bindPipeline(webgl.createPipeline({ label: 'q', shaderId: sid, cullMode: 'none', depthWrite: true, shadowPass: false, topology: 'point-quads' }));
+	webgl.setFrameUniforms(new Float32Array(FRAME_LAYOUT.size));
+	calls.length = 0;
+	webgl.bindGeometry(vb, ib, 'uint16');
+	webgl.drawIndexed(6, 5);
+	assert.deepEqual(calls.filter((c) => c.startsWith('div')), ['div0=1', 'div1=1', 'div2=1', ...[3, 4, 5, 6].map((i) => `div${i}=${2 ** 30}`)], 'a point an instance; all read the first instance matrix');
+	assert.ok(calls.includes('draw4:6x5'));
+	webgl.bindPipeline(webgl.createPipeline({ label: 'l', shaderId: sid, cullMode: 'none', depthWrite: true, shadowPass: false, topology: 'line-list' }));
+	calls.length = 0;
+	webgl.bindGeometry(vb, ib, 'uint16');
+	webgl.drawIndexed(4, 1);
+	assert.deepEqual(calls.filter((c) => c.startsWith('div')), ['div0=0', 'div1=0', 'div2=0', 'div3=1', 'div4=1', 'div5=1', 'div6=1']);
+	assert.ok(calls.includes('draw1:4x1'), 'gl.LINES');
+	webgl.bindPipeline(webgl.createPipeline({ label: 'w', shaderId: sid, cullMode: 'none', depthWrite: true, shadowPass: false, topology: 'segment-quads' }));
+	calls.length = 0;
+	const dist = webgl.createBuffer({ label: 'd', byteLength: 16, usage: 'vertex' });
+	webgl.bindGeometry(vb, ib, 'uint16', null, null, null, null, null, dist);
+	webgl.drawIndexed(6, 7);
+	assert.deepEqual(calls.filter((c) => c.startsWith('div')), ['div0=1', 'div1=1', 'div2=1', 'div11=1', 'div12=1', ...[3, 4, 5, 6].map((i) => `div${i}=${2 ** 30}`), 'div14=1'], 'a segment an instance, its end and distances too');
+	assert.deepEqual(calls.filter((c) => /^ptr(0|11|12|14)=/.test(c)), ['ptr0=64@0', 'ptr11=64@32', 'ptr12=64@56', 'ptr14=8@0']);
+	assert.ok(calls.includes('draw4:6x7'), 'triangles, 6 indices a segment');
+	// Corners as vertices: an instanced mesh's segments in one draw, the instance matrix stepping an instance.
+	webgl.bindPipeline(webgl.createPipeline({ label: 'wc', shaderId: sid, cullMode: 'none', depthWrite: true, shadowPass: false, topology: 'segment-quads', quadCorners: true }));
+	const inst = webgl.createBuffer({ label: 'inst', byteLength: 64 * 4, usage: 'vertex' });
+	calls.length = 0;
+	webgl.bindGeometry(vb, ib, 'uint16', inst, null, null, null, null, dist);
+	webgl.drawIndexed(42, 4);
+	assert.deepEqual(calls.filter((c) => c.startsWith('div')), ['div0=0', 'div1=0', 'div2=0', 'div11=0', 'div12=0', 'div3=1', 'div4=1', 'div5=1', 'div6=1', 'div14=0']);
+	assert.ok(calls.includes('draw4:42x4'), 'every quad, once an instance');
+	webgl.endPass();
+	webgl.dispose();
+});
+
+test('Demo site routes: the showcase, /primitives/ and /animation/<id>/, by path on the built site and by ?demo= in examples/', async () => {
+	const { currentRoute } = await import('../examples/demo-site.ts');
+	const at = (pathname: string, search = '') => currentRoute({ pathname, search }, true);
+	const root = at('/ather3d/');
+	assert.equal(root.id, null);
+	assert.equal(root.href('primitives'), '/ather3d/primitives/');
+	assert.equal(root.href('smooth'), '/ather3d/animation/smooth/');
+	const prim = at('/ather3d/primitives/', '?backend=webgl2');
+	assert.equal(prim.id, 'primitives');
+	assert.equal(prim.href(null), '/ather3d/?backend=webgl2', 'back to the showcase, keeping the backend');
+	assert.equal(prim.href('subclip'), '/ather3d/animation/subclip/?backend=webgl2');
+	assert.equal(at('/ather3d/animation/smooth/').href('primitives'), '/ather3d/primitives/');
+	assert.equal(at('/ather3d/animation/primitives/').id, undefined, 'primitives is not an animation route');
+	assert.equal(at('/ather3d/animation/nope/').id, undefined);
+	const local = currentRoute({ pathname: '/examples/browser-demo.html', search: '?demo=primitives' }, false);
+	assert.equal(local.id, 'primitives');
+	assert.equal(local.href('smooth'), '/examples/browser-demo.html?demo=smooth');
+});
+
+test('WebGPU writes buffers in whole 4-byte words: odd numbers of 16-bit indices upload, update and recover', async () => {
+	// A device that refuses what WebGPU refuses (offsets and sizes not a multiple of 4) and keeps the bytes it is given.
+	type Mem = { mem: Uint8Array; destroy(): void };
+	const dev: GPUDeviceLike = {
+		queue: {
+			writeBuffer(b: unknown, offset: number, d: ArrayBufferView) {
+				if (offset % 4 !== 0 || d.byteLength % 4 !== 0) throw new Error(`OperationError: writeBuffer(offset ${offset}, ${d.byteLength} bytes)`);
+				(b as Mem).mem.set(new Uint8Array(d.buffer, d.byteOffset, d.byteLength), offset);
+			},
+			writeTexture() {},
+			submit() {},
+		},
+		createBuffer: (d: { size: number }) => {
+			assert.equal(d.size % 4, 0, 'buffers are whole words');
+			return { mem: new Uint8Array(d.size), destroy() {} };
+		},
+		createTexture: () => ({ createView: () => ({}), destroy() {} }),
+		createSampler: () => ({}),
+		createShaderModule: () => ({}),
+		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+		createBindGroup: () => ({}),
+		createCommandEncoder: () => ({ beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, drawIndexed() {}, end() {} }), finish: () => ({}) }),
+	} as unknown as GPUDeviceLike;
+	const gpu = new WebGPUBackend({ width: 8, height: 8 } as unknown as HTMLCanvasElement, { device: dev, context: { configure() {}, getCurrentTexture: () => ({ createView: () => ({}), destroy() {} }) } });
+	await gpu.init();
+	const mem = (ref: ReturnType<typeof gpu.createBuffer>): number[] => [...new Uint16Array((gpu as unknown as { _gpuBuffers: Map<number, Mem> })._gpuBuffers.get(ref.id)!.mem.buffer)];
+	// One triangle: 3 indices, 6 bytes, in an 8-byte buffer.
+	const ib = gpu.createBuffer({ label: 'tri', byteLength: 6, usage: 'index', initialData: new Uint16Array([0, 2, 1]) });
+	assert.deepEqual(mem(ib), [0, 2, 1, 0]);
+	// Updates at any offset and of any size keep the bytes around them.
+	gpu.writeBuffer(ib, new Uint16Array([7]), 2);
+	assert.deepEqual(mem(ib), [0, 7, 1, 0]);
+	gpu.writeBuffer(ib, new Uint16Array([5]), 4);
+	assert.deepEqual(mem(ib), [0, 7, 5, 0]);
+	gpu.writeBuffer(ib, new Uint16Array([3, 4]), 2);
+	assert.deepEqual(mem(ib), [0, 3, 4, 0]);
+	// A one-byte write in the middle of a word, from inside a larger array.
+	const vb = gpu.createBuffer({ label: 'bytes', byteLength: 7, usage: 'vertex', initialData: new Uint8Array([1, 2, 3, 4, 5, 6, 7]) });
+	gpu.writeBuffer(vb, new Uint8Array([0, 0, 99, 0]).subarray(2, 3), 5);
+	assert.deepEqual([...(gpu as unknown as { _gpuBuffers: Map<number, Mem> })._gpuBuffers.get(vb.id)!.mem], [1, 2, 3, 4, 5, 99, 7, 0]);
+	// After a device loss the buffers are made again, whole words too.
+	await gpu.recoverFromDeviceLoss();
+	assert.deepEqual(mem(ib), [0, 3, 4, 0]);
+	gpu.dispose();
+});
+
+test('Renderer: lines wider than a pixel draw a quad a segment from both its ends, with round ends, and cast shadows', async () => {
+	const backend = new HeadlessMockBackend();
+	Object.defineProperty(backend, 'canvas', { value: { width: 400, height: 300 } });
+	const pipes: PipelineDescriptor[] = [];
+	const create = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipes.push(d), create(d));
+	const shaders: Array<Parameters<typeof backend.createShader>[0]> = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	const vertexUploads = new Map<string, Float32Array>();
+	const createBuffer = backend.createBuffer.bind(backend);
+	backend.createBuffer = (d) => {
+		if (d.label.startsWith('ather3d:quads:')) vertexUploads.set(d.label, d.initialData as Float32Array);
+		return createBuffer(d);
+	};
+	const draws: Array<[number, number]> = [];
+	const draw = backend.drawIndexed.bind(backend);
+	backend.drawIndexed = (n, i = 1) => (draws.push([n, i]), draw(n, i));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const positions = [0, 0, 0, 1, 0, 0, 1, 1, 0];
+	const colors = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+	const geometry = lineGeometry(positions, 'strip', { colors });
+	const wide = lineMaterial({ lineWidth: 4, vertexColors: true });
+	scene.add(new SceneNode({ name: 'W', attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'W', geometry), material: registerMaterial(scene, 'W', wide), castShadow: true, receiveShadow: false } }));
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: false } });
+	scene.add(cam);
+	draws.length = 0;
+	const stats = renderer.render(scene, cam, 4 / 3);
+	assert.equal(stats.drawCalls, 1);
+	assert.equal(stats.shadowDrawCalls, 1);
+	assert.deepEqual(draws, [[6, 2], [6, 2]], 'the shadow and the main pass: 6 indices once for each of the 2 segments');
+	const main = pipes.find((d) => d.label.startsWith('Pipeline:linesw|'))!;
+	assert.equal(main.topology, 'segment-quads');
+	assert.equal(main.cullMode, 'none');
+	assert.equal(pipes.find((d) => d.shadowMaterial)!.topology, 'segment-quads');
+	// The segment geometry: each segment's ends as two vertices (position, normal and UV), the colors' pairs, and
+	// the ends' distances along the line (summed in order) in a buffer of their own.
+	const v = vertexUploads.get('ather3d:quads:vertices')!;
+	assert.equal(v.length, 32);
+	assert.deepEqual([...v.subarray(0, 3), ...v.subarray(8, 11), ...v.subarray(16, 19), ...v.subarray(24, 27)], [0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0]);
+	assert.deepEqual([...vertexUploads.get('ather3d:quads:distances')!], [0, 1, 1, 2]);
+	assert.deepEqual([...vertexUploads.get('ather3d:quads:colors')!], [1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+	assert.equal(backend.lastMaterialUniforms![54], -4, 'pixels: a negative width');
+	const wgsl = shaders.find((d) => d.label.startsWith('unlit:linesw|'))!.wgsl;
+	assert.match(wgsl, /@location\(11\) posB: vec3f, @location\(12\) uvB: vec2f, @location\(13\) colorB: vec4f/);
+	assert.match(wgsl, /out\.color = mix\(in\.color, colorB, t\)/);
+	assert.match(wgsl, /discard/, 'round ends');
+	assert.match(shaders.find((d) => d.label.startsWith('unlit:linesw|'))!.glslFragment, /float past = max\(-lq\.y, lq\.y - lq\.z\);/);
+	assert.match(shaders.find((d) => d.label.startsWith('caster:linesw|'))!.wgsl, /let c = vec4f\(c0\.xy \+/);
+	// World units: a positive width, and bounds grown by half of it. The view's top edge is 6 · tan(0.5) ≈ 3.28 up;
+	// this line is 0.3 above it, so only its half width of 0.5 reaches in.
+	scene.root.children.find((n) => n.name === 'W')!.attachment = null;
+	const edgeGeometry = uploadGeometry(scene, renderer, 'E', lineGeometry([-1, 0, 0, 1, 0, 0]));
+	const edge = (material: MaterialData): SceneNode => new SceneNode({ name: 'E', position: [0, 3.58, 0], attachment: { kind: 'mesh', geometry: edgeGeometry, material: registerMaterial(scene, 'E', material), castShadow: false, receiveShadow: false } });
+	const pixels = edge(lineMaterial({ lineWidth: 6 }));
+	scene.add(pixels);
+	assert.equal(renderer.render(scene, cam, 4 / 3).drawCalls, 0, 'a line a few pixels wide, outside the view, is culled');
+	pixels.attachment = null;
+	scene.add(edge(lineMaterial({ lineWidth: 1, worldUnits: true })));
+	assert.equal(renderer.render(scene, cam, 4 / 3).drawCalls, 1, 'a world-unit line half its width inside the view is drawn');
+	assert.equal(backend.lastMaterialUniforms![54], 1, 'world units: a positive width');
+	assert.ok(pipes.some((d) => d.topology === 'line-list') === false, 'no 1-pixel line has drawn yet');
+	scene.add(new SceneNode({ name: 'One', attachment: { kind: 'mesh', geometry: edgeGeometry, material: registerMaterial(scene, 'One', lineMaterial()), castShadow: false, receiveShadow: false } }));
+	renderer.render(scene, cam, 4 / 3);
+	assert.ok(pipes.some((d) => d.topology === 'line-list' && !d.shadowPass), 'a 1-pixel line stays a line list');
+});
+
+test('Renderer: dashed lines draw as segments with their distances; wide lines deform as other meshes do; instanced points and wide lines draw in one call', async () => {
+	useMeshDeformation();
+	const backend = new HeadlessMockBackend();
+	Object.defineProperty(backend, 'canvas', { value: { width: 400, height: 300 } });
+	const pipes: PipelineDescriptor[] = [];
+	const create = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipes.push(d), create(d));
+	const shaders: Array<Parameters<typeof backend.createShader>[0]> = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	const uploads = new Map<string, Float32Array>();
+	const buffers = new Map<number, string>();
+	const createBuffer = backend.createBuffer.bind(backend);
+	backend.createBuffer = (d) => {
+		const ref = createBuffer(d);
+		buffers.set(ref.id, d.label);
+		if (d.label.startsWith('ather3d:quads:') || d.label.startsWith('ather3d:deformed:')) uploads.set(d.label, d.initialData as Float32Array);
+		return ref;
+	};
+	const writes: Array<[string, Float32Array]> = [];
+	const writeBuffer = backend.writeBuffer.bind(backend);
+	backend.writeBuffer = (ref, data, o) => (writes.push([buffers.get(ref.id)!, new Float32Array((data as Float32Array).slice())]), writeBuffer(ref, data, o));
+	const log: string[] = [];
+	const draw = backend.drawIndexed.bind(backend);
+	backend.drawIndexed = (n, k = 1) => (log.push(`draw ${n}x${k}`), draw(n, k));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: false } });
+	scene.add(cam);
+	const mesh = (name: string, geometry: GeometryData, material: MaterialData, extra: Partial<MeshAttachment> = {}): SceneNode => {
+		const node = new SceneNode({ name, attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, name, geometry), material: registerMaterial(scene, name, material), castShadow: false, receiveShadow: false, ...extra } });
+		scene.add(node);
+		return node;
+	};
+
+	// A 1-pixel dashed loop: segments, its closing one measured on to the total length (Three.js's goes back to 0).
+	const dashed = lineMaterial({ dashSize: 0.25, gapSize: 0.5, dashScale: 2, dashOffset: 0.1 });
+	const loop = mesh('Loop', lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'loop'), dashed);
+	renderer.render(scene, cam, 4 / 3);
+	assert.equal(pipes.find((d) => d.label.startsWith('Pipeline:linesw|') && !d.shadowPass)!.topology, 'segment-quads', 'dashed lines draw as segments, even a pixel wide');
+	assert.deepEqual([...backend.lastMaterialUniforms!.subarray(54, 60)].map((x) => +x.toFixed(4)), [-1, 0, 0.25, 0.5, 2, 0.1], 'width, rotation, then dash, gap, scale and offset');
+	assert.deepEqual([...uploads.get('ather3d:quads:distances')!].map((x) => +x.toFixed(6)), [0, 1, 1, 2, 2, +(2 + Math.SQRT2).toFixed(6)]);
+	const wgsl = shaders.find((d) => d.label.startsWith('unlit:linesw|'))!;
+	assert.match(wgsl.wgsl, /@location\(14\) dist: vec2f/);
+	assert.match(wgsl.wgsl, /if \(mat\.u_dashSize > 0\.0\)/);
+	assert.match(wgsl.wgsl, /dd - tot \* floor\(dd \/ tot\) > mat\.u_dashSize/);
+	assert.match(wgsl.glslFragment, /dd - tot \* floor\(dd \/ tot\) > u_dashSize/);
+	assert.match(wgsl.glslVertex, /layout\(location = 14\) in vec2 a_dist;/);
+	loop.attachment = null;
+	// Given distances (Three.js's computeLineDistances()) are used as they are.
+	uploads.clear();
+	const given = mesh('Given', lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'strip', { lineDistances: [5, 6, 9] }), dashed);
+	renderer.render(scene, cam, 4 / 3);
+	assert.deepEqual([...uploads.get('ather3d:quads:distances')!], [5, 6, 6, 9]);
+	given.attachment = null;
+
+	// A morphed wide line: its segment geometry carries the morph targets, so the deformer deforms it as any mesh,
+	// once a frame for both passes; the distances stay the rest pose's.
+	const geometry: GeometryData = { ...lineGeometry([0, 0, 0, 1, 0, 0], 'segments'), morphTargets: [{ positions: new Float32Array([0, 1, 0, 0, 2, 0]) }] };
+	const morphed = mesh('Morph', geometry, lineMaterial({ lineWidth: 3 }), { morphWeights: new Float32Array([0.5]), castShadow: true });
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+	writes.length = 0;
+	uploads.clear();
+	let stats = renderer.render(scene, cam, 4 / 3);
+	assert.equal(stats.cpuDeformedMeshes, 1);
+	const d = writes.find(([label]) => label === 'ather3d:deformed:Morph')![1];
+	assert.deepEqual([...d.subarray(0, 3), ...d.subarray(8, 11)], [0, 0.5, 0, 1, 1, 0], 'the morphed ends, in the segment layout');
+	assert.deepEqual([...uploads.get('ather3d:quads:distances')!], [0, 1], 'distances of the rest pose');
+	(morphed.attachment as { morphWeights: Float32Array }).morphWeights[0] = 1;
+	writes.length = 0;
+	stats = renderer.render(scene, cam, 4 / 3);
+	const rewrites = writes.filter(([label]) => label === 'ather3d:deformed:Morph');
+	assert.equal(rewrites.length, 1, 'once a frame, for both passes');
+	assert.deepEqual([...rewrites[0]![1].subarray(0, 3), ...rewrites[0]![1].subarray(8, 11)], [0, 1, 0, 1, 2, 0]);
+	morphed.attachment = null;
+
+	// Instances: points and wide lines have their quads' corners as vertices, so all their quads draw once an
+	// instance, in one call (in each pass).
+	const instances = new Float32Array(48);
+	for (let k = 0; k < 3; k++) instances.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, k - 1, 0, 0, 1], k * 16);
+	const pts = mesh('Pts', pointsGeometry([0, 0, 0, 0, 1, 0]), pointsMaterial({ pointSize: 4 }), { instances, castShadow: true });
+	log.length = 0;
+	stats = renderer.render(scene, cam, 4 / 3);
+	assert.deepEqual(log, ['draw 12x3', 'draw 12x3'], 'the shadow pass, then the main pass: 2 quads, 3 instances');
+	assert.ok(pipes.some((p) => p.topology === 'point-quads' && p.quadCorners && p.shadowPass) && pipes.some((p) => p.topology === 'point-quads' && p.quadCorners && !p.shadowPass));
+	pts.attachment = null;
+	uploads.clear();
+	const segs = mesh('Segs', lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'strip'), lineMaterial({ lineWidth: 2 }), { instances });
+	log.length = 0;
+	renderer.render(scene, cam, 4 / 3);
+	assert.deepEqual(log, ['draw 12x3']);
+	assert.deepEqual([...uploads.get('ather3d:quads:distances')!], [0, 1, 0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 2, 1, 2], 'a segment for each of its corners');
+	// One instance: back to a quad a segment, from the compact segment geometry.
+	(segs.attachment as { instances: Float32Array }).instances = instances.subarray(0, 16);
+	log.length = 0;
+	renderer.render(scene, cam, 4 / 3);
+	assert.deepEqual(log, ['draw 6x2']);
+});
+
+test('Raycaster hits lines within params.line.threshold, as Three.js does, and reports the segment point and its index', () => {
+	const scene = new SceneGraph();
+	const line = meshNode('L', lineGeometry([0, 0, 0, 2, 0, 0, 2, 2, 0], 'strip'), unlitMaterial(), { position: [0, 0, -5] });
+	scene.add(line);
+	scene.update();
+	const rc = new Raycaster();
+	const hit = hit0();
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [1, 0.5, 5], direction: [0, 0, -1] }, hit), true, '0.5 from the first segment, inside the default threshold of 1');
+	assert.equal(hit.primitive, 'line');
+	assert.equal(hit.index, 0, 'the first segment starts at vertex 0');
+	assert.equal(hit.triangleIndex, -1);
+	assert.deepEqual(hit.point.map((x) => +x.toFixed(6)), [1, 0, -5], 'the segment\'s point nearest the ray');
+	assert.ok(Math.abs(hit.distance - 10) < 1e-9, 'the distance runs to the ray\'s nearest point');
+	assert.ok(Math.abs(hit.u - 0.5) < 1e-9, 'halfway along the segment');
+	rc.params.line.threshold = 0.4;
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [1, 0.5, 5], direction: [0, 0, -1] }, hit0()), false, 'outside a 0.4 threshold');
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [2.3, 1.5, 5], direction: [0, 0, -1] }, hit), true);
+	assert.equal(hit.index, 1, 'the second segment starts at vertex 1, as Three.js numbers a Line\'s segments');
+	// The threshold is in world units: a mesh scaled 10× divides it by 10 in its own space.
+	line.setScale(10, 10, 10);
+	scene.update();
+	rc.params.line.threshold = 1;
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [10, 0.9, 5], direction: [0, 0, -1] }, hit), true);
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [10, 1.1, 5], direction: [0, 0, -1] }, hit0()), false);
+	// A line as wide as world units is hit within half its width, too.
+	line.attachment = { ...(line.attachment as MeshAttachment), material: new ResourceRegistry().create('W', unlitMaterial({ lineWidth: 4, worldUnits: true }), 0, () => {}) };
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [10, 2.9, 5], direction: [0, 0, -1] }, hit0()), true, 'threshold 1 + half the width 2 = 3');
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [10, 3.1, 5], direction: [0, 0, -1] }, hit0()), false);
+	// A ray along the line itself hits its nearest end.
+	line.setScale(1, 1, 1);
+	scene.update();
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [-3, 0, -5], direction: [1, 0, 0] }, hit), true);
+	assert.ok(Math.abs(hit.distance - 3) < 1e-9 && hit.u === 0);
+});
+
+test('Raycaster: with viewportHeight and a camera, lines a number of pixels wide are hit within half that width, as drawn', () => {
+	const scene = new SceneGraph();
+	// 10 pixels wide; under a 90° camera 400 pixels high, a pixel at depth d spans d / 200.
+	const material = new ResourceRegistry().create('M', lineMaterial({ lineWidth: 10 }), 0, () => {});
+	const line = new SceneNode({ name: 'L', position: [0, 0, -20], attachment: { kind: 'mesh', geometry: new ResourceRegistry().create('G', lineGeometry([-50, 0, 0, 50, 0, 0, 50, 0, -80], 'strip'), 0, () => {}), material, castShadow: false, receiveShadow: false } });
+	scene.add(line);
+	const cam = new SceneNode({ name: 'C', attachment: { kind: 'camera', fovRad: Math.PI / 2, near: 0.1, far: 1000, reverseZ: false } });
+	scene.add(cam);
+	scene.update();
+	const rc = new Raycaster();
+	rc.params.line.threshold = 0;
+	const across = (y: number, z: number): boolean => rc.raycastNodeFirst(scene.root, { origin: [-60, y, z], direction: [1, 0, 0] }, hit0());
+	assert.equal(across(0.4, -20), false, 'without viewportHeight, the threshold alone (0 here)');
+	rc.camera = cam;
+	rc.viewportHeight = 400;
+	// At depth 20, half of 10 pixels is 5 · 20 / 200 = 0.5.
+	assert.equal(across(0.45, -20), true);
+	assert.equal(across(0.55, -20), false);
+	// The far end, 80 deeper, is drawn wider: 5 · 100 / 200 = 2.5 there, 1.5 halfway along (depth 60).
+	const side = (x: number, z: number): boolean => rc.raycastNodeFirst(scene.root, { origin: [x, -10, z], direction: [0, 1, 0] }, hit0());
+	assert.equal(side(48.6, -60), true, '1.4 from the segment at depth 60');
+	assert.equal(side(48.4, -60), false, '1.6 from it');
+	assert.equal(side(51.4, -60), true, 'outside the line\'s box, but within its width there');
+	assert.equal(side(47.7, -100), true, '2.3 at depth 100');
+	assert.equal(side(47.3, -100), false, '2.7 at depth 100');
+	// With the threshold on top, as Three.js picks its Line2.
+	rc.params.line.threshold = 0.2;
+	assert.equal(across(0.65, -20), true);
+	assert.equal(across(0.75, -20), false);
+	// A mesh scaled 2× still reaches half the drawn width in world units.
+	rc.params.line.threshold = 0;
+	line.setScale(2, 2, 2);
+	scene.update();
+	assert.equal(across(0.45, -20), true);
+	assert.equal(across(0.55, -20), false);
+	line.setScale(1, 1, 1);
+	// Orthographic: the same width at every depth, 10 of 400 pixels of a view 8 high.
+	cam.attachment = { kind: 'camera', fovRad: 1, near: 0.1, far: 1000, reverseZ: false, ortho: { halfHeight: 4 } };
+	scene.update();
+	assert.equal(across(0.09, -20), true);
+	assert.equal(across(0.11, -20), false);
+	assert.equal(side(49.91, -100), true);
+	assert.equal(side(49.89, -100), false);
+});
+
+test('Raycaster: dashed lines are hit on their dashes, not in their gaps, as their shader draws them', () => {
+	const scene = new SceneGraph();
+	const line = meshNode('D', lineGeometry([0, 0, 0, 2, 0, 0, 2, 2, 0], 'strip'), unlitMaterial({ dashSize: 1, gapSize: 1 }), { position: [0, 0, -5] });
+	scene.add(line);
+	scene.update();
+	const rc = new Raycaster();
+	rc.params.line.threshold = 0.1;
+	const at = (x: number, y = 0): boolean => rc.raycastNodeFirst(scene.root, { origin: [x, y, 5], direction: [0, 0, -1] }, hit0());
+	assert.deepEqual([0.5, 1.5].map((x) => at(x)), [true, false], 'a dash from 0 to 1, a gap from 1 to 2');
+	assert.deepEqual([0.5, 1.5].map((y) => at(2, y)), [true, false], 'the second segment goes on from 2 along the line');
+	const use = (material: MaterialData, geometry?: GeometryData): void => {
+		const a = line.attachment as MeshAttachment;
+		line.attachment = { ...a, material: new ResourceRegistry().create('M', material, 0, () => {}), ...(geometry ? { geometry: new ResourceRegistry().create('G', geometry, 0, () => {}) } : {}) };
+	};
+	use(unlitMaterial({ dashSize: 1, gapSize: 1, dashScale: 2 }));
+	assert.deepEqual([0.25, 0.75].map((x) => at(x)), [true, false], 'the scale shortens the dashes');
+	use(unlitMaterial({ dashSize: 1, gapSize: 1, dashOffset: 1 }));
+	assert.deepEqual([0.5, 1.5].map((x) => at(x)), [false, true], 'the offset moves them along');
+	use(unlitMaterial({ dashSize: 1, gapSize: 1 }), lineGeometry([0, 0, 0, 2, 0, 0], 'segments', { lineDistances: [0, 8] }));
+	assert.deepEqual([0.2, 0.4].map((x) => at(x)), [true, false], 'given distances: 0 to 8 along 2 units');
+	use(unlitMaterial());
+	assert.equal(at(0.4), true, 'solid lines are hit anywhere');
+});
+
+test('Raycaster hits points nearer than params.points.threshold, via the BVH, the same as testing every point', () => {
+	let seed = 7;
+	const rnd = (): number => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+	const pos = Array.from({ length: 3000 * 3 }, () => rnd() * 5);
+	const geometry = pointsGeometry(pos);
+	const scene = new SceneGraph();
+	const node = meshNode('P', geometry, pointsMaterial(), { position: [0.3, -0.2, 0], scale: [2, 2, 2] });
+	scene.add(node);
+	scene.update();
+	const rc = new Raycaster();
+	rc.params.points.threshold = 0.3;
+	const bvh = rc.getOrBuildBVH(geometry);
+	assert.equal(bvh.triangleCount, 3000, 'the tree holds the points');
+	let hits = 0;
+	for (let r = 0; r < 200; r++) {
+		const origin: Vec3 = [rnd() * 8, rnd() * 8, 20];
+		const direction = normalizeVec3([0, 0, 0], [rnd() * 0.3, rnd() * 0.3, -1]);
+		const hit = hit0();
+		const got = rc.raycastNodeFirst(scene.root, { origin, direction }, hit);
+		// Brute force, as Three.js tests them, in world space with the threshold ÷ the largest scale (2).
+		let best = Infinity, bestIndex = -1;
+		const w = node.worldMatrix;
+		for (let i = 0; i < 3000; i++) {
+			const p = [0, 1, 2].map((k) => w[k]! * pos[i * 3]! + w[4 + k]! * pos[i * 3 + 1]! + w[8 + k]! * pos[i * 3 + 2]! + w[12 + k]!);
+			const t = Math.max(0, (p[0]! - origin[0]) * direction[0] + (p[1]! - origin[1]) * direction[1] + (p[2]! - origin[2]) * direction[2]);
+			const d = Math.hypot(origin[0] + direction[0] * t - p[0]!, origin[1] + direction[1] * t - p[1]!, origin[2] + direction[2] * t - p[2]!);
+			if (d < 0.3 && t < best) (best = t), (bestIndex = i);
+		}
+		assert.equal(got, bestIndex >= 0, `ray ${r}`);
+		if (!got) continue;
+		hits++;
+		assert.equal(hit.index, bestIndex, `ray ${r}: the nearest point along the ray`);
+		assert.equal(hit.primitive, 'point');
+		assert.ok(Math.abs(hit.distance - best) < 1e-4);
+		assert.ok(hit.distanceToRay! < 0.3 && hit.distanceToRay! >= 0, 'in world units');
+		const onRay = origin.map((o, k) => o + direction[k]! * hit.distance);
+		assert.ok(hit.point.every((x, k) => Math.abs(x - onRay[k]!) < 1e-4), 'the point on the ray');
+	}
+	assert.ok(hits > 20, `enough rays hit (${hits})`);
+});
+
+test('Raycaster hits sprites as drawn facing its camera, both sides, with their UV; without a camera they are not hit', () => {
+	const scene = new SceneGraph();
+	const sprite = meshNode('S', spriteGeometry([0.5, 0]), spriteMaterial(), { position: [0, 0, -4], scale: [2, 1, 1] });
+	const box = meshNode('B', createBoxGeometry(1), pbrMaterial(), { position: [0, 0.25, -8] });
+	scene.add(sprite);
+	scene.add(box);
+	const cam = new SceneNode({ name: 'C', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	scene.update();
+	const rc = new Raycaster();
+	const ray = { origin: [0.4, 0.25, 6] as Vec3, direction: [0, 0, -1] as Vec3 };
+	const hit = hit0();
+	assert.equal(rc.raycastNodeFirst(scene.root, ray, hit), true);
+	assert.equal(hit.node!.name, 'B', 'without a camera the sprite is skipped');
+	rc.camera = cam;
+	assert.equal(rc.raycastNodeFirst(scene.root, ray, hit), true);
+	assert.equal(hit.node!.name, 'S');
+	assert.equal(hit.primitive, 'sprite');
+	assert.ok(Math.abs(hit.distance - 10) < 1e-9);
+	assert.deepEqual([+hit.u.toFixed(6), +hit.v.toFixed(6)], [0.7, 0.75], 'x 0.4 of a 2-wide quad, 0.25 up from its anchored bottom');
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [0, -0.1, 6], direction: [0, 0, -1] }, hit), true);
+	assert.equal(hit.node!.name, 'B', 'below the bottom-anchored sprite');
+	// A camera looking down (its up is world −Z): the sprite turns to face it, so a ray from above hits it, its
+	// bottom-anchored quad reaching from z −4 to −5.
+	cam.setPosition(0, 6, -4);
+	const q = quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -Math.PI / 2);
+	cam.setQuaternion(q[0], q[1], q[2], q[3]);
+	scene.update();
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [0.9, 6, -4.5], direction: [0, -1, 0] }, hit), true);
+	assert.equal(hit.node!.name, 'S');
+	assert.equal(rc.raycastNodeFirst(scene.root, { origin: [0.9, 6, -3.5], direction: [0, -1, 0] }, hit0()), false);
+	// Rotated 90°: the 2 × 1 quad stands 2 tall, 1 wide on screen, turned about its anchor to x −1 to 0.
+	const rotated = spriteMaterial({ rotation: Math.PI / 2 });
+	const out = hit0();
+	assert.equal(raycastSprite(spriteGeometry(), rotated, sprite.worldMatrix, cam, { origin: [0.9, 6, -4], direction: [0, -1, 0] }, out), false);
+	assert.equal(raycastSprite(spriteGeometry(), rotated, sprite.worldMatrix, cam, { origin: [-0.4, 6, -4.9], direction: [0, -1, 0] }, out), true);
+	// Kept its size on screen under a perspective camera: scaled by its depth (6), as Three.js scales it: 12 × 6.
+	assert.equal(raycastSprite(spriteGeometry(), spriteMaterial({ sizeAttenuation: false }), sprite.worldMatrix, cam, { origin: [5.5, 6, -6], direction: [0, -1, 0] }, out), true);
+	assert.equal(raycastSprite(spriteGeometry(), spriteMaterial({ sizeAttenuation: false }), sprite.worldMatrix, cam, { origin: [6.5, 6, -6], direction: [0, -1, 0] }, out), false);
+	assert.equal(raycastSprite(spriteGeometry(), spriteMaterial(), sprite.worldMatrix, cam, { origin: [5.5, 6, -4], direction: [0, -1, 0] }, out), false, 'attenuated: 2 × 1');
+});
+
+test('Raycaster: the nearest of a mesh, a line and points wins; triangle hits say so', () => {
+	const scene = new SceneGraph();
+	scene.add(meshNode('B', createBoxGeometry(1), pbrMaterial(), { position: [0, 0, -2] }));
+	scene.add(meshNode('L', lineGeometry([-1, 0, 0, 1, 0, 0]), unlitMaterial(), { position: [0, 0, 0] }));
+	scene.add(meshNode('P', pointsGeometry([0, 0, 0]), pointsMaterial(), { position: [0, 0, 2] }));
+	scene.update();
+	const rc = new Raycaster();
+	const hit = hit0();
+	rc.raycastNodeFirst(scene.root, { origin: [0, 0.2, 5], direction: [0, 0, -1] }, hit);
+	assert.deepEqual([hit.node!.name, hit.primitive, hit.index, +hit.distanceToRay!.toFixed(6)], ['P', 'point', 0, 0.2]);
+	rc.params.points.threshold = 0.1;
+	rc.raycastNodeFirst(scene.root, { origin: [0, 0.2, 5], direction: [0, 0, -1] }, hit);
+	assert.deepEqual([hit.node!.name, hit.primitive, hit.distanceToRay], ['L', 'line', undefined]);
+	rc.params.line.threshold = 0.1;
+	rc.raycastNodeFirst(scene.root, { origin: [0, 0.2, 5], direction: [0, 0, -1] }, hit);
+	assert.deepEqual([hit.node!.name, hit.primitive, hit.index], ['B', 'triangle', -1]);
+	assert.ok(hit.triangleIndex >= 0);
+});
+
+test('loadGLTF imports POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, drawn unlit as Three.js\'s GLTFLoader draws them', async () => {
+	const pos = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
+	const col = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+	const idx = new Uint16Array([3, 1, 0, 0]);
+	const bin = new Uint8Array(pos.byteLength + col.byteLength + idx.byteLength);
+	bin.set(new Uint8Array(pos.buffer), 0);
+	bin.set(col, pos.byteLength);
+	bin.set(new Uint8Array(idx.buffer), pos.byteLength + col.byteLength);
+	const gltf = {
+		asset: { version: '2.0' },
+		scene: 0,
+		scenes: [{ nodes: [0] }],
+		nodes: [{ mesh: 0 }],
+		meshes: [{ primitives: [0, 1, 2, 3].map((mode) => ({ mode, attributes: { POSITION: 0, COLOR_0: 1 }, material: 0 })).concat([{ mode: 0, attributes: { POSITION: 0, COLOR_0: 1 }, material: 0, indices: 2 } as never]) }],
+		materials: [{ pbrMetallicRoughness: { baseColorFactor: [0.5, 0.5, 1, 1], metallicFactor: 1 } }],
+		buffers: [{ byteLength: bin.byteLength }],
+		bufferViews: [
+			{ buffer: 0, byteOffset: 0, byteLength: pos.byteLength },
+			{ buffer: 0, byteOffset: pos.byteLength, byteLength: col.byteLength },
+			{ buffer: 0, byteOffset: pos.byteLength + col.byteLength, byteLength: idx.byteLength },
+		],
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+			{ bufferView: 1, componentType: 5121, normalized: true, count: 4, type: 'VEC4' },
+			{ bufferView: 2, componentType: 5123, count: 4, type: 'SCALAR' },
+		],
+	};
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const loaded = await loadGLTF(gltf, [bin], scene, renderer);
+	const [points, lines, loop, strip, indexed] = loaded.geometries.map((h) => h.value);
+	assert.deepEqual([points!.topology, lines!.topology, loop!.topology, strip!.topology], ['points', 'lines', 'lines', 'lines']);
+	assert.deepEqual([...lines!.indices], [0, 1, 2, 3]);
+	assert.deepEqual([...loop!.indices], [0, 1, 1, 2, 2, 3, 3, 0]);
+	assert.deepEqual([...strip!.indices], [0, 1, 1, 2, 2, 3]);
+	assert.deepEqual([...points!.normals], new Array(12).fill(0), 'no faces, no normals');
+	assert.deepEqual([...indexed!.indices], [0, 1, 2, 3], 'indexed points are gathered into drawing order');
+	assert.deepEqual([...indexed!.positions], [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+	assert.deepEqual([...indexed!.colors!.subarray(0, 4)], [1, 1, 1, 1], 'their colors too');
+	const mats = loaded.root.children[0]!;
+	const prims = [mats, ...mats.children].map((n) => n.attachment).filter((a) => a?.kind === 'mesh');
+	const matOf = (topology: string): MaterialData => prims.find((a) => a!.kind === 'mesh' && a!.geometry.value.topology === topology)!.kind === 'mesh' ? (prims.find((a) => a!.kind === 'mesh' && a!.geometry.value.topology === topology) as { material: { value: MaterialData } }).material.value : (undefined as never);
+	const pm = matOf('points');
+	assert.deepEqual([pm.shading, pm.baseColor, pm.pointSize, pm.sizeAttenuation, pm.vertexColors], ['unlit', [0.5, 0.5, 1, 1], 1, false, true], '1-pixel unlit points with the material color and COLOR_0');
+	const lm = matOf('lines');
+	assert.deepEqual([lm.shading, lm.pointSize, lm.vertexColors], ['unlit', undefined, true]);
+	renderer.render(scene, new SceneNode({ name: 'C', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } }), 1);
+});
+
+test('importThreeScene: Line, LineLoop, LineSegments, Points and Sprite objects with their materials', () => {
+	const base = { position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, children: [] };
+	const attr = (array: Float32Array, itemSize: number) => ({ array, itemSize });
+	const geometry: ThreeGeometryLike = { attributes: { position: attr(new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0]), 3), color: attr(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 3) } };
+	const indexed: ThreeGeometryLike = { ...geometry, index: { array: new Uint16Array([2, 0, 1]), itemSize: 1 } };
+	const map: ThreeTextureLike = { image: { width: 1, height: 1, data: new Uint8Array([255, 255, 255, 255]) }, flipY: false } as ThreeTextureLike;
+	const root: ThreeObject3DLike = {
+		...base,
+		children: [
+			{ ...base, name: 'strip', type: 'Line', geometry, material: { type: 'LineBasicMaterial', color: { r: 1, g: 0.5, b: 0 }, vertexColors: true } },
+			{ ...base, name: 'loop', type: 'LineLoop', geometry: indexed, material: { type: 'LineBasicMaterial' } },
+			{ ...base, name: 'segs', type: 'LineSegments', geometry, material: { type: 'LineBasicMaterial' } },
+			{ ...base, name: 'pts', type: 'Points', geometry: indexed, material: { type: 'PointsMaterial', size: 3, sizeAttenuation: false, map } },
+			{ ...base, name: 'spr', type: 'Sprite', center: { x: 0.5, y: 0 }, geometry: { attributes: { position: attr(new Float32Array(20), 3) } }, material: { type: 'SpriteMaterial', rotation: 0.3, transparent: true } },
+			{ ...base, name: 'mesh', geometry, material: { type: 'MeshBasicMaterial' } },
+		],
+	};
+	const scene = new SceneGraph();
+	const imported = importThreeScene(root, scene, { resolveTexture: () => scene.registry.create('t', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4) } as TextureData, 4, () => {}) });
+	const g = (name: string): GeometryData => (imported.children.find((n) => n.name === name)!.attachment as { geometry: { value: GeometryData } }).geometry.value;
+	const m = (name: string): MaterialData => (imported.children.find((n) => n.name === name)!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.deepEqual([g('strip').topology, [...g('strip').indices]], ['lines', [0, 1, 1, 2]]);
+	assert.deepEqual([...g('loop').indices], [2, 0, 0, 1, 1, 2], 'a loop through the index list, closed');
+	assert.deepEqual([...g('segs').indices], [0, 1], 'pairs: the odd last vertex is left out');
+	assert.equal(g('mesh').topology, undefined, 'the same geometry on a mesh stays triangles');
+	assert.deepEqual([g('pts').topology, [...g('pts').positions]], ['points', [1, 1, 0, 0, 0, 0, 1, 0, 0]], 'indexed points gathered in index order');
+	assert.deepEqual([...g('pts').colors!.subarray(0, 4)], [0, 0, 1, 1]);
+	assert.deepEqual([g('spr').topology, [...g('spr').positions.subarray(0, 3)], [...g('spr').uvs!]], ['sprite', [-0.5, 0, 0], [0, 0, 1, 0, 1, 1, 0, 1]], 'anchored at center, with Three.js\'s UVs');
+	assert.deepEqual([m('strip').shading, m('strip').baseColor, m('strip').vertexColors], ['unlit', [1, 0.5, 0, 1], true]);
+	assert.deepEqual([m('pts').shading, m('pts').pointSize, m('pts').sizeAttenuation], ['unlit', 3, false]);
+	assert.deepEqual(m('pts').textureTransforms?.baseColor, { offset: [0, 1], scale: [1, -1] }, 'a point\'s map is read at (x, 1 − y), as Three.js reads it');
+	assert.deepEqual([m('spr').shading, m('spr').rotation, m('spr').alphaMode], ['unlit', 0.3, 'blend']);
+});
+
+test('importThreeScene: LineBasicMaterial.linewidth draws wide lines, and Line2 / LineSegments2 with their LineMaterial import', () => {
+	const base = { position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, children: [] };
+	const attr = (array: Float32Array, itemSize: number) => ({ array, itemSize });
+	const plain: ThreeGeometryLike = { attributes: { position: attr(new Float32Array([0, 0, 0, 1, 0, 0]), 3) } };
+	// LineSegmentsGeometry: an instanced quad, and the segments as interleaved instance attributes (xyz, xyz).
+	const segs = new Float32Array([0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 2, 0]);
+	const cols = new Float32Array([1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1]);
+	const inter = (array: Float32Array, offset: number) => ({ array, itemSize: 3, data: { array, stride: 6 }, offset });
+	const wide: ThreeGeometryLike = {
+		attributes: {
+			position: attr(new Float32Array([-1, 2, 0, 1, 2, 0, -1, 1, 0, 1, 1, 0, -1, 0, 0, 1, 0, 0, -1, -1, 0, 1, -1, 0]), 3),
+			instanceStart: inter(segs, 0), instanceEnd: inter(segs, 3), instanceColorStart: inter(cols, 0), instanceColorEnd: inter(cols, 3),
+		},
+	};
+	const root: ThreeObject3DLike = {
+		...base,
+		children: [
+			{ ...base, name: 'basic', type: 'Line', geometry: plain, material: { type: 'LineBasicMaterial', linewidth: 5 } },
+			{ ...base, name: 'thin', type: 'Line', geometry: plain, material: { type: 'LineBasicMaterial', linewidth: 1 } },
+			{ ...base, name: 'line2', type: 'Line2', geometry: wide, material: { type: 'ShaderMaterial', isLineMaterial: true, linewidth: 0.2, worldUnits: true, vertexColors: true, color: { r: 0, g: 1, b: 1 } } },
+		],
+	};
+	const scene = new SceneGraph();
+	const imported = importThreeScene(root, scene);
+	const g = (name: string): GeometryData => (imported.children.find((n) => n.name === name)!.attachment as { geometry: { value: GeometryData } }).geometry.value;
+	const m = (name: string): MaterialData => (imported.children.find((n) => n.name === name)!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(m('basic').lineWidth, 5, 'linewidth, which Three.js ignores on most platforms, is drawn');
+	assert.equal(m('thin').lineWidth, undefined);
+	assert.deepEqual([g('line2').topology, [...g('line2').positions], [...g('line2').indices]], ['lines', [...segs], [0, 1, 2, 3]], 'a segment an instance, from instanceStart to instanceEnd');
+	assert.deepEqual([...g('line2').colors!], [1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], 'instanceColorStart and instanceColorEnd, as RGBA');
+	assert.deepEqual([m('line2').shading, m('line2').lineWidth, m('line2').worldUnits, m('line2').vertexColors, m('line2').baseColor], ['unlit', 0.2, true, true, [0, 1, 1, 1]]);
+
+	// Dashes: LineDashedMaterial (Three.js's defaults, its `scale`) with the lineDistance attribute, and a dashed
+	// LineMaterial with LineSegmentsGeometry's instanceDistanceStart and instanceDistanceEnd.
+	const dist = new Float32Array([0, 1, 1, 3]);
+	const half = (offset: number) => ({ array: dist, itemSize: 1, data: { array: dist, stride: 2 }, offset });
+	const dashedRoot: ThreeObject3DLike = {
+		...base,
+		children: [
+			{ ...base, name: 'd', type: 'Line', geometry: { attributes: { ...plain.attributes, lineDistance: attr(new Float32Array([0, 1]), 1) } }, material: { type: 'LineDashedMaterial', scale: 2 } },
+			{ ...base, name: 'd2', type: 'LineSegments2', geometry: { attributes: { ...wide.attributes, instanceDistanceStart: half(0), instanceDistanceEnd: half(1) } }, material: { type: 'ShaderMaterial', isLineMaterial: true, linewidth: 3, dashed: true, dashSize: 0.5, dashOffset: 0.2 } },
+			{ ...base, name: 'solid', type: 'Line2', geometry: wide, material: { type: 'ShaderMaterial', isLineMaterial: true, dashSize: 0.5 } },
+		],
+	};
+	const dashedScene = importThreeScene(dashedRoot, new SceneGraph());
+	const dm = (name: string): MaterialData => (dashedScene.children.find((n) => n.name === name)!.attachment as { material: { value: MaterialData } }).material.value;
+	const dg = (name: string): GeometryData => (dashedScene.children.find((n) => n.name === name)!.attachment as { geometry: { value: GeometryData } }).geometry.value;
+	assert.deepEqual([dm('d').dashSize, dm('d').gapSize, dm('d').dashScale, dm('d').dashOffset], [3, 1, 2, 0]);
+	assert.deepEqual([...dg('d').lineDistances!], [0, 1]);
+	assert.deepEqual([dm('d2').dashSize, dm('d2').gapSize, dm('d2').dashScale, dm('d2').dashOffset, dm('d2').lineWidth], [0.5, 1, 1, 0.2, 3]);
+	assert.deepEqual([...dg('d2').lineDistances!], [0, 1, 1, 3], 'each segment\'s start and end distance');
+	assert.equal(dm('solid').dashSize, undefined, 'a LineMaterial is solid unless dashed');
 });

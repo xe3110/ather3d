@@ -1,5 +1,6 @@
 // Builds the static demo site for GitHub Pages into dist/site/:
 //   index.html                  the showcase: examples/browser-demo.html, with its script and logo paths rewritten
+//   primitives/index.html       lines, points and sprites (examples/primitives-demo.ts)
 //   animation/<id>/index.html   one page per animation route (the ids in examples/animation-demos.ts)
 //   404.html                    any other path: finds the site's base itself, so /animation/<unknown>/ says so
 //   browser-demo.js             minified bundle of examples/demo-site.ts
@@ -40,14 +41,18 @@ const page = (prefix) =>
 		.replace('<html lang="en">', '<html lang="en" data-routes="path">');
 
 writeFileSync(path.join(out, 'index.html'), page('./'));
+const primitives = readFileSync(path.join(root, 'examples/primitives-demo.ts'), 'utf8').match(/id: '(primitives)',\s*title: '([^']+)'/);
+if (!primitives) throw new Error('build-site: found no PRIMITIVES_DEMO in examples/primitives-demo.ts; did it change shape?');
+mkdirSync(path.join(out, 'primitives'), { recursive: true });
+writeFileSync(path.join(out, 'primitives', 'index.html'), page('../').replace(/<title>[^<]*<\/title>/, `<title>ather3d — ${primitives[2].replace("&", "&amp;")}</title>`));
 for (const { id, title } of routes) {
 	mkdirSync(path.join(out, 'animation', id), { recursive: true });
 	writeFileSync(path.join(out, 'animation', id, 'index.html'), page('../../').replace(/<title>[^<]*<\/title>/, `<title>ather3d — ${title}</title>`));
 }
 // GitHub Pages answers any other path with 404.html, at that path, so its relative links would break: it finds
-// the base (everything before /animation/, or the site's first folder) and loads the script and logo from there.
+// the base (everything before /animation/ or /primitives/, or the site's first folder) and loads the script and logo from there.
 const notFound = page('./')
-	.replace("import { startDemo } from './browser-demo.js';", "const parts = location.pathname.split('/'); const at = parts.lastIndexOf('animation'); const base = (at > 0 ? parts.slice(0, at) : parts.slice(0, 2)).join('/') + '/';\n    for (const el of document.querySelectorAll('[data-logo]')) el.setAttribute(el.tagName === 'LINK' ? 'href' : 'src', base + 'logo.svg');\n    const { startDemo } = await import(base + 'browser-demo.js');")
+	.replace("import { startDemo } from './browser-demo.js';", "const parts = location.pathname.split('/'); const at = Math.max(parts.lastIndexOf('animation'), parts.lastIndexOf('primitives')); const base = (at > 0 ? parts.slice(0, at) : parts.slice(0, 2)).join('/') + '/';\n    for (const el of document.querySelectorAll('[data-logo]')) el.setAttribute(el.tagName === 'LINK' ? 'href' : 'src', base + 'logo.svg');\n    const { startDemo } = await import(base + 'browser-demo.js');")
 	.replace('href="./logo.svg"', 'href="./logo.svg" data-logo')
 	.replace('src="./logo.svg"', 'src="./logo.svg" data-logo');
 expect(notFound, 'await import(base');
@@ -56,4 +61,4 @@ copyFileSync(path.join(root, 'assets/logo.svg'), path.join(out, 'logo.svg'));
 writeFileSync(path.join(out, '.nojekyll'), '');
 
 const size = (f) => `${(readFileSync(path.join(out, f)).length / 1024).toFixed(1)} KB`;
-console.log(`built dist/site: index.html (${size('index.html')}), ${routes.length} routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}), logo.svg (${size('logo.svg')})`);
+console.log(`built dist/site: index.html (${size('index.html')}), primitives/, ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}), logo.svg (${size('logo.svg')})`);

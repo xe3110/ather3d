@@ -55,7 +55,7 @@ flowchart LR
 ### Concrete Quantitative Targets
 | Metric | Three.js `r188` Baseline | `ather3d` v0.1 Target | `ather3d` v1.0 Target |
 | --- | ---: | ---: | ---: |
-| Minimal Shadowed PBR Cube (gzip lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`< 35 KB`** (currently `23.92 KB`) | **`< 45 KB`** (w/ Forward+) |
+| Minimal Shadowed PBR Cube (gzip lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`< 35 KB`** (currently `25.15 KB`) | **`< 45 KB`** (w/ Forward+) |
 | Runtime Dependencies | `0` | **`0`** | **`0`** |
 | TypeScript Strictness | External `@types/three` | First-party `strict` + `noUncheckedIndexedAccess` + `exactOptionalPropertyTypes` | Same + full API stability (SemVer 1.x) |
 | 100k-tri Raycast Latency | `4.824 ms` (brute force) | **`< 0.05 ms`** (native SAH BVH) | **`< 0.02 ms`** (WASM SIMD opt-in) |

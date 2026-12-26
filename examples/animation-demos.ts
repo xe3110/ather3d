@@ -59,11 +59,13 @@ const translation = (x: number, y: number, z: number): number[] => [1, 0, 0, 0, 
 
 // ---------------------------------------------------------------- stage
 
-interface Stage {
+export interface Stage {
 	readonly renderer: Renderer;
 	readonly scene: SceneGraph;
 	readonly mixer: AnimationMixer;
 	readonly backendKind: string;
+	/** The orbiting camera. */
+	readonly camera: SceneNode;
 	material(label: string, data: MaterialData): ResourceHandle<MaterialData>;
 	geometry(label: string, data: GeometryData): ResourceHandle<GeometryData>;
 	onFrame(fn: (dt: number) => void): void;
@@ -74,7 +76,7 @@ interface Stage {
 	dispose(): void;
 }
 
-async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: { radius: number; target: Vec3 }): Promise<Stage> {
+export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: { radius: number; target: Vec3 }): Promise<Stage> {
 	const backend: GraphicsBackend = preferred === 'webgpu' && 'gpu' in navigator ? new WebGPUBackend(canvas) : new WebGL2Backend(canvas);
 	const renderer = new Renderer({ backend, shadowMapSize: 1024, shadowType: 'pcf-soft' });
 	await renderer.init();
@@ -126,6 +128,7 @@ async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'web
 		scene,
 		mixer,
 		backendKind: backend.kind,
+		camera,
 		material,
 		geometry,
 		onFrame: (fn) => void callbacks.push(fn),

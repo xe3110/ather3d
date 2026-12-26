@@ -7,6 +7,7 @@ import {
 } from '../math/index.ts';
 import {
 	SceneNode,
+	unlitMaterial,
 	type GeometryData,
 	type LightAttachment,
 	type MaterialData,
@@ -21,7 +22,7 @@ import {
 } from '../core/index.ts';
 import type { MaterialTextureSlot } from '../shading/index.ts';
 import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type NodeTrackPath } from '../animation/index.ts';
-import { registerMaterial, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
+import { registerMaterial, registerPrimitives, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
 import { isCompressedFormat, type CompressedTextureFormat } from '../hal/index.ts';
 import type { KTX2Info } from './ktx2.ts';
 import type { MeshoptFilter, MeshoptMode } from './meshopt.ts';
@@ -765,7 +766,24 @@ function triangulateIndices(raw: Uint16Array | Uint32Array, mode: number): Uint1
 		}
 		return out;
 	}
+	if (mode === 2 || mode === 3) {
+		// LINE_LOOP, LINE_STRIP: as segment pairs (LINES)
+		const segs = raw.length < 2 ? 0 : mode === 2 ? raw.length : raw.length - 1;
+		const out = is32 ? new Uint32Array(segs * 2) : new Uint16Array(segs * 2);
+		for (let i = 0; i < segs; i++) {
+			out[i * 2] = raw[i]!;
+			out[i * 2 + 1] = raw[(i + 1) % raw.length]!;
+		}
+		return out;
+	}
 	return raw;
+}
+
+/** `data`'s `size`-float items in the order `indices` lists them. */
+function gatherItems(data: Float32Array, size: number, indices: ArrayLike<number>): Float32Array {
+	const out = new Float32Array(indices.length * size);
+	for (let i = 0; i < indices.length; i++) out.set(data.subarray(indices[i]! * size, indices[i]! * size + size), i * size);
+	return out;
 }
 
 function mapWrap(glWrap?: number): TextureWrap {
@@ -1050,6 +1068,30 @@ export async function loadGLTF(
 			materialByIndex.set(i, handle);
 		}
 
+		// Points and lines draw unlit with their material's color, texture and alpha, points 1 pixel wide whatever
+		// their distance, as Three.js's GLTFLoader makes them (PointsMaterial, LineBasicMaterial).
+		const primitiveMaterials = new Map<string, ResourceHandle<MaterialData>>();
+		const primitiveMaterial = (src: ResourceHandle<MaterialData>, topology: 'points' | 'lines'): ResourceHandle<MaterialData> => {
+			const key = `${materials.indexOf(src)}|${topology}`;
+			let handle = primitiveMaterials.get(key);
+			if (!handle) {
+				const m = src.value;
+				const xf = m.textureTransforms?.baseColor;
+				handle = registerMaterial(scene, `${src.label}:${topology}`, unlitMaterial({
+					baseColor: m.baseColor,
+					...(m.baseColorTexture ? { baseColorTexture: m.baseColorTexture } : {}),
+					...(xf ? { textureTransforms: { baseColor: xf } } : {}),
+					...(m.alphaMode ? { alphaMode: m.alphaMode } : {}),
+					...(m.alphaCutoff !== undefined ? { alphaCutoff: m.alphaCutoff } : {}),
+					...(m.vertexColors ? { vertexColors: true } : {}),
+					...(topology === 'points' ? { pointSize: 1, sizeAttenuation: false } : {}),
+				}));
+				materials.push(handle);
+				primitiveMaterials.set(key, handle);
+			}
+			return handle;
+		};
+
 		let defaultMaterial: ResourceHandle<MaterialData> | null = null;
 		const getDefaultMaterial = (): ResourceHandle<MaterialData> => {
 			if (!defaultMaterial) {
@@ -1064,7 +1106,11 @@ export async function loadGLTF(
 			return defaultMaterial;
 		};
 
-		// 3. Upload mesh primitives
+		// 3. Upload mesh primitives (points draw with code loaded on demand)
+		if ((doc.meshes ?? []).some((m) => m.primitives.some((p) => p.mode === 0))) {
+			const { pointCorners, primitiveVertex, spriteBounds } = await import('../primitives/support.ts');
+			registerPrimitives(primitiveVertex, spriteBounds, pointCorners);
+		}
 		const meshPrimitives = new Map<number, Array<{ geometry: ResourceHandle<GeometryData>; material: ResourceHandle<MaterialData> }>>();
 		const gltfMeshes = doc.meshes ?? [];
 		for (let mi = 0; mi < gltfMeshes.length; mi++) {
@@ -1074,13 +1120,13 @@ export async function loadGLTF(
 			for (let pi = 0; pi < meshDef.primitives.length; pi++) {
 				const prim = meshDef.primitives[pi]!;
 				const mode = prim.mode ?? 4;
-				// Only triangle topologies (TRIANGLES=4, TRIANGLE_STRIP=5, TRIANGLE_FAN=6) are renderable meshes;
-				// skip POINTS (0) and LINES (1..3) instead of interpreting them as triangles.
-				if (mode !== 4 && mode !== 5 && mode !== 6) continue;
+				if (mode < 0 || mode > 6) continue;
+				// POINTS (0); LINES (1), LINE_LOOP (2) and LINE_STRIP (3) as segment pairs; the rest triangles.
+				const topology = mode === 0 ? 'points' : mode < 4 ? 'lines' : undefined;
 				const posAcc = prim.attributes['POSITION'];
 				if (posAcc === undefined) continue;
-				const positions = readAccessorAsFloat32(doc, buffers, posAcc);
-				const vertCount = Math.floor(positions.length / 3);
+				let positions = readAccessorAsFloat32(doc, buffers, posAcc);
+				let vertCount = Math.floor(positions.length / 3);
 				let rawIndices: Uint16Array | Uint32Array;
 				if (prim.indices !== undefined) {
 					rawIndices = readAccessorAsIndices(doc, buffers, prim.indices);
@@ -1088,36 +1134,43 @@ export async function loadGLTF(
 					rawIndices = vertCount > 65535 ? new Uint32Array(vertCount) : new Uint16Array(vertCount);
 					for (let k = 0; k < vertCount; k++) rawIndices[k] = k;
 				}
+				// Points draw every vertex in order: indexed points are gathered into that order (their skin and morphs dropped).
+				const pointOrder = topology === 'points' && prim.indices !== undefined && rawIndices.some((v, k) => v !== k) ? rawIndices : undefined;
+				const attr = (acc: number | undefined, size: number, normalized?: boolean): Float32Array | undefined => {
+					if (acc === undefined) return undefined;
+					const data = readAccessorAsFloat32(doc, buffers, acc, normalized);
+					return pointOrder ? gatherItems(data, size, pointOrder) : data;
+				};
+				if (pointOrder) {
+					positions = gatherItems(positions, 3, pointOrder);
+					vertCount = pointOrder.length;
+					rawIndices = vertCount > 65535 ? new Uint32Array(vertCount) : new Uint16Array(vertCount);
+					for (let k = 0; k < vertCount; k++) rawIndices[k] = k;
+					if (prim.targets?.length || prim.attributes['JOINTS_0'] !== undefined) warn(`mesh "${meshDef.name ?? mi}": indexed points keep no skin or morph targets`);
+				}
 				const indices = triangulateIndices(rawIndices, mode);
-				const normals =
-					prim.attributes['NORMAL'] !== undefined
-						? readAccessorAsFloat32(doc, buffers, prim.attributes['NORMAL']!)
-						: computeSmoothNormals(positions, indices);
-				const uvs =
-					prim.attributes['TEXCOORD_0'] !== undefined
-						? readAccessorAsFloat32(doc, buffers, prim.attributes['TEXCOORD_0']!)
-						: undefined;
-				const [uvs1, uvs2, uvs3] = [1, 2, 3].map((k) => {
-					const acc = prim.attributes[`TEXCOORD_${k}`];
-					return acc !== undefined ? readAccessorAsFloat32(doc, buffers, acc) : undefined;
-				});
+				// Points and lines have no faces to make normals from: without NORMAL they are left zero (and drawn unlit).
+				const normals = attr(prim.attributes['NORMAL'], 3) ?? (topology ? new Float32Array(vertCount * 3) : computeSmoothNormals(positions, indices));
+				const uvs = attr(prim.attributes['TEXCOORD_0'], 2);
+				const [uvs1, uvs2, uvs3] = [1, 2, 3].map((k) => attr(prim.attributes[`TEXCOORD_${k}`], 2));
 				// COLOR_0 as linear RGBA (integer colors are always normalized, as the spec says).
 				const rgba = (acc: number | undefined, alpha: number): Float32Array | undefined => {
 					if (acc === undefined) return undefined;
-					const c = readAccessorAsFloat32(doc, buffers, acc, true);
-					if (doc.accessors?.[acc]?.type !== 'VEC3') return c;
+					const vec3 = doc.accessors?.[acc]?.type === 'VEC3';
+					const c = attr(acc, vec3 ? 3 : 4, true)!;
+					if (!vec3) return c;
 					const out = new Float32Array(vertCount * 4).fill(alpha);
 					for (let v = 0; v < vertCount; v++) out.set(c.subarray(v * 3, v * 3 + 3), v * 4);
 					return out;
 				};
 				const colors = rgba(prim.attributes['COLOR_0'], 1);
-				const influences = readSkinInfluences(doc, buffers, prim.attributes, vertCount, (n) =>
+				const influences = pointOrder ? undefined : readSkinInfluences(doc, buffers, prim.attributes, vertCount, (n) =>
 					warn(`mesh "${meshDef.name ?? mi}" uses ${n} bones per vertex; keeping the 8 strongest for each vertex`),
 				);
 				const joints = influences?.joints;
 				const weights = influences?.weights;
 				let morphTargets: MorphTarget[] | undefined;
-				if (prim.targets && prim.targets.length > 0) {
+				if (prim.targets && prim.targets.length > 0 && !pointOrder) {
 					const names = meshDef.extras?.targetNames;
 					morphTargets = prim.targets.map((t, ti) => ({
 						...(typeof names?.[ti] === 'string' ? { name: names[ti] as string } : {}),
@@ -1136,6 +1189,7 @@ export async function loadGLTF(
 					...(uvs3 !== undefined ? { uvs3 } : {}),
 					...(colors !== undefined ? { colors } : {}),
 					indices,
+					...(topology ? { topology } : {}),
 					bounds: computeAABBFromPositions(positions),
 					...(joints !== undefined ? { joints } : {}),
 					...(weights !== undefined ? { weights } : {}),
@@ -1143,7 +1197,8 @@ export async function loadGLTF(
 				};
 				const gHandle = uploadGeometry(scene, renderer, `${meshDef.name ?? `gltf:mesh:${mi}`}:p${pi}`, geomData);
 				geometries.push(gHandle);
-				const mHandle = prim.material !== undefined ? (materialByIndex.get(prim.material) ?? getDefaultMaterial()) : getDefaultMaterial();
+				const meshMaterial = prim.material !== undefined ? (materialByIndex.get(prim.material) ?? getDefaultMaterial()) : getDefaultMaterial();
+				const mHandle = topology ? primitiveMaterial(meshMaterial, topology) : meshMaterial;
 				// glTF multiplies the base color by COLOR_0 (morphed with the targets' COLOR_0). Other primitives of
 				// the material read white, so they don't change.
 				if (colors || morphTargets?.some((t) => t.colors)) (mHandle.value as { vertexColors?: boolean }).vertexColors = true;

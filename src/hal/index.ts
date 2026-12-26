@@ -77,6 +77,22 @@ export interface PipelineDescriptor {
 	readonly label: string;
 	readonly shaderId: number;
 	readonly cullMode: 'none' | 'back' | 'front';
+	/**
+	 * What the draws assemble (default: a triangle list). `'line-list'`: each index pair is a 1-pixel line.
+	 * `'point-quads'`: each vertex is a point drawn as a quad, the vertex shader placing its 4 corners from the
+	 * vertex index (0 to 3, modulo 4): the vertex buffer and the extra attribute buffers step once per instance, so a
+	 * draw of `n` points is `drawIndexed(6, n)` with a quad's 6 indices bound. Every point reads the first instance
+	 * matrix. `'segment-quads'`: the same, a segment an instance, from buffers that hold each segment's two ends one
+	 * after the other (64 bytes of vertex data, and each extra attribute twice): the end's position at location 11, its
+	 * UV at 12 and its color at 13; and a fifth extra buffer, the ends' distances along the line (2 floats), at 14.
+	 */
+	readonly topology?: 'line-list' | 'point-quads' | 'segment-quads';
+	/**
+	 * Point and segment quads whose corners are vertices: each point or segment is held once per corner (4 times), with
+	 * 6 indices a quad, so the vertex attributes step per vertex and the instance matrix per instance. An instanced
+	 * mesh's points or segments then draw in one `drawIndexed(6 · count, instances)`.
+	 */
+	readonly quadCorners?: boolean;
 	/** Winding of front faces (default `'ccw'`); `'cw'` for meshes whose world matrix mirrors them. */
 	readonly frontFace?: 'cw';
 	readonly depthWrite: boolean;
@@ -222,7 +238,10 @@ export interface GraphicsBackend {
 		indexBuffer: GPUBufferRef,
 		indexFormat: 'uint16' | 'uint32',
 		instanceBuffer?: GPUBufferRef | null,
-		/** `TEXCOORD_1`, `TEXCOORD_2`, `TEXCOORD_3` and `COLOR_0` buffers, read when the pipeline's `uvSets` asks for them. */
+		/**
+		 * `TEXCOORD_1`, `TEXCOORD_2`, `TEXCOORD_3` and `COLOR_0` buffers, read when the pipeline's `uvSets` asks for
+		 * them; and, for `'segment-quads'`, the segments' distances along the line.
+		 */
 		...uvBuffers: ReadonlyArray<GPUBufferRef | null | undefined>
 	): void;
 	drawIndexed(indexCount: number, instanceCount?: number): void;
@@ -740,8 +759,8 @@ export class HeadlessMockBackend implements GraphicsBackend {
 
 /** Byte stride between per-draw uniform slots (WebGPU's default `minUniformBufferOffsetAlignment`). */
 const UNIFORM_SLOT_BYTES = 256;
-/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 416 * 4 = 1664 bytes). */
-const FRAME_UBO_BYTES = 1664;
+/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 420 * 4 = 1680 bytes). */
+const FRAME_UBO_BYTES = 1680;
 /** 256-byte-aligned slot stride for per-pass `FrameUniforms` slots in `_frameRing`. */
 const FRAME_SLOT_BYTES = Math.ceil(FRAME_UBO_BYTES / UNIFORM_SLOT_BYTES) * UNIFORM_SLOT_BYTES;
 
@@ -1037,7 +1056,13 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			desc.usage === 'index' ? GPU_BUF_INDEX :
 			desc.usage === 'uniform' ? GPU_BUF_UNIFORM : GPU_BUF_STORAGE;
 		const buf = device.createBuffer({ label: desc.label, size: align4(desc.byteLength), usage: usageBit | GPU_BUF_COPY_DST });
-		if (desc.initialData) device.queue.writeBuffer(buf, 0, desc.initialData);
+		const data = desc.initialData;
+		// WebGPU writes whole 4-byte words: an odd number of 16-bit indices (a mesh of 1, 3, 5… triangles) is padded.
+		if (data && data.byteLength % 4 !== 0) {
+			const padded = new Uint8Array(align4(data.byteLength));
+			padded.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+			device.queue.writeBuffer(buf, 0, padded);
+		} else if (data) device.queue.writeBuffer(buf, 0, data);
 		this._gpuBuffers.set(id, buf);
 	}
 
@@ -1168,8 +1193,14 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		const module = this._gpuShaders.get(desc.shaderId);
 		if (!device || !module) return;
 
+		const segments = desc.topology === 'segment-quads';
+		// Point and segment quads step the vertex attributes per instance (a point or a segment an instance) and read
+		// one instance matrix, unless their corners are vertices (instanced meshes).
+		const quads = (segments || desc.topology === 'point-quads') && !desc.quadCorners;
+		const step = quads ? 'instance' : 'vertex';
+		const pair = segments ? 2 : 1;
 		const instanceLayout = {
-			arrayStride: 64,
+			arrayStride: quads ? 0 : 64,
 			stepMode: 'instance',
 			attributes: [
 				{ shaderLocation: 3, offset: 0, format: 'float32x4' },
@@ -1180,18 +1211,28 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		};
 
 		const vertexLayout = {
-			arrayStride: 32,
-			stepMode: 'vertex',
+			arrayStride: 32 * pair,
+			stepMode: step,
 			attributes: [
 				{ shaderLocation: 0, offset: 0, format: 'float32x3' },
 				{ shaderLocation: 1, offset: 12, format: 'float32x3' },
 				{ shaderLocation: 2, offset: 24, format: 'float32x2' },
+				...(segments ? [{ shaderLocation: 11, offset: 32, format: 'float32x3' }, { shaderLocation: 12, offset: 56, format: 'float32x2' }] : []),
 			],
 		};
 
 		const uvLayouts = [1, 2, 3, 4]
 			.filter((k) => uvSetMask(desc) & (1 << k))
-			.map((k) => ({ arrayStride: extraSize(k) * 4, stepMode: 'vertex', attributes: [{ shaderLocation: 6 + k, offset: 0, format: k === 4 ? 'float32x4' : 'float32x2' }] }));
+			.map((k) => ({
+				arrayStride: extraSize(k) * 4 * pair,
+				stepMode: step,
+				attributes: [
+					{ shaderLocation: 6 + k, offset: 0, format: k === 4 ? 'float32x4' : 'float32x2' },
+					...(segments && k === 4 ? [{ shaderLocation: 13, offset: 16, format: 'float32x4' }] : []),
+				],
+			}));
+		// Segments: both ends' distances along the line.
+		if (segments) uvLayouts.push({ arrayStride: 8, stepMode: step, attributes: [{ shaderLocation: 14, offset: 0, format: 'float32x2' }] });
 
 		const pipeline = device.createRenderPipeline({
 			label: desc.label,
@@ -1224,7 +1265,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 							],
 						},
 					}),
-			primitive: { topology: 'triangle-list', cullMode: desc.cullMode, frontFace: desc.frontFace ?? 'ccw' },
+			primitive: { topology: desc.topology === 'line-list' ? 'line-list' : 'triangle-list', cullMode: desc.cullMode, frontFace: desc.frontFace ?? 'ccw' },
 			...(desc.depthTest === false
 				? desc.shadowPass
 					? {}
@@ -1249,7 +1290,15 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	override writeBuffer(ref: GPUBufferRef, data: ArrayBufferView, offsetBytes = 0): void {
 		super.writeBuffer(ref, data, offsetBytes);
 		const buf = this._gpuBuffers.get(ref.id);
-		if (buf && this._device) this._device.queue.writeBuffer(buf, offsetBytes, data);
+		if (!buf || !this._device) return;
+		if (offsetBytes % 4 === 0 && data.byteLength % 4 === 0) return this._device.queue.writeBuffer(buf, offsetBytes, data);
+		// WebGPU writes whole 4-byte words: widen the write to them, the bytes around it from the buffer's contents
+		// as they now stand (kept by the base backend), so none of them change.
+		const start = offsetBytes & ~3;
+		const words = new Uint8Array(align4(offsetBytes + data.byteLength) - start);
+		const kept = this._buffers.get(ref.id)!.initialData!;
+		words.set(new Uint8Array(kept.buffer, kept.byteOffset + start, Math.min(words.length, kept.byteLength - start)));
+		this._device.queue.writeBuffer(buf, start, words);
 	}
 
 	override destroyBuffer(ref: GPUBufferRef): void {
@@ -1433,6 +1482,9 @@ export class WebGPUBackend extends HeadlessMockBackend {
 				if (uBuf) this._pass.setVertexBuffer(slot, uBuf);
 				slot++;
 			}
+			// Segments: their distances along the line, after the extra attributes.
+			const dist = desc.topology === 'segment-quads' && uvBuffers[4] ? this._gpuBuffers.get(uvBuffers[4].id) : undefined;
+			if (dist) this._pass.setVertexBuffer(slot, dist);
 		}
 		if (iBuf) this._pass.setIndexBuffer(iBuf, indexFormat);
 	}
@@ -2087,6 +2139,8 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (cu && data.length >= 380) gl.uniform4fv(cu, data.subarray(376, 380));
 		const pr = this._loc(p, 'u_probe');
 		if (pr && data.length >= 416) gl.uniform4fv(pr, data.subarray(380, 416));
+		const vw = this._loc(p, 'u_viewport');
+		if (vw && data.length >= 420) gl.uniform4fv(vw, data.subarray(416, 420));
 	}
 
 	override setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void {
@@ -2168,9 +2222,15 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		f1('u_envMapRotation', data[51] ?? 0);
 		f1('u_reflectivity', data[52] ?? 1);
 		f1('u_refractionRatio', data[53] ?? 0.98);
-		if (data.length > 56) {
+		f1('u_pointSize', data[54] ?? 1);
+		f1('u_rotation', data[55] ?? 0);
+		f1('u_dashSize', data[56] ?? 0);
+		f1('u_gapSize', data[57] ?? 0);
+		f1('u_dashScale', data[58] ?? 1);
+		f1('u_dashOffset', data[59] ?? 0);
+		if (data.length > 60) {
 			const uvt = this._loc(p, 'u_uvTransforms');
-			if (uvt) gl.uniform4fv(uvt, data.subarray(56));
+			if (uvt) gl.uniform4fv(uvt, data.subarray(60));
 		}
 	}
 
@@ -2186,47 +2246,59 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (!gl) return;
 		const vBuf = this._glBuffers.get(vertexBuffer.id);
 		const iBuf = this._glBuffers.get(indexBuffer.id);
+		const desc = this._activePipeline?.descriptor;
+		// Point and segment quads: one point or segment an instance, and every one reads the first instance matrix
+		// (unless their corners are vertices: instanced meshes).
+		const segments = desc?.topology === 'segment-quads';
+		const step = (segments || desc?.topology === 'point-quads') && !desc?.quadCorners ? 1 : 0;
+		const pair = segments ? 2 : 1;
+		const attrib = (loc: number, size: number, stride: number, offset: number): void => {
+			gl.enableVertexAttribArray(loc);
+			gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+			gl.vertexAttribDivisor(loc, step);
+		};
 		if (vBuf) {
 			gl.bindBuffer(gl.ARRAY_BUFFER, vBuf);
-			gl.enableVertexAttribArray(0);
-			gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
-			gl.vertexAttribDivisor(0, 0);
-			gl.enableVertexAttribArray(1);
-			gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
-			gl.vertexAttribDivisor(1, 0);
-			gl.enableVertexAttribArray(2);
-			gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
-			gl.vertexAttribDivisor(2, 0);
+			attrib(0, 3, 32 * pair, 0);
+			attrib(1, 3, 32 * pair, 12);
+			attrib(2, 2, 32 * pair, 24);
+			// A segment's end.
+			if (segments) attrib(11, 3, 64, 32), attrib(12, 2, 64, 56);
 		}
+		if (!segments) for (const loc of [11, 12, 13, 14]) gl.disableVertexAttribArray(loc);
 		const instBuf = instanceBuffer ? this._glBuffers.get(instanceBuffer.id) : this._identityInstanceBuf;
 		if (instBuf) {
 			gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
 			// Always per-instance: the 64-byte identity buffer holds exactly one mat4 for a single
-			// instance, so a per-vertex divisor (0) would read past it for every vertex.
+			// instance, so a per-vertex divisor (0) would read past it for every vertex. Point quads, one
+			// point an instance, all read the first one.
 			for (let col = 0; col < 4; col++) {
 				const loc = 3 + col;
 				gl.enableVertexAttribArray(loc);
 				gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 64, col * 16);
-				gl.vertexAttribDivisor(loc, 1);
+				gl.vertexAttribDivisor(loc, step ? 2 ** 30 : 1);
 			}
 		}
-		const desc = this._activePipeline?.descriptor;
 		for (let k = 1; k < 5; k++) {
 			if (!desc || (desc.shadowPass && !desc.shadowMaterial) || !(uvSetMask(desc) & (1 << k))) continue;
 			const ref = uvBuffers[k - 1];
 			const uBuf = ref ? this._glBuffers.get(ref.id) : undefined;
 			if (uBuf) {
 				gl.bindBuffer(gl.ARRAY_BUFFER, uBuf);
-				gl.enableVertexAttribArray(6 + k);
-				gl.vertexAttribPointer(6 + k, extraSize(k), gl.FLOAT, false, extraSize(k) * 4, 0);
-				gl.vertexAttribDivisor(6 + k, 0);
+				attrib(6 + k, extraSize(k), extraSize(k) * 4 * pair, 0);
+				if (segments && k === 4) attrib(13, 4, 32, 16);
 			} else {
 				// No buffer: UVs read (0, 0) and vertex colors white.
 				gl.disableVertexAttribArray(6 + k);
 				if (k === 4) gl.vertexAttrib4f(10, 1, 1, 1, 1);
 				else gl.vertexAttrib2f(6 + k, 0, 0);
+				if (segments && k === 4) gl.disableVertexAttribArray(13), gl.vertexAttrib4f(13, 1, 1, 1, 1);
 			}
 		}
+		// Segments: both ends' distances along the line (0 without them).
+		const dist = segments && uvBuffers[4] ? this._glBuffers.get(uvBuffers[4].id) : undefined;
+		if (dist) gl.bindBuffer(gl.ARRAY_BUFFER, dist), attrib(14, 2, 8, 0);
+		else if (segments) gl.disableVertexAttribArray(14), gl.vertexAttrib2f(14, 0, 0);
 		if (iBuf) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
 		this._activeIndexType = indexFormat === 'uint32' ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
 	}
@@ -2279,7 +2351,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			gl.uniform1i(rLoc, unit);
 		}
 
-		gl.drawElementsInstanced(gl.TRIANGLES, indexCount, this._activeIndexType, 0, instanceCount);
+		gl.drawElementsInstanced(desc.topology === 'line-list' ? gl.LINES : gl.TRIANGLES, indexCount, this._activeIndexType, 0, instanceCount);
 	}
 
 	override endPass(): void {

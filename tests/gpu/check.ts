@@ -2,9 +2,10 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData } from '../../src/core/index.ts';
 import { WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
 import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
+import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../../src/primitives/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
 import { Renderer, bakeReflectionProbes, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
@@ -1907,6 +1908,182 @@ async function lightChecks(kind: Backend): Promise<void> {
 			Math.abs(vc.morphed[0] - vc.none[1]) < 4 && Math.abs(vc.morphed[2] - vc.none[1]) < 4 && vc.morphed[1] < 10 &&
 			vc.lit[1] > 20 && vc.lit[0] < 0.2 * vc.lit[1] && vc.lit[2] < 0.2 * vc.lit[1],
 		vc,
+	);
+
+	// Lines, points and sprites, seen from above (screen right = +X, screen up = −Z, 512 px over 16.16 units).
+	await render('lines, points and sprites', (s, add, mat, _box, upload) => {
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true }, [0, 10, 0]);
+		const node = (name: string, geometry: GeometryData, m: MaterialData, position: [number, number, number], scale: [number, number, number] = [1, 1, 1]) =>
+			s.add(new SceneNode({ name, position, scale, attachment: { kind: 'mesh', geometry: upload(name, geometry), material: mat(m), castShadow: true, receiveShadow: false } }));
+		// A band of 1-pixel lines 0.02 apart (a pixel is 0.0316 units), so it fills solid.
+		const band: number[] = [];
+		for (let i = 0; i <= 60; i++) band.push(-6, 0, -2.6 + i * 0.02, 6, 0, -2.6 + i * 0.02);
+		node('Lines', lineGeometry(band), unlitMaterial({ baseColor: [0, 0, 1, 1] }), [0, 0, 0]);
+		// A strip with vertex colors, red to green, as a band too.
+		const strip: number[] = [];
+		const colors: number[] = [];
+		for (let i = 0; i <= 40; i++) {
+			const z = 5 + i * 0.02;
+			strip.push(-6, 0, z, 6, 0, z);
+			colors.push(1, 0, 0, 0, 1, 0);
+		}
+		node('Gradient', lineGeometry(strip, 'segments', { colors }), { ...unlitMaterial(), vertexColors: true }, [0, 0, 0]);
+		// 40 pixels wide whatever their distance, and 3 × 256 ÷ 14 = 54.9 pixels shrinking with distance.
+		node('Fixed', pointsGeometry([0, 0, 0]), pointsMaterial({ baseColor: [1, 0, 0, 1], pointSize: 40, sizeAttenuation: false }), [-5, 0, -5]);
+		node('Attenuated', pointsGeometry([0, 0, 0]), pointsMaterial({ baseColor: [0, 1, 0, 1], pointSize: 3 }), [-1, 0, -5]);
+		// A 3 × 1.5 sprite, and a 3 × 0.6 one turned 90° (so 0.6 wide, 3 tall on screen).
+		node('Sprite', spriteGeometry(), spriteMaterial({ baseColor: [1, 1, 0, 1] }), [4, 0, 2.5], [3, 1.5, 1]);
+		node('Turned', spriteGeometry(), spriteMaterial({ baseColor: [1, 0, 1, 1], rotation: Math.PI / 2 }), [4, 0, -4.5], [3, 0.6, 1]);
+	});
+	const prim = {
+		band: rgbAt(0, -2), above: rgbAt(0, -2.9), below: rgbAt(0, -1.1),
+		red: rgbAt(-5.98, 5.4), green: rgbAt(5.98, 5.4),
+		fixed: rgbAt(-5 + 0.5, -5), fixedOut: rgbAt(-5 + 0.8, -5),
+		atten: rgbAt(-1 + 0.75, -5), attenOut: rgbAt(-1 + 1.0, -5),
+		sprite: rgbAt(5.3, 3.1), spriteOut: rgbAt(5.8, 2.5), spriteTop: rgbAt(4, 3.4),
+		turned: rgbAt(4, -4.5 + 1.3), turnedOut: rgbAt(4.5, -4.5),
+		shadowDraws: lastStats?.shadowDrawCalls ?? -1,
+	};
+	const isRGB = (c: [number, number, number], r: boolean, g: boolean, b: boolean): boolean => [r, g, b].every((on, k) => (on ? c[k]! > 200 : c[k]! < 40));
+	expect(
+		'lines draw 1 pixel wide (a band of them fills), with vertex colors along them',
+		isRGB(prim.band, false, false, true) && !isRGB(prim.above, false, false, true) && !isRGB(prim.below, false, false, true) &&
+			prim.red[0] > 200 && prim.red[1] < 30 && prim.green[1] > 200 && prim.green[0] < 30,
+		prim,
+	);
+	expect(
+		'points are camera-facing squares: pointSize pixels wide, or shrinking with distance (size × height ÷ 2 ÷ depth)',
+		isRGB(prim.fixed, true, false, false) && !isRGB(prim.fixedOut, true, false, false) && isRGB(prim.atten, false, true, false) && !isRGB(prim.attenOut, false, true, false),
+		prim,
+	);
+	expect(
+		'sprites face the camera, sized by the mesh scale and turned by rotation; lines and points cast shadows, sprites don\'t',
+		isRGB(prim.sprite, true, true, false) && !isRGB(prim.spriteOut, true, true, false) && !isRGB(prim.spriteTop, true, true, false) &&
+			isRGB(prim.turned, true, false, true) && !isRGB(prim.turnedOut, true, false, true) && prim.shadowDraws === 4,
+		prim,
+	);
+
+	// Wide lines, and the shadows of lines and points, 2 units above a lit floor. Seen from 14 up, things 2 up show
+	// 14/12 as far out; a pixel is 0.0316 floor units, and 1 / 443.4 world units a unit of depth (256 ÷ tan 30°). The
+	// sun at (6, 10, 0) moves each shadow 1.2 in −x, and widens it across x by 1 / cos(31°) = 1.166.
+	const wideScene = (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn): void => {
+		floor(s, mat, box);
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true }, [6, 10, 0]);
+		const node = (name: string, geometry: GeometryData, m: MaterialData, position: [number, number, number]) =>
+			s.add(new SceneNode({ name, position, attachment: { kind: 'mesh', geometry: upload(name, geometry), material: mat(m), castShadow: true, receiveShadow: false } }));
+		// 16 pixels wide (0.505 floor units on screen), z from −5 to −2 at x = −4: its shadow is 16 × 12 ÷ 443.4 = 0.433 wide.
+		node('Pixels', lineGeometry([0, 0, -5, 0, 0, -2]), lineMaterial({ baseColor: [1, 0, 0, 1], lineWidth: 16 }), [-4, 2, 0]);
+		// 0.8 world units wide at x = 1.
+		node('World', lineGeometry([0, 0, -5, 0, 0, -2]), lineMaterial({ baseColor: [0, 1, 0, 1], lineWidth: 0.8, worldUnits: true }), [1, 2, 0]);
+		// 12 pixels wide, red at its start and blue at its end.
+		node('Colors', lineGeometry([-5, 0, 6, 1, 0, 6], 'segments', { colors: [1, 0, 0, 0, 0, 1] }), lineMaterial({ lineWidth: 12, vertexColors: true }), [0, 2, 0]);
+		// 30 pixels wide (a 0.812 shadow), and 3 shrinking with distance (3 · tan 30° = 1.732 wide anywhere).
+		node('Fixed', pointsGeometry([0, 0, 0]), pointsMaterial({ baseColor: [1, 0, 1, 1], pointSize: 30, sizeAttenuation: false }), [4, 2, -4]);
+		node('Attenuated', pointsGeometry([0, 0, 0]), pointsMaterial({ baseColor: [0, 1, 1, 1], pointSize: 3 }), [4, 2, 2]);
+	};
+	const k = 14 / 12;
+	const wideProbe = () => ({
+		pixels: rgbAt(-4 * k + 0.2, -3.5 * k), pixelsOut: rgbAt(-4 * k + 0.32, -3.5 * k),
+		cap: rgbAt(-4 * k, -2 * k + 0.2), capCorner: rgbAt(-4 * k + 0.2, -2 * k + 0.2), past: rgbAt(-4 * k, -2 * k + 0.32),
+		world: rgbAt(1 * k + 0.4, -3.5 * k), worldOut: rgbAt(1 * k + 0.56, -3.5 * k),
+		red: rgbAt(-5 * k + 0.1, 6 * k), mid: rgbAt(-2 * k, 6 * k), blue: rgbAt(1 * k - 0.1, 6 * k),
+		pixelsShadow: at(-5.2, -3.5), worldShadow: at(-0.2, -3.5), lit: at(-2.6, -3.5), beside: at(-1.4, -3.5),
+		fixedShadow: at(2.8, -4), fixedBeside: at(2.8, -4.75), attenShadow: at(2.8, 2), attenBeside: at(2.8, 3.25),
+	});
+	const wideChecks = (label: string, w: ReturnType<typeof wideProbe>): void => {
+		expect(
+			`${label}: lines draw lineWidth pixels or world units wide, with round ends and vertex colors along them`,
+			isRGB(w.pixels, true, false, false) && !isRGB(w.pixelsOut, true, false, false) && isRGB(w.cap, true, false, false) &&
+				!isRGB(w.capCorner, true, false, false) && !isRGB(w.past, true, false, false) &&
+				isRGB(w.world, false, true, false) && !isRGB(w.worldOut, false, true, false) &&
+				w.red[0] > 200 && w.red[2] < 70 && w.blue[2] > 200 && w.blue[0] < 70 && w.mid[0] > 150 && w.mid[2] > 150,
+			w,
+		);
+		// In full shadow this floor keeps its ambient light: 120 of the lit 209.
+		expect(
+			`${label}: lines and points cast shadows as wide as they are drawn`,
+			w.lit > 60 && w.beside > 0.95 * w.lit && w.pixelsShadow < 0.65 * w.lit && w.worldShadow < 0.65 * w.lit &&
+				w.fixedShadow < 0.65 * w.lit && w.fixedBeside > 0.95 * w.lit && w.attenShadow < 0.65 * w.lit && w.attenBeside > 0.95 * w.lit,
+			w,
+		);
+	};
+	await render('wide lines and the shadows of lines and points', wideScene);
+	wideChecks('pcf-soft', wideProbe());
+	await render('wide lines and the shadows of lines and points, VSM', wideScene, 'vsm');
+	wideChecks('vsm', wideProbe());
+
+	// Dashes, instances and morph targets. A 10-pixel line dashed 1 on, 1 off along x from −3 (at z = −5), casting
+	// dashed shadows 1.2 toward −x; points and a wide line, each drawn at three instances (x = −4, 0, 4); and a wide
+	// line from x = −5 to −3 that its morph target moves from z = −2 to z = 0 (deformed on the CPU, whatever
+	// meshDeformation says, as its segments are rebuilt from the deformed vertices).
+	const moreScene = (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn): void => {
+		floor(s, mat, box);
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true }, [6, 10, 0]);
+		const node = (name: string, geometry: GeometryData, m: MaterialData, position: [number, number, number], extra: Partial<MeshAttachment> = {}) =>
+			s.add(new SceneNode({ name, position, attachment: { kind: 'mesh', geometry: upload(name, geometry), material: mat(m), castShadow: true, receiveShadow: false, ...extra } }));
+		node('Dashed', lineGeometry([-3, 0, 0, 5, 0, 0]), lineMaterial({ baseColor: [1, 0, 0, 1], lineWidth: 10, dashSize: 1, gapSize: 1 }), [0, 2, -5]);
+		const instances = new Float32Array(48);
+		for (let i = 0; i < 3; i++) instances.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, (i - 1) * 4, 0, 0, 1], i * 16);
+		node('Points', pointsGeometry([0, 0, 0]), pointsMaterial({ baseColor: [1, 0, 1, 1], pointSize: 20, sizeAttenuation: false }), [0, 2, 2], { instances, castShadow: false });
+		node('Segments', lineGeometry([0, 0, 0, 0, 0, 1.5]), lineMaterial({ baseColor: [0, 1, 1, 1], lineWidth: 10 }), [0, 2, 4], { instances, castShadow: false });
+		const morph: GeometryData = { ...lineGeometry([-1, 0, 0, 1, 0, 0]), morphTargets: [{ positions: new Float32Array([0, 0, 2, 0, 0, 2]) }] };
+		node('Morph', morph, lineMaterial({ baseColor: [0, 1, 0, 1], lineWidth: 10 }), [-4, 2, -2], { morphWeights: new Float32Array([1]), castShadow: false });
+		// A morphed triangle, which the GPU deformer takes once its pipeline is built (WebGPU builds it asynchronously).
+		const tri: GeometryData = {
+			positions: new Float32Array([0, 0, 0, 0.5, 0, 0, 0, 0, 0.5]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array(6),
+			indices: new Uint16Array([0, 2, 1]), bounds: { min: [0, 0, 0], max: [0.5, 0, 0.5] }, morphTargets: [{ positions: new Float32Array([0, 0, 0.2, 0, 0, 0.2, 0, 0, 0.2]) }],
+		};
+		node('Tri', tri, unlitMaterial({ baseColor: [1, 1, 0, 1] }), [6.5, 0.5, 6.5], { morphWeights: new Float32Array([1]), castShadow: false });
+	};
+	// Rendered until the GPU deforms a mesh, so the wide line meets a ready GPU deformer and must still go to the CPU.
+	await render('dashed, instanced and morphed wide lines', moreScene, undefined, { more: (frame) => untilGpuDeforms(frame) });
+	const moreStats = lastStats!;
+	expect(
+		'wide lines deform on the GPU, as other meshes do',
+		moreStats.gpuDeformedMeshes === 2 && moreStats.cpuDeformedMeshes === 0,
+		{ gpu: moreStats.gpuDeformedMeshes, cpu: moreStats.cpuDeformedMeshes },
+	);
+	const more = {
+		dash: rgbAt(-2.5 * k, -5 * k), gap: rgbAt(-1.5 * k, -5 * k), dash2: rgbAt(-0.5 * k, -5 * k), gap2: rgbAt(0.5 * k, -5 * k), dash4: rgbAt(3.5 * k, -5 * k), past: rgbAt(5.5 * k, -5 * k),
+		dashShadow: at(-1.7, -5), gapShadow: at(-2.7, -5), dashShadow2: at(0.3, -5), lit: at(-4.7, -3), beside: at(-1.7, -3.5),
+		points: [-4, 0, 4].map((x) => rgbAt(x * k, 2 * k)), between: rgbAt(2 * k, 2 * k),
+		segments: [-4, 0, 4].map((x) => rgbAt(x * k, 4.75 * k)), segBetween: rgbAt(-2 * k, 4.75 * k),
+		morphed: rgbAt(-4 * k, 0), rest: rgbAt(-4 * k, -2 * k),
+	};
+	expect(
+		'dashed lines: dashSize on, gapSize off along the line, and their shadows dashed too',
+		isRGB(more.dash, true, false, false) && !isRGB(more.gap, true, false, false) && isRGB(more.dash2, true, false, false) && !isRGB(more.gap2, true, false, false) &&
+			isRGB(more.dash4, true, false, false) && !isRGB(more.past, true, false, false) &&
+			more.lit > 60 && more.dashShadow < 0.65 * more.lit && more.dashShadow2 < 0.65 * more.lit && more.gapShadow > 0.95 * more.lit && more.beside > 0.95 * more.lit,
+		more,
+	);
+	expect(
+		'instanced points and wide lines draw every instance',
+		more.points.every((c) => isRGB(c, true, false, true)) && !isRGB(more.between, true, false, true) && more.segments.every((c) => isRGB(c, false, true, true)) && !isRGB(more.segBetween, false, true, true),
+		more,
+	);
+	expect('wide lines follow their morph targets', isRGB(more.morphed, false, true, false) && !isRGB(more.rest, false, true, false), more);
+
+	// Dashes under perspective: a line rising from (−6, 0.2, 0) to (1, 10, 0) toward the camera (14 up), so its far
+	// end is drawn 3.5× as large as its near end, dashed in 8 equal lengths. Each dash and gap is probed where its
+	// middle projects (x · 14 ÷ (14 − y) on screen): even in world units along the line, not on screen. Spaced on
+	// screen, the last gap would draw where the line's third dash falls.
+	const riseA = [-6, 0.2], riseB = [1, 10];
+	const riseLength = Math.hypot(riseB[0]! - riseA[0]!, riseB[1]! - riseA[1]!);
+	await render('dashes under perspective', (s, _add, mat, box, upload) => {
+		floor(s, mat, box);
+		const geometry = lineGeometry([riseA[0]!, riseA[1]!, 0, riseB[0]!, riseB[1]!, 0]);
+		s.add(new SceneNode({ name: 'Rise', attachment: { kind: 'mesh', geometry: upload('Rise', geometry), material: mat(lineMaterial({ baseColor: [1, 0, 0, 1], lineWidth: 8, dashSize: riseLength / 8, gapSize: riseLength / 8 })), castShadow: false, receiveShadow: false } }));
+	});
+	const riseAt = (t: number): [number, number, number] => {
+		const x = riseA[0]! + (riseB[0]! - riseA[0]!) * t, y = riseA[1]! + (riseB[1]! - riseA[1]!) * t;
+		return rgbAt((x * 14) / (14 - y), 0);
+	};
+	const rise = { dashes: [0, 1, 2, 3].map((k) => riseAt((2 * k + 0.5) / 8)), gaps: [0, 1, 2, 3].map((k) => riseAt((2 * k + 1.5) / 8)) };
+	expect(
+		'dashes are even along the line under perspective, not on screen',
+		rise.dashes.every((c) => isRGB(c, true, false, false)) && rise.gaps.every((c) => c[0] < 40), // the unlit floor shows through
+		rise,
 	);
 
 	// scene.background. A color is the clear color, gamma-encoded like the shaders' output: linear 0.5 → 186.

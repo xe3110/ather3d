@@ -30,6 +30,7 @@ import {
 import { createExtraMaps } from '../shading/extra-maps.ts';
 import { imports } from './imported.ts';
 import { registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, type Renderer } from '../renderer/index.ts';
+import { lineIndices, spriteGeometry, usePrimitives, useWideLines } from '../primitives/index.ts';
 
 /** Three.js material `type` → matching ather3d shading model. Anything else imports as PBR. */
 const THREE_SHADING: Readonly<Record<string, ShadingModelDef>> = {
@@ -39,6 +40,10 @@ const THREE_SHADING: Readonly<Record<string, ShadingModelDef>> = {
 	MeshToonMaterial: toonShading,
 	MeshMatcapMaterial: matcapShading,
 	MeshPhysicalMaterial: physicalShading,
+	LineBasicMaterial: unlitShading,
+	LineDashedMaterial: unlitShading,
+	PointsMaterial: unlitShading,
+	SpriteMaterial: unlitShading,
 };
 
 /** Structural duck-typed interfaces for zero-dependency Three.js interop. */
@@ -49,6 +54,9 @@ export interface ThreeAttributeLike {
 	readonly normalized?: boolean;
 	/** A morph attribute's name (the glTF loader and Blender set it): the target's name. */
 	readonly name?: string;
+	/** An `InterleavedBufferAttribute`'s buffer, read from `offset` every `stride` floats. */
+	readonly data?: { readonly array: ArrayLike<number>; readonly stride: number };
+	readonly offset?: number;
 }
 
 export interface ThreeGeometryLike {
@@ -66,6 +74,16 @@ export interface ThreeGeometryLike {
 		readonly skinWeight?: ThreeAttributeLike;
 		/** Vertex colors, RGB or RGBA (linear), which materials with `vertexColors` multiply in. */
 		readonly color?: ThreeAttributeLike;
+		/** `LineSegmentsGeometry` (wide lines, `Line2` and `LineSegments2`): each segment's start and end, and their colors. */
+		readonly instanceStart?: ThreeAttributeLike;
+		readonly instanceEnd?: ThreeAttributeLike;
+		readonly instanceColorStart?: ThreeAttributeLike;
+		readonly instanceColorEnd?: ThreeAttributeLike;
+		/** Lines: each vertex's distance along the line, from `computeLineDistances()`, which dashes are laid out by. */
+		readonly lineDistance?: ThreeAttributeLike;
+		/** `LineSegmentsGeometry`: each segment's start and end distances (`computeLineDistances()`). */
+		readonly instanceDistanceStart?: ThreeAttributeLike;
+		readonly instanceDistanceEnd?: ThreeAttributeLike;
 	};
 	readonly index?: ThreeAttributeLike | null;
 	/** Morph targets (blend shapes): per target, its positions, normals and vertex colors. */
@@ -217,6 +235,28 @@ export interface ThreeTextureLike {
 
 export interface ThreeMaterialLike {
 	readonly type?: string;
+	/** `PointsMaterial`: the points' width in pixels. */
+	readonly size?: number;
+	/** `LineBasicMaterial` and `LineMaterial`: the lines' width (which Three.js draws only with `LineMaterial`). */
+	readonly linewidth?: number;
+	/** `LineMaterial`: `linewidth` is in world units. */
+	readonly worldUnits?: boolean;
+	/** `LineMaterial` (a `ShaderMaterial`, so its `type` doesn't say). */
+	readonly isLineMaterial?: boolean;
+	/** `LineMaterial`: dashed (`LineDashedMaterial` always is). */
+	readonly dashed?: boolean;
+	/** `LineDashedMaterial` and dashed `LineMaterial`s: dash and gap lengths. */
+	readonly dashSize?: number;
+	readonly gapSize?: number;
+	/** `LineDashedMaterial`: scales the line's distances (as `LineMaterial.dashScale` does). */
+	readonly scale?: number;
+	readonly dashScale?: number;
+	/** `LineMaterial`: how far into the pattern its lines start. */
+	readonly dashOffset?: number;
+	/** `PointsMaterial` and `SpriteMaterial`: whether they shrink with distance. */
+	readonly sizeAttenuation?: boolean;
+	/** `SpriteMaterial`: its rotation in radians. */
+	readonly rotation?: number;
 	readonly depthTest?: boolean;
 	readonly depthWrite?: boolean;
 	readonly color?: { readonly r: number; readonly g: number; readonly b: number };
@@ -359,6 +399,8 @@ export interface ThreeObject3DLike {
 	readonly bottom?: number;
 	/** Animation clips (Three.js `Object3D.animations`, where loaders and apps keep them); see `importThreeAnimations()`. */
 	readonly animations?: readonly ThreeAnimationClipLike[];
+	/** A `Sprite`'s anchor, in UV units (default `(0.5, 0.5)`). */
+	readonly center?: { readonly x: number; readonly y: number };
 }
 
 /** A Three.js `KeyframeTrack`, or its JSON. */
@@ -571,6 +613,7 @@ export function importThreeGeometry(src: ThreeGeometryLike): GeometryData {
 		...(colors ? { colors } : {}),
 		...(joints && weights ? { joints, weights } : {}),
 		...(morphTargets.length > 0 ? { morphTargets } : {}),
+		...(a.lineDistance ? { lineDistances: attributeValues(a.lineDistance) } : {}),
 		indices,
 		bounds: computeAABBFromPositions(positions),
 	};
@@ -687,7 +730,7 @@ function threeUVMatrix(tex: ThreeTextureLike, h: ResourceHandle<TextureData>): U
 }
 
 /** While importThreeScene imports a material: told of each texture slot, so texture tracks can redo its transform. */
-let textureSink: ((tex: ThreeTextureLike, slot: MaterialTextureSlot, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1) => void) | null = null;
+let textureSink: ((tex: ThreeTextureLike, slot: MaterialTextureSlot, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1, flipV: boolean) => void) | null = null;
 
 /** The values Three.js builds a texture's UV transform from, which texture tracks animate. */
 export interface ThreeTextureState {
@@ -697,10 +740,12 @@ export interface ThreeTextureState {
 	rotation: number;
 }
 
-function threeTextureTransform(tex: ThreeTextureLike, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1 = 0): TextureTransform | undefined {
+function threeTextureTransform(tex: ThreeTextureLike, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1 = 0, flipV = false): TextureTransform | undefined {
 	const c = tex.channel;
 	const ch = c === 0 || c === 1 || c === 2 || c === 3 ? c : defaultChannel;
-	const m = threeUVMatrix(tex, h);
+	let m = threeUVMatrix(tex, h);
+	// Points: Three.js reads their maps at (x, 1 − y) of the point, ather3d at (x, y), y down from the top.
+	if (flipV) m = [m[0], m[1], -m[2], -m[3], m[2] + m[4], m[3] + m[5]];
 	const [a, b, cc, d, tx, ty] = m;
 	const identity = a === 1 && b === 0 && cc === 0 && d === 1 && tx === 0 && ty === 0;
 	if (identity && ch === 0) return undefined;
@@ -722,12 +767,24 @@ export function importThreeMaterial(
 	src: ThreeMaterialLike | undefined,
 	options?: Pick<ImportThreeOptions, 'resolveTexture'>,
 ): MaterialData {
-	const def = THREE_SHADING[src?.type ?? ''];
+	const def = THREE_SHADING[src?.isLineMaterial ? 'LineBasicMaterial' : src?.type ?? ''];
 	if (def) useShadingModel(def);
 	// Installed at once (not loaded on demand): imported scenes draw their bump, light and environment maps from the first frame.
 	registerExtraMaps(createExtraMaps);
 	const shading: ShadingModel = def?.name ?? 'pbr';
 	const resolve = options?.resolveTexture;
+	const points = src?.type === 'PointsMaterial';
+	// Lines are as wide as `linewidth` says, also from a LineBasicMaterial (which Three.js draws 1 pixel wide on most platforms).
+	const line = src?.isLineMaterial === true || src?.type === 'LineBasicMaterial' || src?.type === 'LineDashedMaterial';
+	const lineWidth = line ? src.linewidth ?? 1 : 1;
+	const worldUnits = !!src?.isLineMaterial && src.worldUnits === true;
+	// Three.js's defaults: LineDashedMaterial's dashes 3 long, LineMaterial's 1.
+	const dashed = src?.type === 'LineDashedMaterial' || (!!src?.isLineMaterial && src.dashed === true);
+	const dash = dashed
+		? { dashSize: src.dashSize ?? (src.isLineMaterial ? 1 : 3), gapSize: src.gapSize ?? 1, dashScale: (src.isLineMaterial ? src.dashScale : src.scale) ?? 1, dashOffset: src.dashOffset ?? 0 }
+		: {};
+	if (points || src?.type === 'SpriteMaterial') usePrimitives();
+	if (lineWidth !== 1 || worldUnits || dashed) useWideLines();
 	const transforms: Partial<Record<MaterialTextureSlot, TextureTransform>> = {};
 	const mapSlot = (
 		tex: ThreeTextureLike | null | undefined,
@@ -738,9 +795,9 @@ export function importThreeMaterial(
 		if (!tex || !resolve) return undefined;
 		const h = resolve(tex, srgb);
 		if (!h) return undefined;
-		const xf = threeTextureTransform(tex, h, defaultChannel);
+		const xf = threeTextureTransform(tex, h, defaultChannel, points);
 		if (xf) transforms[slot] = xf;
-		textureSink?.(tex, slot, h, defaultChannel);
+		textureSink?.(tex, slot, h, defaultChannel, points);
 		return h;
 	};
 
@@ -808,6 +865,12 @@ export function importThreeMaterial(
 		...(src?.depthWrite === false ? { depthWrite: false } : {}),
 		...(src?.visible === false ? { visible: false } : {}),
 		...(src?.vertexColors ? { vertexColors: true } : {}),
+		...(points ? { pointSize: src.size ?? 1 } : {}),
+		...(lineWidth !== 1 ? { lineWidth } : {}),
+		...(worldUnits ? { worldUnits } : {}),
+		...dash,
+		...(src?.sizeAttenuation === false ? { sizeAttenuation: false } : {}),
+		...(src?.rotation ? { rotation: src.rotation } : {}),
 		...(src?.emissive
 			? { emissiveFactor: [src.emissive.r * emScale, src.emissive.g * emScale, src.emissive.b * emScale] as [number, number, number] }
 			: {}),
@@ -909,16 +972,107 @@ function withSkin(obj: ThreeObject3DLike, mesh: MeshAttachment, nodes: ReadonlyM
 
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
+type PrimitiveKind = 'segments' | 'strip' | 'loop' | 'points' | 'sprite' | 'wide';
+/** How a Three.js object type draws its geometry, past a mesh's triangles. */
+function primitiveKind(type: string | undefined): PrimitiveKind | undefined {
+	switch (type) {
+		// The wide-line addon's objects: their LineSegmentsGeometry lists segments as instances.
+		case 'Line2':
+		case 'LineSegments2':
+		case 'Wireframe': return 'wide';
+		case 'LineSegments': return 'segments';
+		case 'Line': return 'strip';
+		case 'LineLoop': return 'loop';
+		case 'Points': return 'points';
+		case 'Sprite': return 'sprite';
+		default: return undefined;
+	}
+}
+
+/**
+ * An imported geometry as a `Line`, `LineLoop`, `LineSegments` or `Points` draws it: its index list (or vertices
+ * in order) joined into segments as Three.js joins them, or, for points, every vertex once in order (an indexed
+ * one's attributes gathered into that order, keeping colors but not its skin or morph targets).
+ */
+function asPrimitive(g: GeometryData, kind: Exclude<PrimitiveKind, 'sprite' | 'wide'>): GeometryData {
+	const list = g.indices;
+	if (kind === 'points') {
+		if (list.every((v, i) => v === i) && list.length === g.positions.length / 3) return { ...g, topology: 'points' };
+		const pick = (a: Float32Array | undefined, n: number): Float32Array | undefined => {
+			if (!a) return undefined;
+			const out = new Float32Array(list.length * n);
+			for (let i = 0; i < list.length; i++) out.set(a.subarray(list[i]! * n, list[i]! * n + n), i * n);
+			return out;
+		};
+		const positions = pick(g.positions, 3)!;
+		const indices = list.length > 65535 ? new Uint32Array(list.length) : new Uint16Array(list.length);
+		for (let i = 0; i < indices.length; i++) indices[i] = i;
+		const uvs = pick(g.uvs, 2), colors = pick(g.colors, 4);
+		return { positions, normals: pick(g.normals, 3)!, ...(uvs ? { uvs } : {}), ...(colors ? { colors } : {}), indices, topology: 'points', bounds: computeAABBFromPositions(positions) };
+	}
+	const pairs = lineIndices(list.length, kind);
+	const indices = g.positions.length / 3 > 65535 ? new Uint32Array(pairs.length) : new Uint16Array(pairs.length);
+	for (let i = 0; i < pairs.length; i++) indices[i] = list[pairs[i]!]!;
+	return { ...g, indices, topology: 'lines' };
+}
+
+/** Float32 values of an attribute, interleaved or not: `itemSize` a vertex. */
+function attributeValues(a: ThreeAttributeLike): Float32Array {
+	const n = a.itemSize;
+	if (!a.data) return Float32Array.from(a.array as ArrayLike<number>);
+	const { array, stride } = a.data;
+	const count = Math.floor(array.length / stride);
+	const out = new Float32Array(count * n);
+	for (let i = 0; i < count; i++) for (let j = 0; j < n; j++) out[i * n + j] = array[i * stride + (a.offset ?? 0) + j]!;
+	return out;
+}
+
+/**
+ * A `Line2`, `LineSegments2` or `Wireframe`'s geometry (`LineSegmentsGeometry`): each instance a segment from
+ * `instanceStart` to `instanceEnd`, with `instanceColorStart` and `instanceColorEnd` (RGB) as its colors.
+ */
+function threeWideLines(src: ThreeGeometryLike): GeometryData {
+	const a = src.attributes;
+	if (!a.instanceStart || !a.instanceEnd) throw new Error('ather3d/interop-three: a Line2 geometry needs instanceStart and instanceEnd');
+	const start = attributeValues(a.instanceStart), end = attributeValues(a.instanceEnd);
+	const count = Math.min(start.length, end.length) / 3;
+	const positions = new Float32Array(count * 6);
+	for (let i = 0; i < count; i++) positions.set(start.subarray(i * 3, i * 3 + 3), i * 6), positions.set(end.subarray(i * 3, i * 3 + 3), i * 6 + 3);
+	const colorStart = a.instanceColorStart && attributeValues(a.instanceColorStart);
+	const colorEnd = a.instanceColorEnd && attributeValues(a.instanceColorEnd);
+	let colors: Float32Array | undefined;
+	if (colorStart && colorEnd) {
+		colors = new Float32Array(count * 8).fill(1);
+		for (let i = 0; i < count; i++) for (let j = 0; j < 3; j++) (colors[i * 8 + j] = colorStart[i * 3 + j]!), (colors[i * 8 + 4 + j] = colorEnd[i * 3 + j]!);
+	}
+	const distStart = a.instanceDistanceStart && attributeValues(a.instanceDistanceStart);
+	const distEnd = a.instanceDistanceEnd && attributeValues(a.instanceDistanceEnd);
+	let lineDistances: Float32Array | undefined;
+	if (distStart && distEnd) {
+		lineDistances = new Float32Array(count * 2);
+		for (let i = 0; i < count; i++) (lineDistances[i * 2] = distStart[i]!), (lineDistances[i * 2 + 1] = distEnd[i]!);
+	}
+	const indices = count * 2 > 65535 ? new Uint32Array(count * 2) : new Uint16Array(count * 2);
+	for (let i = 0; i < indices.length; i++) indices[i] = i;
+	return { positions, normals: new Float32Array(positions.length), indices, ...(colors ? { colors } : {}), ...(lineDistances ? { lineDistances } : {}), topology: 'lines', bounds: computeAABBFromPositions(positions) };
+}
+
+/** A `Sprite`'s quad, anchored at its `center`, with Three.js's UVs (`v = 1` at the top), which its flipped maps expect. */
+function threeSprite(obj: ThreeObject3DLike): GeometryData {
+	const g = spriteGeometry([obj.center?.x ?? 0.5, obj.center?.y ?? 0.5]);
+	return { ...g, uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]) };
+}
+
 /** Recursively imports a duck-typed Three.js scene graph into an `ather3d` `SceneGraph`. */
 export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, options: ImportThreeOptions = {}): SceneNode {
-	const geomCache = new WeakMap<ThreeGeometryLike, ReturnType<typeof target.registry.create<GeometryData>>>();
+	const geomCache = new WeakMap<ThreeGeometryLike, Map<string, ReturnType<typeof target.registry.create<GeometryData>>>>();
 	const matCache = new WeakMap<ThreeMaterialLike, ReturnType<typeof target.registry.create<MaterialData>>>();
 	const texSrgbCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
 	const texLinearCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
 	const builderHandles: Array<{ release(): void }> = [];
 	const nodes = new Map<ThreeObject3DLike, SceneNode>();
 	const materials = new Map<ThreeMaterialLike, ResourceHandle<MaterialData>>();
-	const textureUses = new Map<ThreeTextureLike, Array<{ data: MaterialData; slot: MaterialTextureSlot; h: ResourceHandle<TextureData>; channel: 0 | 1 }>>();
+	const textureUses = new Map<ThreeTextureLike, Array<{ data: MaterialData; slot: MaterialTextureSlot; h: ResourceHandle<TextureData>; channel: 0 | 1; flipV: boolean }>>();
 	// Skinned meshes get their attachment once every bone has a node.
 	const skinned: Array<{ obj: ThreeObject3DLike; node: SceneNode; mesh: MeshAttachment }> = [];
 
@@ -978,9 +1132,14 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 		if (light) node.attach(light);
 		else if (obj.type === 'PerspectiveCamera' || obj.type === 'OrthographicCamera') node.attach(importThreeCamera(obj));
 		else if (obj.geometry) {
-			let gHandle = geomCache.get(obj.geometry);
+			const kind = primitiveKind(obj.type);
+			const cacheKey = kind === 'sprite' ? `sprite:${obj.center?.x ?? 0.5},${obj.center?.y ?? 0.5}` : kind ?? 'mesh';
+			let byKind = geomCache.get(obj.geometry);
+			if (!byKind) geomCache.set(obj.geometry, (byKind = new Map()));
+			let gHandle = byKind.get(cacheKey);
 			if (!gHandle) {
-				const data = importThreeGeometry(obj.geometry);
+				const data =
+					kind === 'sprite' ? threeSprite(obj) : kind === 'wide' ? threeWideLines(obj.geometry) : kind ? asPrimitive(importThreeGeometry(obj.geometry), kind) : importThreeGeometry(obj.geometry);
 				if (options.renderer) {
 					gHandle = uploadGeometry(target, options.renderer, `three:geom:${obj.name ?? ''}`, data);
 				} else {
@@ -989,13 +1148,13 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 					for (const t of data.morphTargets ?? []) bytes += (t.positions?.byteLength ?? 0) + (t.normals?.byteLength ?? 0);
 					gHandle = target.registry.create(`three:geom:${obj.name ?? ''}`, data, bytes, () => {});
 				}
-				geomCache.set(obj.geometry, gHandle);
+				byKind.set(cacheKey, gHandle);
 				builderHandles.push(gHandle);
 			}
 			const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
 			let mHandle = rawMat ? matCache.get(rawMat) : undefined;
 			if (!mHandle) {
-				const slots: Array<[ThreeTextureLike, MaterialTextureSlot, ResourceHandle<TextureData>, 0 | 1]> = [];
+				const slots: Array<[ThreeTextureLike, MaterialTextureSlot, ResourceHandle<TextureData>, 0 | 1, boolean]> = [];
 				textureSink = (...use) => void slots.push(use);
 				let mData: MaterialData;
 				try {
@@ -1003,10 +1162,10 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 				} finally {
 					textureSink = null;
 				}
-				for (const [tex, slot, h, channel] of slots) {
+				for (const [tex, slot, h, channel, flipV] of slots) {
 					let uses = textureUses.get(tex);
 					if (!uses) textureUses.set(tex, (uses = []));
-					uses.push({ data: mData, slot, h, channel });
+					uses.push({ data: mData, slot, h, channel, flipV });
 				}
 				mHandle = registerMaterial(target, `three:mat:${obj.name ?? ''}`, mData);
 				if (rawMat) matCache.set(rawMat, mHandle);
@@ -1039,8 +1198,8 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 		// The animated values win, even on a texture with matrixAutoUpdate: false, whose fixed matrix Three.js keeps
 		// (so that there, animating its offset silently does nothing).
 		const moved: ThreeTextureLike = { ...tex, matrixAutoUpdate: true, offset: { x: st.offset[0], y: st.offset[1] }, repeat: { x: st.repeat[0], y: st.repeat[1] }, center: { x: st.center[0], y: st.center[1] }, rotation: st.rotation };
-		for (const { data, slot, h, channel } of textureUses.get(tex) ?? []) {
-			const xf = threeTextureTransform(moved, h, channel);
+		for (const { data, slot, h, channel, flipV } of textureUses.get(tex) ?? []) {
+			const xf = threeTextureTransform(moved, h, channel, flipV);
 			const all = { ...data.textureTransforms };
 			if (xf) all[slot] = xf;
 			else delete all[slot];

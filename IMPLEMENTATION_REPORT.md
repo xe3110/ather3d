@@ -83,8 +83,8 @@ All figures were re-measured on 2026-12-26: `ather3d`'s with `npm run audit:benc
 
 | Benchmark | Three.js `r188` | `ather3d` | Factor |
 | --- | ---: | ---: | --- |
-| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`72.85 KB`** | **7.2× / 11.0× smaller** |
-| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`23.92 KB`** | **5.3× / 9.0× smaller** |
+| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`76.01 KB`** | **6.9× / 10.5× smaller** |
+| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`25.15 KB`** | **5.0× / 8.6× smaller** |
 | Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`21.39 KB`** | **4.8× / 8.1× smaller** |
 | 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.1–1.6) | **`~0.9 µs`** (0.8–1.0) | **1.2–2.1× faster**, 0 nearest-hit mismatches |
 | BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~58 ms` (57–61) | **`~44 ms`** (43–44) | **~1.3× faster** |

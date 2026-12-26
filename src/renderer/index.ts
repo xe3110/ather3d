@@ -50,6 +50,7 @@ import {
 	MATERIAL_UNIFORM_FLOATS,
 	materialTextureKey,
 	packModelUniforms,
+	registerPrimitiveVertex,
 	slotAllowedForModel,
 	textureSlotsOf,
 	MAX_LIGHTS,
@@ -58,6 +59,7 @@ import {
 	type MaterialGraph,
 	type MaterialTextureBinding,
 	type MaterialTextureSlot,
+	type PrimitiveVertexCode,
 	type ShadingModelDef,
 	type VSMShaders,
 } from '../shading/index.ts';
@@ -303,7 +305,32 @@ interface UploadedGeometry {
 	zeroUvBuffer: GPUBufferRef | null;
 	/** White, bound for vertex colors a material reads but the mesh lacks. */
 	whiteBuffer?: GPUBufferRef | null;
+	/** Wide lines: each segment's ends' distances along the line (the fifth extra buffer of `segment-quads`). */
+	readonly distBuffer?: GPUBufferRef | null;
+	/** The geometries made from this one that have drawn (see `QuadGeometry`), released with it. */
+	derived?: UploadedGeometry[];
+	/** Destroys this geometry's buffers. */
+	readonly destroy: () => void;
 }
+
+/**
+ * @internal The geometry a mesh's points or wide lines draw from, made from its own (once, then kept): for wide and
+ * dashed lines, each segment's ends as vertices of their own, with their distances; with `corners` (instanced
+ * meshes), each point or segment once per quad corner. See ./primitives/wide-lines.ts and support.ts.
+ */
+export type QuadGeometry = (geom: GeometryData, corners: boolean) => GeometryData;
+let _segmentGeometry: QuadGeometry | null = null;
+let _pointCorners: ((geom: GeometryData) => GeometryData) | null = null;
+
+/** Lines that draw as segment quads: wide or dashed ones (1-pixel solid lines draw as a line list). */
+const wideLines = (mat: MaterialData): boolean => (mat.lineWidth ?? 1) !== 1 || mat.worldUnits === true || (mat.dashSize ?? 0) > 0;
+/** What a mesh draws as quads: segments (wide and dashed lines) or points, once their code is registered. */
+const quadsOf = (a: MeshAttachment): 'segments' | 'points' | null => {
+	const t = a.geometry.value.topology;
+	return t === 'lines' && _segmentGeometry && wideLines(a.material.value) ? 'segments' : t === 'points' && _pointCorners ? 'points' : null;
+};
+/** Whether a mesh's quads have their corners as vertices: an instanced mesh's points or segments, in one draw. */
+const cornersOf = (a: MeshAttachment): boolean => quadsOf(a) !== null && instanceCountOf(a) > 1;
 
 function slotTextureByKey(m: MaterialData, key: string): ResourceHandle<TextureData> | undefined {
 	return (m as unknown as Record<string, ResourceHandle<TextureData> | undefined>)[key];
@@ -331,6 +358,10 @@ interface MaterialDrawPlan {
 	readonly localProbes?: boolean;
 	/** The shader blends reflection probes into its environment lookups: each draw passes the ones near it too. */
 	readonly reflections?: boolean;
+	/** Lines drawn as a quad a segment (`segment-quads`), from their segment geometry (see `QuadGeometry`). */
+	readonly segments?: boolean;
+	/** Points or segments whose quads' corners are vertices: an instanced mesh in one draw. */
+	readonly corners?: boolean;
 }
 
 /** How a material plan draws, past its material: the probes the scene has, and whether it draws into a capture. */
@@ -340,6 +371,10 @@ interface PlanOptions {
 	readonly reflections?: boolean;
 	/** Linear HDR output into a target of this format (a reflection-probe capture; `rgba8unorm` encoded). */
 	readonly hdr?: 'rgba16float' | 'rgba8unorm' | undefined;
+	/** The geometry's `topology`, past triangles. */
+	readonly topology?: 'lines' | 'points' | 'sprite' | undefined;
+	/** Points and segments with their quads' corners as vertices (instanced meshes, see `cornersOf`). */
+	readonly corners?: boolean;
 }
 
 interface CpuDeformScratch {
@@ -393,6 +428,28 @@ export type GpuMeshDeformerFactory = (backend: GraphicsBackend) => GpuMeshDeform
 
 /** Morph + skinning deformer. Registered by `useMeshDeformation()` in `ather3d/animation`, so apps without animation don't bundle it. */
 let _meshDeformer: typeof deformGeometry | null = null;
+
+/** Local bounds that hold a sprite's quad (`bounds`) however it turns to face the camera, under `world`. */
+let _spriteBounds: ((bounds: AABB, world: Mat4) => AABB) | null = null;
+/**
+ * @internal Lets the renderer draw points and sprites: their vertex code, the bounds that hold a sprite's quad
+ * turned to face the camera, and the geometry instanced points draw from (`usePrimitives()` in `ather3d/primitives`
+ * passes them).
+ */
+export function registerPrimitives(
+	vertex: { readonly points: PrimitiveVertexCode; readonly sprite: PrimitiveVertexCode },
+	spriteBounds: (bounds: AABB, world: Mat4) => AABB,
+	pointCorners: (geom: GeometryData) => GeometryData,
+): void {
+	registerPrimitiveVertex(vertex);
+	_spriteBounds = spriteBounds;
+	_pointCorners = pointCorners;
+}
+/** @internal Lets the renderer draw wide and dashed lines: their vertex code and segment geometry (`useWideLines()`). */
+export function registerWideLines(vertex: PrimitiveVertexCode, segments: QuadGeometry): void {
+	registerPrimitiveVertex({ lines: vertex });
+	_segmentGeometry = segments;
+}
 let _gpuDeformerFactory: GpuMeshDeformerFactory | null = null;
 /** @internal A mesh's morphed vertex colors: their GPU buffer, the floats in it, and the weights they are for. */
 export interface MorphedColors {
@@ -462,6 +519,8 @@ export class Renderer implements Disposable {
 	private _vsm: VSMResources | null = null;
 	private _background: BackgroundResources | null = null;
 	private _warnedBackground = false;
+	private _warnedPrimitives = false;
+	private _warnedWideLines = false;
 	private _warnedVSM = false;
 	private readonly _pipelineCache = new Map<string, GPUPipelineRef>();
 	private readonly _shaderCache = new Map<string, number>();
@@ -623,8 +682,13 @@ export class Renderer implements Disposable {
 		sceneEnv: ResourceHandle<TextureData> | null = null,
 		caster?: 'depth' | 'moments',
 		mirrored = false,
-		{ probe = false, localProbes = false, reflections = false, hdr }: PlanOptions = {},
+		{ probe = false, localProbes = false, reflections = false, hdr, topology, corners: cornerOption = false }: PlanOptions = {},
 	): MaterialDrawPlan {
+		const quad = topology === 'points' || topology === 'sprite' ? topology : undefined;
+		// Wide lines need useWideLines(); without it they draw a pixel wide (the cull loop warns).
+		const wide = topology === 'lines' && wideLines(mat) && !!_segmentGeometry;
+		const primitive = quad ?? (wide ? 'lines' : undefined);
+		const corners = cornerOption && (wide || topology === 'points');
 		const shading = mat.shading ?? 'pbr';
 		const def = getShadingModel(shading);
 		const customSpec = shading === 'custom' ? mat.customShader : undefined;
@@ -705,7 +769,7 @@ export class Renderer implements Disposable {
 		const reflect = reflections && !caster && customSpec?.kind !== 'raw' && bindings.some((b) => b.slot === 'envMap');
 		const output = caster ? undefined : hdr;
 		if (vertexColors) uvSets |= 16;
-		const key = `${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}|${slotKeyParts.join(',')}`;
+		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}|${slotKeyParts.join(',')}`;
 		const pipeKey = mirrored ? `${key}|m` : key;
 
 		let pipeline = this._pipelineCache.get(pipeKey);
@@ -721,7 +785,11 @@ export class Renderer implements Disposable {
 					glslFragment: customSpec.glslFragment,
 				});
 			} else if (caster) {
-				const graph: MaterialGraph = { ...createStandardPBRMaterial({ label: `caster:${key}`, textures: bindings, uvTransformCount: transforms.length, alphaMode }), shadingModel: shading };
+				const graph: MaterialGraph = {
+					...createStandardPBRMaterial({ label: `caster:${key}`, textures: bindings, uvTransformCount: transforms.length, alphaMode }),
+					shadingModel: shading,
+					...(primitive ? { primitive } : {}),
+				};
 				const glsl = compileShadowCasterToGLSL300(graph, caster === 'moments');
 				shaderId = this.backend.createShader({ label: `caster:${key}`, wgsl: compileShadowCasterToWGSL(graph, caster === 'moments'), glslVertex: glsl.vertex, glslFragment: glsl.fragment });
 			} else {
@@ -743,6 +811,7 @@ export class Renderer implements Disposable {
 					...(output ? { hdrOutput: output } : {}),
 					...(doubleSided ? { doubleSided } : {}),
 					...(vertexColors ? { vertexColors } : {}),
+					...(primitive ? { primitive } : {}),
 				};
 				const glsl = compileToGLSL300(graph, vsm);
 				const wgsl = compileToWGSL(graph, vsm);
@@ -757,13 +826,18 @@ export class Renderer implements Disposable {
 			}
 			this._shaderCache.set(key, shaderId);
 			const winding = mirrored ? { frontFace: 'cw' as const } : {};
+			const assembly = {
+				...(topology === 'lines' ? { topology: wide ? ('segment-quads' as const) : ('line-list' as const) } : topology === 'points' ? { topology: 'point-quads' as const } : {}),
+				...(corners ? { quadCorners: true } : {}),
+			};
 
 			pipeline = this.backend.createPipeline(caster ? {
 				label: `Pipeline:${pipeKey}`,
 				shaderId,
 				...winding,
-				// As the shadow pass draws back faces, double-sided casters draw both (Three.js's shadowSide).
-				cullMode: doubleSided ? 'none' : 'front',
+				// As the shadow pass draws back faces, double-sided casters draw both (Three.js's shadowSide). Quads face the light.
+				cullMode: doubleSided || primitive ? 'none' : 'front',
+				...assembly,
 				depthWrite: true,
 				shadowPass: true,
 				shadowMaterial: true,
@@ -774,7 +848,9 @@ export class Renderer implements Disposable {
 				label: `Pipeline:${pipeKey}`,
 				shaderId,
 				...winding,
-				cullMode: doubleSided ? 'none' : 'back',
+				// Quads always face the camera, whatever the mesh's winding.
+				cullMode: doubleSided || primitive ? 'none' : 'back',
+				...assembly,
 				depthWrite: mat.depthWrite ?? alphaMode !== 'blend',
 				...(mat.depthTest === false ? { depthTest: false } : {}),
 				shadowPass: false,
@@ -789,15 +865,25 @@ export class Renderer implements Disposable {
 			});
 			this._pipelineCache.set(pipeKey, pipeline);
 		}
-		return { pipeline, transforms, uvSets, def, ...(local ? { localProbes: true } : {}), ...(this._reflectShaders.has(key) ? { reflections: true } : {}) };
+		return {
+			pipeline,
+			transforms,
+			uvSets,
+			def,
+			...(local ? { localProbes: true } : {}),
+			...(this._reflectShaders.has(key) ? { reflections: true } : {}),
+			...(wide ? { segments: true } : {}),
+			...(corners ? { corners: true } : {}),
+		};
 	}
 
 	/**
 	 * The shadow-pass plan for a mesh whose shadow differs from its mesh's shape: an alpha-tested (`mask`)
 	 * material, or a displacement map (once the extra-map code has loaded). `null` for every other mesh, which the shared depth
-	 * pipeline draws. Custom shaders keep the shared pipeline.
+	 * pipeline draws. Custom shaders keep the shared pipeline. Lines and points always have their own.
 	 */
-	private _casterPlan(mat: MaterialData, moments: boolean, sceneEnv: ResourceHandle<TextureData> | null, mirrored: boolean): MaterialDrawPlan | null {
+	private _casterPlan(mat: MaterialData, moments: boolean, sceneEnv: ResourceHandle<TextureData> | null, mirrored: boolean, topology?: 'lines' | 'points', corners = false): MaterialDrawPlan | null {
+		if (topology) return this._buildMaterialPlan(mat, false, false, undefined, sceneEnv, moments ? 'moments' : 'depth', mirrored, { topology, corners });
 		const shading = mat.shading ?? 'pbr';
 		if (shading === 'custom') return null;
 		const mask = this._effectiveAlphaMode(mat) === 'mask';
@@ -806,7 +892,7 @@ export class Renderer implements Disposable {
 	}
 
 	/** Uploads a material's uniforms (with `transforms` as its UV-transform list) and textures for the next draws. */
-	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null): void {
+	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null, lines = false): void {
 		const mu = this._matUniforms;
 		mu[0] = mat.baseColor[0];
 		mu[1] = mat.baseColor[1];
@@ -842,6 +928,13 @@ export class Renderer implements Disposable {
 		mu[51] = (mat.envMapRotation ?? 0) + (usesSceneEnv ? scene.environmentRotation : 0);
 		mu[52] = mat.envMapReflectivity ?? 1;
 		mu[53] = mat.envMapRefractionRatio ?? 0.98;
+		// Points' size, its sign whether they (and sprites) shrink with distance; lines' width, positive in world units; sprites' rotation.
+		mu[54] = lines ? (mat.lineWidth ?? 1) * (mat.worldUnits ? 1 : -1) : (mat.pointSize ?? 1) * (mat.sizeAttenuation === false ? -1 : 1);
+		mu[55] = mat.rotation ?? 0;
+		mu[56] = mat.dashSize ?? 0;
+		mu[57] = mat.gapSize ?? 1;
+		mu[58] = mat.dashScale ?? 1;
+		mu[59] = mat.dashOffset ?? 0;
 		packModelUniforms(def, mat, mu);
 
 		for (let ti = 0; ti < transforms.length; ti++) packUVTransform(mu, MATERIAL_UNIFORM_FLOATS + ti * 8, transforms[ti]!);
@@ -853,6 +946,45 @@ export class Renderer implements Disposable {
 			if (h) texRefs[meta.index] = _uploadedTextures.get(h.value) ?? null;
 		}
 		this.backend.setMaterialUniforms(mu.subarray(0, MATERIAL_UNIFORM_FLOATS + transforms.length * 8), ...texRefs);
+	}
+
+	/**
+	 * The geometry a mesh draws from: its own, or one made from it (uploaded the first time, released with it) for
+	 * wide and dashed lines and instanced points (see `QuadGeometry`). The deformer deforms that one.
+	 */
+	private _drawn(attachment: MeshAttachment): GeometryData {
+		const geom = attachment.geometry.value;
+		const quads = quadsOf(attachment);
+		const corners = quads !== null && instanceCountOf(attachment) > 1;
+		const drawn = quads === 'segments' ? _segmentGeometry!(geom, corners) : corners ? _pointCorners!(geom) : geom;
+		if (drawn !== geom && !_uploadedGeometries.has(drawn)) {
+			const owner = _uploadedGeometries.get(geom);
+			if (!owner) return geom;
+			(owner.derived ??= []).push(geometryBuffers(this.backend, 'ather3d:quads', drawn, true));
+		}
+		return drawn;
+	}
+
+	/**
+	 * Binds a mesh's geometry for `plan` (none: the shared shadow pipeline, which reads only positions, or `noExtras`)
+	 * and draws it: its indices once an instance; points and segments a quad's 6 indices once each, or, with their
+	 * quads' corners as vertices (instanced meshes), all their quads once an instance.
+	 */
+	private _drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, noExtras = false): void {
+		const geom = this._drawn(attachment);
+		const uploaded = _uploadedGeometries.get(geom);
+		const instBuf = attachment.instances ? this._getOrCreateInstanceBuffer(attachment.instances) : null;
+		const d = deformed.get(node);
+		if (uploaded) {
+			const vBuf = d?.vertexBuffer ?? uploaded.vertexBuffer;
+			const extras: (GPUBufferRef | null)[] = noExtras || !plan ? [] : this._uvBuffersFor(uploaded, geom, plan.uvSets, d?.colors?.buffer);
+			if (plan?.segments) extras[4] = uploaded.distBuffer ?? null;
+			this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...extras);
+		}
+		if (plan?.corners) this.backend.drawIndexed(geom.indices.length, instanceCount);
+		else if (plan?.segments) this.backend.drawIndexed(6, geom.positions.length / 6);
+		else if (geom.topology === 'points') this.backend.drawIndexed(6, geom.indices.length);
+		else this.backend.drawIndexed(geom.indices.length, instanceCount);
 	}
 
 	/**
@@ -890,7 +1022,8 @@ export class Renderer implements Disposable {
 	}
 
 	private _updateDeformedMesh(node: SceneNode, attachment: MeshAttachment): DeformedBufferEntry | null {
-		const geom = attachment.geometry.value;
+		// Wide lines and instanced points deform the geometry they draw from.
+		const geom = this._drawn(attachment);
 		const hasSkin = attachment.skin !== undefined && attachment.skin.joints.length > 0 && geom.joints !== undefined && geom.weights !== undefined;
 		const hasMorph = geom.morphTargets !== undefined && geom.morphTargets.length > 0 && attachment.morphWeights !== undefined && attachment.morphWeights.length > 0;
 		if (!hasSkin && !hasMorph) return null;
@@ -1231,6 +1364,14 @@ export class Renderer implements Disposable {
 			const inv = 1 / (Math.hypot(x, y, z) || 1);
 			fu.set([x * inv, y * inv, z * inv, 0], c ? FRAME_LAYOUT.cameraUp : FRAME_LAYOUT.cameraRight);
 		}
+		if (_spriteBounds || _segmentGeometry) {
+			// Points and lines size themselves in pixels of what the pass draws into, and shrink with distance under a
+			// perspective camera; lines in world units, and the shadows of both, need the pixels a world unit spans.
+			const into = target?.pass.colorTexture?.descriptor ?? (this.backend as { readonly canvas?: { readonly width: number; readonly height: number } }).canvas;
+			const mip = target?.pass.colorMip ?? 0;
+			const h = Math.max(1, (into?.height ?? 1) >> mip);
+			fu.set([Math.max(1, (into?.width ?? 1) >> mip), h, ortho ? 0 : useReverseZ ? 2 : 1, this._proj[5]! * h * 0.5], FRAME_LAYOUT.viewport);
+		}
 		fu[FRAME_LAYOUT.lightCount] = lightCount;
 		fu[FRAME_LAYOUT.ambientColor] = ambientR;
 		fu[FRAME_LAYOUT.ambientColor + 1] = ambientG;
@@ -1287,25 +1428,22 @@ export class Renderer implements Disposable {
 					const entry = meshes[i]!;
 					if (!entry.attachment.castShadow) continue;
 					const geom = entry.attachment.geometry.value;
+					const topo = geom.topology === 'triangles' ? undefined : geom.topology;
+					// Sprites cast no shadows (nor do Three.js's); points need usePrimitives(), as they do to draw.
+					if (topo === 'sprite' || (topo === 'points' && !_spriteBounds)) continue;
 					const instanceCount = instanceCountOf(entry.attachment);
 					if (instanceCount === 0) continue;
 
 					const mat = entry.attachment.material.value;
 					const mirrored = isMirrored(entry.node.worldMatrix);
-					const caster = this._casterPlan(mat, !!vsm, sceneEnv, mirrored);
+					const caster = this._casterPlan(mat, !!vsm, sceneEnv, mirrored, topo, cornersOf(entry.attachment));
 					// The shadow pass draws back faces; double-sided meshes draw both, as Three.js's shadowSide does.
 					const pipe = caster?.pipeline ?? shared[mat.doubleSided ? 1 : mirrored ? 2 : 0];
 					if (pipe !== bound) this.backend.bindPipeline((bound = pipe));
-					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv);
+					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv, topo === 'lines');
 					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
-					const uploaded = _uploadedGeometries.get(geom);
-					if (uploaded) {
-						const vBuf = deformed.get(entry.node)?.vertexBuffer ?? uploaded.vertexBuffer;
-						const instBuf = entry.attachment.instances ? this._getOrCreateInstanceBuffer(entry.attachment.instances) : null;
-						this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...(caster ? this._uvBuffersFor(uploaded, geom, caster.uvSets) : []));
-					}
-					this.backend.drawIndexed(geom.indices.length, instanceCount);
+					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed, !caster);
 					shadowDrawCalls += 1;
 				}
 				this.backend.endPass();
@@ -1341,20 +1479,41 @@ export class Renderer implements Disposable {
 			const instances = entry.attachment.instances;
 			const instanceCount = instanceCountOf(entry.attachment);
 			if (instanceCount === 0) continue;
-			const localBounds = deformed.get(entry.node)?.bounds ?? geom.bounds;
+			const topology = geom.topology === 'triangles' ? undefined : geom.topology;
+			if ((topology === 'points' || topology === 'sprite') && !_spriteBounds) {
+				if (!this._warnedPrimitives) {
+					this._warnedPrimitives = true;
+					console.warn('ather3d: points and sprites need usePrimitives()');
+				}
+				continue;
+			}
+			const mat = entry.attachment.material.value;
+			if (topology === 'lines' && !_segmentGeometry && !this._warnedWideLines && wideLines(mat)) {
+				this._warnedWideLines = true;
+				console.warn('ather3d: wide and dashed lines need useWideLines()');
+			}
+			let localBounds = deformed.get(entry.node)?.bounds ?? geom.bounds;
+			// A sprite turns to face the camera.
+			if (topology === 'sprite') localBounds = _spriteBounds!(localBounds, entry.node.worldMatrix);
 			if (instances) instancedBoundsAABB(this._worldAABB, localBounds, entry.node.worldMatrix, instances);
 			else transformAABB(this._worldAABB, localBounds, entry.node.worldMatrix);
+			// Lines as wide as world units reach half that past their positions.
+			if (topology === 'lines' && mat.worldUnits) {
+				const r = (mat.lineWidth ?? 1) / 2;
+				for (let k = 0; k < 3; k++) (this._worldAABB.min[k]! -= r), (this._worldAABB.max[k]! += r);
+			}
 			if (!this._frustum.intersectsAABB(this._worldAABB)) {
 				culledNodes += 1;
 				continue;
 			}
-			const mat = entry.attachment.material.value;
 			const receiveSh = entry.attachment.receiveShadow && mat.receiveShadows !== false && hasShadowLight;
 			const plan = this._buildMaterialPlan(mat, receiveSh, useReverseZ, vsm ? vsmSupport!.shaders : undefined, sceneEnv, undefined, isMirrored(entry.node.worldMatrix) !== !!target?.flip, {
 				probe,
 				localProbes,
 				reflections: !!refl,
 				hdr: target?.format,
+				topology,
+				corners: cornersOf(entry.attachment),
 			});
 			const wx = entry.node.worldMatrix[12]!;
 			const wy = entry.node.worldMatrix[13]!;
@@ -1414,26 +1573,19 @@ export class Renderer implements Disposable {
 		const drawList = (list: readonly DrawItem[]): void => {
 			for (let i = 0; i < list.length; i++) {
 				const item = list[i]!;
-				const { pipeline, transforms, uvSets, def } = item.plan;
+				const { pipeline, transforms, def } = item.plan;
 				if (pipeline.id !== lastPipelineId) {
 					this.backend.bindPipeline(pipeline);
 					lastPipelineId = pipeline.id;
 				}
-				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv);
+				const geom = item.attachment.geometry.value;
+				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv, geom.topology === 'lines');
 
 				normalMatrixFromMat4(this._normalMat, item.node.worldMatrix);
 				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat, item.probes);
-
-				const geom = item.attachment.geometry.value;
-				const uploaded = _uploadedGeometries.get(geom);
-				if (uploaded) {
-					const vBuf = deformed.get(item.node)?.vertexBuffer ?? uploaded.vertexBuffer;
-					const instBuf = item.attachment.instances ? this._getOrCreateInstanceBuffer(item.attachment.instances) : null;
-					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...this._uvBuffersFor(uploaded, geom, uvSets, deformed.get(item.node)?.colors?.buffer));
-				}
-				this.backend.drawIndexed(geom.indices.length, item.instanceCount);
+				this._drawGeometry(item.node, item.attachment, item.plan, item.instanceCount, deformed);
 				drawCalls += 1;
-				triangles += (geom.indices.length / 3) * item.instanceCount;
+				if (!geom.topology || geom.topology === 'triangles') triangles += (geom.indices.length / 3) * item.instanceCount;
 			}
 		};
 
@@ -1599,38 +1751,40 @@ export function uploadGeometry(
 	label: string,
 	geometry: GeometryData,
 ): ResourceHandle<GeometryData> {
-	const interleaved = interleaveVertices(geometry);
-	const vBuf = renderer.backend.createBuffer({
-		label: `${label}:vertices`,
-		byteLength: interleaved.byteLength,
-		usage: 'vertex',
-		initialData: interleaved,
-	});
-	const iBuf = renderer.backend.createBuffer({
-		label: `${label}:indices`,
-		byteLength: geometry.indices.byteLength,
-		usage: 'index',
-		initialData: geometry.indices,
-	});
-	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3, geometry.colors].map((uvs, k) =>
-		uvs
-			? renderer.backend.createBuffer({ label: `${label}:${k === 3 ? 'colors' : `uv${k + 1}`}`, byteLength: uvs.byteLength, usage: 'vertex', initialData: uvs })
-			: null,
-	);
-	const indexFormat: 'uint16' | 'uint32' = geometry.indices instanceof Uint32Array ? 'uint32' : 'uint16';
-	const record: UploadedGeometry = { vertexBuffer: vBuf, indexBuffer: iBuf, indexFormat, uvBuffers, zeroUvBuffer: null };
-	_uploadedGeometries.set(geometry, record);
+	const record = geometryBuffers(renderer.backend, label, geometry);
+	let totalBytes = record.vertexBuffer.descriptor.byteLength + record.indexBuffer.descriptor.byteLength;
+	for (const b of record.uvBuffers) totalBytes += b?.descriptor.byteLength ?? 0;
+	return scene.registry.create(label, geometry, totalBytes, () => record.destroy());
+}
 
-	let totalBytes = vBuf.descriptor.byteLength + iBuf.descriptor.byteLength;
-	for (const b of uvBuffers) totalBytes += b?.descriptor.byteLength ?? 0;
-	return scene.registry.create(label, geometry, totalBytes, () => {
-		_uploadedGeometries.delete(geometry);
-		renderer.backend.destroyBuffer(vBuf);
-		renderer.backend.destroyBuffer(iBuf);
-		for (const b of uvBuffers) if (b) renderer.backend.destroyBuffer(b);
-		if (record.zeroUvBuffer) renderer.backend.destroyBuffer(record.zeroUvBuffer);
-		if (record.whiteBuffer) renderer.backend.destroyBuffer(record.whiteBuffer);
-	});
+/**
+ * Uploads `geometry` (kept in `_uploadedGeometries`): interleaved vertices, indices (a quad's 6 for points, unless
+ * `asIs`) and the extra attributes, and the distances of segment geometry.
+ */
+function geometryBuffers(backend: GraphicsBackend, label: string, geometry: GeometryData, asIs = false): UploadedGeometry {
+	const buffer = (name: string, data: ArrayBufferView, usage: 'vertex' | 'index' = 'vertex') =>
+		backend.createBuffer({ label: `${label}:${name}`, byteLength: data.byteLength, usage, initialData: data });
+	const vertexBuffer = buffer('vertices', interleaveVertices(geometry));
+	// Points draw a quad a point: its 6 indices.
+	const indices = geometry.topology === 'points' && !asIs ? new Uint16Array([0, 1, 2, 0, 2, 3]) : geometry.indices;
+	const indexBuffer = buffer('indices', indices, 'index');
+	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3, geometry.colors].map((a, k) => (a ? buffer(k === 3 ? 'colors' : `uv${k + 1}`, a) : null));
+	const distBuffer = asIs && geometry.lineDistances ? buffer('distances', geometry.lineDistances) : null;
+	const record: UploadedGeometry = {
+		vertexBuffer,
+		indexBuffer,
+		indexFormat: indices instanceof Uint32Array ? 'uint32' : 'uint16',
+		uvBuffers,
+		zeroUvBuffer: null,
+		distBuffer,
+		destroy: () => {
+			if (_uploadedGeometries.get(geometry) === record) _uploadedGeometries.delete(geometry);
+			for (const b of [vertexBuffer, indexBuffer, distBuffer, ...uvBuffers, record.zeroUvBuffer, record.whiteBuffer]) if (b) backend.destroyBuffer(b);
+			for (const d of record.derived ?? []) d.destroy();
+		},
+	};
+	_uploadedGeometries.set(geometry, record);
+	return record;
 }
 
 /**

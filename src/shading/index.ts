@@ -323,6 +323,13 @@ export interface MaterialGraph {
 	readonly doubleSided?: boolean;
 	/** Multiply the base color by the vertex colors (`@location(10)` / `a_color`, RGBA). */
 	readonly vertexColors?: boolean;
+	/**
+	 * Draw camera-facing quads instead of the mesh's triangles: `'points'`, one quad per vertex (a `point-quads`
+	 * pipeline), `u_pointSize` pixels wide; `'sprite'`, the geometry's quad turned to face the camera; `'lines'`, one
+	 * quad per segment (a `segment-quads` pipeline), `|u_pointSize|` wide with round ends, in pixels when negative and
+	 * in world units when positive. Needs the vertex code `usePrimitives()` (`ather3d/primitives`) registers.
+	 */
+	readonly primitive?: 'points' | 'sprite' | 'lines';
 }
 
 export interface MaterialGraphBaseOptions {
@@ -410,12 +417,12 @@ export function createCustomMaterial(
 
 // ---- AST Expression Emitter (WGSL & GLSL 300 es) ----
 
-/** Base float count of `MaterialUniforms` without UV transforms (54 floats, padded to 56 = 224 bytes). */
-export const MATERIAL_UNIFORM_FLOATS = 56;
+/** Base float count of `MaterialUniforms` without UV transforms (60 floats = 240 bytes). */
+export const MATERIAL_UNIFORM_FLOATS = 60;
 
 /**
  * Every uniform a material graph may reference, with its type. They make up the fixed
- * 224-byte base `MaterialUniforms` block the renderer uploads for each draw. A graph that
+ * 240-byte base `MaterialUniforms` block the renderer uploads for each draw. A graph that
  * references any other name is rejected at compile time, because nothing would upload it.
  * Pass per-material values to custom shaders through `customParams()` (`u_custom0`).
  */
@@ -460,6 +467,13 @@ export const MATERIAL_UNIFORMS: ReadonlyMap<string, ShaderDataType> = new Map<st
 	['u_envMapRotation', 'f32'],
 	['u_reflectivity', 'f32'],
 	['u_refractionRatio', 'f32'],
+	['u_pointSize', 'f32'],
+	['u_rotation', 'f32'],
+	// Dashed lines: dash and gap lengths, the scale of the line's distances, and how far along the pattern starts.
+	['u_dashSize', 'f32'],
+	['u_gapSize', 'f32'],
+	['u_dashScale', 'f32'],
+	['u_dashOffset', 'f32'],
 ]);
 
 function emitInput(name: BuiltinInputName, target: 'wgsl' | 'glsl'): string {
@@ -650,8 +664,15 @@ export const FRAME_LAYOUT = {
 	 * (the unit normal's components), so that the sum is the probes' irradiance ÷ π.
 	 */
 	probe: 60 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
-	/** Total floats (416 floats = 1664 bytes). */
-	size: 96 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/**
+	 * `[width, height, projection, pixels a world unit]`: the size in pixels of what the pass draws into; 0 for an
+	 * orthographic camera, 1 for a perspective one and 2 for a reverse-Z perspective one; and how many pixels a world
+	 * unit spans at depth 1 (perspective) or anywhere (orthographic). Points and lines read it to size themselves,
+	 * and their shadow casters, drawn with the camera's `viewProj` still in the block, to cast shadows of that size.
+	 */
+	viewport: 96 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** Total floats (420 floats = 1680 bytes). */
+	size: 100 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
 } as const;
 
 const FRAME_WGSL = `struct FrameUniforms {
@@ -673,6 +694,7 @@ const FRAME_WGSL = `struct FrameUniforms {
   cameraRight: vec4f,
   cameraUp: vec4f,
   probe: array<vec4f, 9>,
+  viewport: vec4f,
 }`;
 
 const LIGHT_HELPERS_WGSL = `// xyz: unit vector toward the light; w: distance falloff × spot cone.
@@ -770,7 +792,8 @@ uniform mat4 u_shadowMatrices[${MAX_SHADOW_TILES}];
 uniform vec4 u_shadowRects[${MAX_SHADOW_TILES}];
 uniform vec4 u_shadowMeta[${MAX_SHADOW_TILES}];
 uniform vec4 u_cameraRight;
-uniform vec4 u_cameraUp;`;
+uniform vec4 u_cameraUp;
+uniform vec4 u_viewport;`;
 
 const LIGHT_HELPERS_GLSL = `vec4 lightSample(int i, vec3 p) {
   vec4 a = u_lights[i * 4];
@@ -2199,7 +2222,7 @@ export function packModelUniforms(def: ShadingModelDef, material: MaterialData, 
 /**
  * Compiles a typed `MaterialGraph` AST purely to WGSL for any shading model
  * (`unlit`, `lambert`, `phong`, `toon`, `matcap`, `pbr`, `physical`, or `custom` AST),
- * sharing one vertex shader, 192-byte base `MaterialUniforms`, PCF shadows, and ACES tone mapping.
+ * sharing one vertex shader, 240-byte base `MaterialUniforms`, PCF shadows, and ACES tone mapping.
  * With `vsm` (from `createVSMShaders`), shadow receivers sample variance shadow maps instead of PCF.
  */
 /** Material uniform block, its binding and the material's texture bindings (WGSL group 1). */
@@ -2240,6 +2263,37 @@ layout(location = 4) in vec4 a_inst1;
 layout(location = 5) in vec4 a_inst2;
 layout(location = 6) in vec4 a_inst3;${uvLines(tex, (k) => `\nlayout(location = ${6 + k}) in vec2 a_uv${k};`)}${tex.vertexColors ? '\nlayout(location = 10) in vec4 a_color;' : ''}`;
 
+/**
+ * Vertex code for `MaterialGraph.primitive`: what `vs_main` adds to its parameters (WGSL) or the vertex shader to
+ * its uniforms (GLSL), and the lines that set the outputs' world position, normal, UV and clip position.
+ */
+export interface PrimitiveShaderCode {
+	/** WGSL: `vs_main`'s (or `vs_shadow`'s) extra parameters; GLSL: the vertex shader's extra declarations. */
+	readonly decl: string;
+	/** The lines setting the outputs from `worldMat`; in a shadow caster, the lines defining its light clip position `c`. */
+	readonly body: string;
+	/** Extra outputs: `VSOut` fields (WGSL) or `out` declarations (GLSL, which the fragment shader reads as `in`). */
+	readonly varyings?: string;
+	/** Lines starting the fragment shader. */
+	readonly fragment?: string;
+}
+/**
+ * Vertex code for one kind of `MaterialGraph.primitive` (`'lines'`: lines wider than a pixel), for the main pass or a
+ * shadow caster (`shadow`), with or without vertex colors (`colors`).
+ */
+export type PrimitiveVertexCode = (wgsl: boolean, shadow: boolean, colors: boolean) => PrimitiveShaderCode;
+const primitiveVertex: Partial<Record<'points' | 'sprite' | 'lines', PrimitiveVertexCode>> = {};
+/** Registers vertex code for kinds of primitive (`usePrimitives()` and `useWideLines()` in `ather3d/primitives` call it). */
+export function registerPrimitiveVertex(code: Partial<Record<'points' | 'sprite' | 'lines', PrimitiveVertexCode>>): void {
+	Object.assign(primitiveVertex, code);
+}
+const primitiveCode = (graph: MaterialGraph, wgsl: boolean, tex: ResolvedTextures, shadow = false): PrimitiveShaderCode | undefined => {
+	if (!graph.primitive) return undefined;
+	const code = primitiveVertex[graph.primitive];
+	if (!code) throw new Error(`ather3d: ${graph.primitive} need ${graph.primitive === 'lines' ? 'useWideLines' : 'usePrimitives'}()`);
+	return code(wgsl, shadow, tex.vertexColors);
+};
+
 /** With `hdrOutput` (made only while reflection probes bake, so the extra-map code is loaded): linear HDR output. */
 const hdrBody = (body: string, graph: MaterialGraph): string => (graph.hdrOutput ? extraMaps!.hdr(body, graph.alphaMode === 'blend', graph.hdrOutput === 'rgba8unorm') : body);
 
@@ -2268,6 +2322,7 @@ export function compileToWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
 	const uvCount = tex.uvTransformCount;
 
 	const localPosW = extraMaps?.disp(tex, true, uvCount)?.[1] ?? 'in.pos';
+	const prim = primitiveCode(graph, true, tex);
 
 	const usesN = def.lit || !!def.normals;
 	const osn = usesN && hasNormalTex && graph.objectSpaceNormals && extraMapsOn() ? extraMaps!.osn(tex, true) : undefined;
@@ -2308,19 +2363,19 @@ struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) worldPos: vec3f,
   @location(1) normal: vec3f,
-  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}
+  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}${prim?.varyings ?? ''}
 }
 
 @vertex
-fn vs_main(in: VSIn) -> VSOut {
+fn vs_main(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   var out: VSOut;
   let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
-  let worldMat = obj.modelMatrix * instMat;
-  let worldP = worldMat * vec4f(${localPosW}, 1.0);
+  let worldMat = obj.modelMatrix * instMat;${tex.vertexColors ? '\n  out.color = in.color;' : ''}
+  ${prim?.body ?? `let worldP = worldMat * vec4f(${localPosW}, 1.0);
   out.worldPos = worldP.xyz;
   out.normal = normalize((obj.normalMatrix * (instMat * vec4f(in.normal, 0.0))).xyz);
-  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}${osn?.[1] ?? ''}${tex.vertexColors ? '\n  out.color = in.color;' : ''}
-  out.clipPos = frame.viewProj * worldP;
+  out.uv = in.uv;
+  out.clipPos = frame.viewProj * worldP;`}${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}${osn?.[1] ?? ''}
   return out;
 }
 
@@ -2340,7 +2395,7 @@ ${reflected?.[0] ?? plainHelpers}${def.lit && graph.lightProbe ? extraMaps?.prob
 
 @fragment
 fn fs_main(in: VSOut${graph.doubleSided ? ', @builtin(front_facing) ff: bool' : ''}) -> @location(0) vec4f {
-  let fd = ${graph.doubleSided ? 'select(-1.0, 1.0, ff)' : '1.0'};${reflect ? '\n  reflP = in.worldPos;' : ''}
+  let fd = ${graph.doubleSided ? 'select(-1.0, 1.0, ff)' : '1.0'};${reflect ? '\n  reflP = in.worldPos;' : ''}${prim?.fragment ?? ''}
 ${albedoLines(graph, tex, true)}
   ${usesN ? 'let Ng = normalize(in.normal) * fd;' : ''}
   ${normalBlockW}
@@ -2387,6 +2442,7 @@ export function compileToGLSL300(graph: MaterialGraph, vsm?: VSMShaders): { vert
 	const uvCount = tex.uvTransformCount;
 
 	const [dispDecl, localPosG] = extraMaps?.disp(tex, false, uvCount) ?? ['', 'a_pos'];
+	const prim = primitiveCode(graph, false, tex);
 	const usesN = def.lit || !!def.normals;
 	const osn = usesN && hasNormalTex && graph.objectSpaceNormals && extraMapsOn() ? extraMaps!.osn(tex, false) : undefined;
 
@@ -2395,17 +2451,17 @@ precision highp float;
 ${vsInGLSL(tex)}
 uniform mat4 u_viewProj;
 uniform mat4 u_modelMatrix;
-uniform mat4 u_normalMatrix;${dispDecl}
+uniform mat4 u_normalMatrix;${dispDecl}${prim?.decl ?? ''}
 out vec3 v_worldPos;
 out vec3 v_normal;
-out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\nout vec4 v_color;' : ''}
+out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\nout vec4 v_color;' : ''}${prim?.varyings ?? ''}
 void main() {
-  mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
-  vec4 worldP = u_modelMatrix * (instMat * vec4(${localPosG}, 1.0));
+  mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);${tex.vertexColors ? '\n  v_color = a_color;' : ''}
+  ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 worldP = u_modelMatrix * (instMat * vec4(${localPosG}, 1.0));
   v_worldPos = worldP.xyz;
   v_normal = normalize((u_normalMatrix * (instMat * vec4(a_normal, 0.0))).xyz);
-  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}${osn?.[1] ?? ''}${tex.vertexColors ? '\n  v_color = a_color;' : ''}
-  gl_Position = u_viewProj * worldP;
+  v_uv = a_uv;
+  gl_Position = u_viewProj * worldP;`}${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}${osn?.[1] ?? ''}
 }`;
 
 	const normalBlockG = !usesN
@@ -2435,7 +2491,7 @@ precision highp float;
 precision highp sampler2DShadow;
 in vec3 v_worldPos;
 in vec3 v_normal;
-in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}${tex.vertexColors ? '\nin vec4 v_color;' : ''}
+in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}${tex.vertexColors ? '\nin vec4 v_color;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
 ${FRAME_GLSL}
 uniform mat4 u_modelMatrix;
 ${materialDeclsGLSL(tex)}
@@ -2450,7 +2506,7 @@ ${uvCount > 0 ? UV_XFORM_GLSL : ''}
 ${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_GLSL : ''}
 ${reflected?.[0] ?? plainHelpers}${def.lit && graph.lightProbe ? extraMaps?.probe(false, graph.localProbes)[0] ?? '' : ''}${reflected?.[1] ?? ''}
 void main() {
-  float fd = ${graph.doubleSided ? 'gl_FrontFacing ? 1.0 : -1.0' : '1.0'};
+  float fd = ${graph.doubleSided ? 'gl_FrontFacing ? 1.0 : -1.0' : '1.0'};${prim?.fragment ?? ''}
 ${albedoLines(graph, tex, false)}
   ${usesN ? 'vec3 Ng = normalize(v_normal) * fd;' : ''}
   ${normalBlockG}
@@ -2469,31 +2525,34 @@ ${body}
  * mesh: `alphaMode: 'mask'` (base color, `baseColorTexture` alpha and `alphaTexture` green are tested against
  * `alphaCutoff`, as in the main pass) and displacement maps (applied in the vertex stage, as in the main pass).
  * `moments` writes VSM depth moments, as the VSM moment pass does. The graph lists only the textures the
- * shadow pass needs. Pipelines take `shadowPass: true, shadowMaterial: true`.
+ * shadow pass needs. Pipelines take `shadowPass: true, shadowMaterial: true`. Lines and points always have their
+ * own caster (`graph.primitive` for points and wide lines); one that reads no material value still uses `mat`, so
+ * WebGPU's automatic layout keeps the material group the backend binds.
  */
 export function compileShadowCasterToWGSL(graph: MaterialGraph, moments: boolean): string {
 	const tex = resolveGraphTextures(graph, getShadingModel(graph.shadingModel ?? 'pbr'));
 	const mask = graph.alphaMode === 'mask';
+	const prim = primitiveCode(graph, true, tex, true);
 	return `${SHADOW_PASS_HEAD_WGSL}${materialDeclsWGSL(tex)}
 ${vsInWGSL(tex)}
 struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) d: f32,
-  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}
+  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${prim?.varyings ?? ''}
 }
 @vertex
-fn vs_shadow(in: VSIn) -> VSOut {
+fn vs_shadow(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   var out: VSOut;
   let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
-  let c = frame.lightViewProj * (obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0)));
+  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}
+  ${prim ? `let worldMat = obj.modelMatrix * instMat;\n  ${prim.body}` : `let c = frame.lightViewProj * (obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0)));`}
   out.clipPos = c;
   let k = frame.shadowParams.w;
   out.d = select(c.z, c.w * k, k > 0.0);
-  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}
   return out;
 }
 @fragment
-fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {
+fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {${prim?.fragment ?? ''}${mask || prim ? '' : '\n  _ = mat.u_baseColor;'}
 ${mask ? `${albedoLines(graph, tex, true)}\n  ${discardLine(true)}\n` : ''}${moments ? '  return vec4f(in.d, in.d * in.d, 0.0, 1.0);\n' : ''}}`;
 }
 
@@ -2502,29 +2561,30 @@ export function compileShadowCasterToGLSL300(graph: MaterialGraph, moments: bool
 	const tex = resolveGraphTextures(graph, getShadingModel(graph.shadingModel ?? 'pbr'));
 	const [dispDecl, localPos] = extraMaps?.disp(tex, false, tex.uvTransformCount) ?? ['', 'a_pos'];
 	const mask = graph.alphaMode === 'mask';
+	const prim = primitiveCode(graph, false, tex, true);
 	return {
 		vertex: `#version 300 es
 precision highp float;
 ${vsInGLSL(tex)}
 uniform mat4 u_lightViewProj;
 uniform mat4 u_modelMatrix;
-uniform vec4 u_shadowParams;${dispDecl}
+uniform vec4 u_shadowParams;${dispDecl}${prim?.decl ?? ''}
 out float v_d;
-out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}
+out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${prim?.varyings ?? ''}
 void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
-  vec4 c = u_lightViewProj * (u_modelMatrix * (instMat * vec4(${localPos}, 1.0)));
+  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}
+  ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 c = u_lightViewProj * (u_modelMatrix * (instMat * vec4(${localPos}, 1.0)));`}
   gl_Position = c;
   v_d = u_shadowParams.w > 0.0 ? c.w * u_shadowParams.w : c.z;
-  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}
 }`,
 		fragment: `#version 300 es
 precision highp float;
 in float v_d;
-in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}
+in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
 ${materialDeclsGLSL(tex)}
 ${tex.uvTransformCount > 0 ? UV_XFORM_GLSL : ''}
-${moments ? 'out vec4 fragColor;\n' : ''}void main() {
+${moments ? 'out vec4 fragColor;\n' : ''}void main() {${prim?.fragment ?? ''}
 ${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${moments ? '  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);\n' : ''}}`,
 	};
 }

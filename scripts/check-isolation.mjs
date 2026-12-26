@@ -227,11 +227,35 @@ else ok.push('PBR-only example bundle: animation and mesh deformation tree-shake
 
 // The meshopt decoder and KTX2 reader load on demand: nothing a glTF app loads up front may contain them.
 const gltfBuild = splitBuild({ contents: "export { loadGLB } from './src/gltf/index.ts';" }, 'gltf-app.ts');
-const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file'];
+// Point and sprite vertex code, and points' shadow casters'.
+const POINT_CODE = ['frame.viewport.y * 0.5 / c.w', 'u_cameraUp.xyz * a.y', 'let c = vec4f(c0.xy + q * r * ax'];
+// Wide lines' vertex code (round ends), shadow casters' and segment buffers.
+const WIDE_CODE = ['lq.y - lq.z', 'dd - tot * floor(dd / tot)', 'let h = mix(', '@location(14) dist: vec2f'];
+const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file', ...POINT_CODE];
 const eager = lazyMarkers.filter((m) => gltfBuild.upFront.includes(m));
+// glTF lines are 1 pixel wide: no wide-line code at all.
+const gltfWide = WIDE_CODE.filter((m) => gltfBuild.upFront.includes(m) || gltfBuild.lazy.includes(m));
+if (gltfWide.length) errors.push(`glTF app carries wide-line code: ${gltfWide.join(', ')}`);
 const lazy = lazyMarkers.filter((m) => gltfBuild.lazy.includes(m));
 if (eager.length || lazy.length !== lazyMarkers.length) errors.push(`glTF app loads on-demand decoders up front: ${eager.join(', ') || 'none'}; on demand: ${lazy.join(', ') || 'none'}`);
-else ok.push(`glTF app: meshopt decoder and KTX2 reader load on demand (${(gltfBuild.upFrontBytes / 1024).toFixed(1)} KiB up front)`);
+else ok.push(`glTF app: meshopt decoder, KTX2 reader and point vertex code load on demand (${(gltfBuild.upFrontBytes / 1024).toFixed(1)} KiB up front)`);
+
+// Point and sprite code ships only with ather3d/primitives' points and sprites, and wide-line code only with wide
+// lines (1-pixel lines need neither).
+{
+	const app = (src) => splitBuild({ contents: src }, 'primitives-app.ts').upFront;
+	const has = (text, markers) => markers.filter((m) => text.includes(m));
+	const all = [...POINT_CODE, ...WIDE_CODE];
+	const meshes = app("export { Renderer, uploadGeometry, createBoxGeometry } from './src/renderer/index.ts';\nexport { Raycaster } from './src/spatial/index.ts';");
+	const lines = app("export { Renderer } from './src/renderer/index.ts';\nexport { unlitMaterial } from './src/core/index.ts';\nexport { lineGeometry } from './src/primitives/index.ts';");
+	const points = app("export { Renderer } from './src/renderer/index.ts';\nexport { pointsGeometry, pointsMaterial } from './src/primitives/index.ts';");
+	const wide = app("export { Renderer } from './src/renderer/index.ts';\nexport { lineGeometry, lineMaterial } from './src/primitives/index.ts';");
+	const thin = [...has(meshes, all), ...has(lines, all)];
+	if (thin.length) errors.push(`apps without points, sprites or wide lines carry their code: ${thin.join(', ')}`);
+	else if (has(points, POINT_CODE).length !== POINT_CODE.length || has(wide, WIDE_CODE).length !== WIDE_CODE.length) errors.push('control failed: points and wide-line apps should carry their code');
+	else if (has(points, WIDE_CODE).length || has(wide, POINT_CODE).length) errors.push(`points apps carry wide-line code, or wide-line apps point code: ${[...has(points, WIDE_CODE), ...has(wide, POINT_CODE)].join(', ')}`);
+	else ok.push(`points and sprites, and wide lines: each one's code only in apps that draw them (+${((points.length - lines.length) / 1024).toFixed(1)} and +${((wide.length - lines.length) / 1024).toFixed(1)} KiB minified over lineGeometry() and unlitMaterial())`);
+}
 
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });

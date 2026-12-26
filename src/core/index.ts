@@ -214,7 +214,21 @@ export interface GeometryData {
 	 * multiply their base color by them (alpha too); others ignore them.
 	 */
 	readonly colors?: Float32Array;
+	/**
+	 * Lines: each vertex's distance along the line, which dashes are laid out by (Three.js's `lineDistance`, from
+	 * `computeLineDistances()`). Without it, dashed lines measure their segments in order, from 0.
+	 */
+	readonly lineDistances?: Float32Array;
 	readonly indices: Uint16Array | Uint32Array;
+	/**
+	 * What `indices` list (default `'triangles'`, 3 a triangle). `'lines'`: 2 an index a segment, drawn
+	 * `MaterialData.lineWidth` pixels wide (default 1). `'points'`: every vertex is a point, a quad facing the camera
+	 * that is `MaterialData.pointSize` pixels wide; `indices` must then be `0, 1, …, n − 1`. `'sprite'`: the geometry
+	 * is a quad in its XY plane that faces the camera, sized by the mesh's X and Y scale (`spriteGeometry()`).
+	 * Points, sprites and lines wider than 1 pixel need `usePrimitives()` (`ather3d/primitives`). Lines and points
+	 * cast shadows of the size they are drawn; sprites cast none, as in Three.js.
+	 */
+	readonly topology?: 'triangles' | 'lines' | 'points' | 'sprite';
 	readonly bounds: AABB;
 	/**
 	 * Per-vertex joint indices for skinned meshes: 4 `uint16` per vertex (`JOINTS_0`), or 8 per vertex
@@ -332,6 +346,34 @@ export interface MaterialData {
 	 * have colors), as Three.js's `material.vertexColors` does. A mesh without colors draws as if they were white.
 	 */
 	readonly vertexColors?: boolean;
+	/** Points (`topology: 'points'`): their width in pixels of the target drawn into (Three.js `PointsMaterial.size`). Default `1`. */
+	readonly pointSize?: number;
+	/**
+	 * Points and sprites: whether they shrink with distance (default `true`, with a perspective camera). An attenuated
+	 * point is `pointSize × height ÷ 2 ÷ depth` pixels wide, as in Three.js; a sprite that isn't keeps its size on screen.
+	 */
+	readonly sizeAttenuation?: boolean;
+	/** Sprites: their rotation in radians, counter-clockwise on screen (Three.js `SpriteMaterial.rotation`). */
+	readonly rotation?: number;
+	/**
+	 * Lines (`topology: 'lines'`): their width, in pixels of the target drawn into, or in world units with
+	 * `worldUnits` (Three.js `LineMaterial.linewidth`, and the `linewidth` its `LineBasicMaterial` ignores on most
+	 * platforms). Default `1`. Wider lines are drawn as quads with round ends and need `usePrimitives()`.
+	 */
+	readonly lineWidth?: number;
+	/** Lines: `lineWidth` is in world units, so the lines thin with distance (Three.js `LineMaterial.worldUnits`). */
+	readonly worldUnits?: boolean;
+	/**
+	 * Lines: dashed, with dashes this long, measured along the line (in the geometry's units, times `dashScale`);
+	 * Three.js `LineDashedMaterial.dashSize`, and `LineMaterial`'s with `dashed`. Dashed lines need `useWideLines()`.
+	 */
+	readonly dashSize?: number;
+	/** Dashed lines: the gaps between dashes (default `1`, as Three.js's). */
+	readonly gapSize?: number;
+	/** Dashed lines: scales the distances along the line (Three.js `LineDashedMaterial.scale`, `LineMaterial.dashScale`). Default `1`. */
+	readonly dashScale?: number;
+	/** Dashed lines: how far into the pattern the line starts (Three.js `LineMaterial.dashOffset`). Default `0`. */
+	readonly dashOffset?: number;
 	readonly receiveShadows?: boolean;
 	/**
 	 * Phong specular highlight color, Toon Fresnel rim tint, or (physical) a tint on the dielectric
@@ -452,6 +494,15 @@ export type BaseMaterialInput = Partial<
 	| 'depthWrite'
 		| 'visible'
 		| 'vertexColors'
+		| 'pointSize'
+		| 'sizeAttenuation'
+		| 'rotation'
+		| 'lineWidth'
+		| 'worldUnits'
+		| 'dashSize'
+		| 'gapSize'
+		| 'dashScale'
+		| 'dashOffset'
 		| 'alphaCutoff'
 		| 'receiveShadows'
 	>

@@ -63,6 +63,10 @@
       "types": "./dist/lib/gltf/index.d.ts",
       "import": "./dist/lib/gltf/index.js"
     },
+    "./primitives": {
+      "types": "./dist/lib/primitives/index.d.ts",
+      "import": "./dist/lib/primitives/index.js"
+    },
     "./interop-three": {
       "types": "./dist/lib/interop-three/index.d.ts",
       "import": "./dist/lib/interop-three/index.js"
