@@ -60,7 +60,18 @@ export type LightSnapshot =
 			readonly shadow?: LightShadowT;
 	  }
 	| { readonly kind: 'ambient-light'; readonly color: Vec3T; readonly intensity: number }
-	| { readonly kind: 'hemisphere-light'; readonly skyColor: Vec3T; readonly groundColor: Vec3T; readonly intensity: number };
+	| { readonly kind: 'hemisphere-light'; readonly skyColor: Vec3T; readonly groundColor: Vec3T; readonly intensity: number }
+	/**
+	 * `sh`: 27 numbers, the RGB of 9 spherical-harmonic radiance coefficients as in Three.js's `SphericalHarmonics3`. A new
+	 * probe defaults to uniform white light. `radius` makes it local: it lights meshes near its node, in place of scene-wide probes.
+	 */
+	| { readonly kind: 'light-probe'; readonly sh: readonly number[]; readonly intensity: number; readonly radius?: number }
+	/**
+	 * Local reflections in a box of `size` centered on the node (turning with it), fading out over `blend` past it.
+	 * The app captures them with `bakeReflectionProbes()`; until then a probe does nothing. `live` ones are captured
+	 * again every frame.
+	 */
+	| { readonly kind: 'reflection-probe'; readonly size: Vec3T; readonly blend?: number; readonly intensity: number; readonly live?: boolean };
 
 export type LightKind = LightSnapshot['kind'];
 
@@ -80,7 +91,7 @@ export type AttachmentSpec =
 			readonly instances?: readonly InstanceSpec[];
 	  }
 	| LightSpec
-	| { readonly kind: 'camera'; readonly fovDeg?: number; readonly near?: number; readonly far?: number; readonly reverseZ?: boolean };
+	| { readonly kind: 'camera'; readonly fovDeg?: number; readonly near?: number; readonly far?: number; readonly reverseZ?: boolean; /** Orthographic instead of perspective. */ readonly ortho?: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number; readonly zoom?: number } | { readonly halfHeight: number } };
 
 export interface NodeSpec {
 	readonly name?: string;
@@ -133,7 +144,7 @@ export type AttachmentSnapshot =
 			readonly triangles: number;
 	  }
 	| LightSnapshot
-	| { readonly kind: 'camera'; readonly fovDeg: number; readonly near: number; readonly far: number; readonly reverseZ: boolean };
+	| { readonly kind: 'camera'; readonly fovDeg: number; readonly near: number; readonly far: number; readonly reverseZ: boolean; readonly ortho?: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number; readonly zoom?: number } | { readonly halfHeight: number } };
 
 export interface NodeSnapshot {
 	readonly id: NodeId;

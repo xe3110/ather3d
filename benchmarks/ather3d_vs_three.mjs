@@ -15,25 +15,51 @@ const threeSrc = path.join( root, 'upstream/three.js/src/Three.js' );
 const meshBvhSrc = path.join( root, 'upstream/bench-deps/node_modules/three-mesh-bvh/src/index.js' );
 const hasMeshBvh = existsSync( meshBvhSrc );
 
-// 1. Bundle `examples/minimal-pbr-cube.ts` via esbuild and measure exact size
-const outFile = path.join( root, 'dist/minimal-pbr-cube.min.js' );
+// 1. Bundle `examples/minimal-pbr-cube.ts` via esbuild with code splitting (as Vite, Rollup and webpack do by
+// default) and measure what the app loads up front: its entry chunk and every chunk that one imports statically.
+// Chunks loaded on demand (such as the extra-map shader code) are reported separately.
+const cubeDir = path.join( root, 'dist/cube' );
+const metaFile = path.join( cubeDir, 'meta.json' );
 execFileSync(
 	path.join( root, 'node_modules/.bin/esbuild' ),
 	[
 		path.join( root, 'examples/minimal-pbr-cube.ts' ),
 		'--bundle',
 		'--minify',
+		'--splitting',
 		'--format=esm',
 		'--target=es2022',
-		`--outfile=${outFile}`,
+		`--outdir=${cubeDir}`,
+		'--entry-names=[name].min',
+		`--metafile=${metaFile}`,
 	],
 	{ stdio: 'inherit' },
 );
-const code = readFileSync( outFile );
-const gz = gzipSync( code, { level: 9 } );
-const br = brotliCompressSync( code );
-console.log( '=== 1. BUNDLE SIZE: ather3d minimal-pbr-cube.ts ===' );
-console.log( `Minified: ${( code.length / 1024 ).toFixed( 2 )} KB | Gzip (lvl 9): ${( gz.length / 1024 ).toFixed( 2 )} KB | Brotli: ${( br.length / 1024 ).toFixed( 2 )} KB` );
+const cubeOutputs = JSON.parse( readFileSync( metaFile, 'utf8' ) ).outputs;
+const upFront = new Set();
+const visitChunk = ( k ) => {
+
+	if ( upFront.has( k ) ) return;
+	upFront.add( k );
+	for ( const imp of cubeOutputs[ k ].imports ) if ( imp.kind === 'import-statement' ) visitChunk( imp.path );
+
+};
+visitChunk( Object.keys( cubeOutputs ).find( ( k ) => cubeOutputs[ k ].entryPoint ) );
+const sizes = ( keys ) => keys.reduce( ( s, k ) => {
+
+	const code = readFileSync( path.resolve( k ) );
+	return { min: s.min + code.length, gz: s.gz + gzipSync( code, { level: 9 } ).length, br: s.br + brotliCompressSync( code ).length };
+
+}, { min: 0, gz: 0, br: 0 } );
+const up = sizes( [ ...upFront ] );
+console.log( '=== 1. BUNDLE SIZE: ather3d minimal-pbr-cube.ts (loaded up front) ===' );
+console.log( `Minified: ${( up.min / 1024 ).toFixed( 2 )} KB | Gzip (lvl 9): ${( up.gz / 1024 ).toFixed( 2 )} KB | Brotli: ${( up.br / 1024 ).toFixed( 2 )} KB` );
+for ( const k of Object.keys( cubeOutputs ).filter( ( k ) => ! upFront.has( k ) && k.endsWith( '.js' ) ) ) {
+
+	const s = sizes( [ k ] );
+	console.log( `  on demand, ${path.basename( k )}: ${( s.min / 1024 ).toFixed( 2 )} KB minified, ${( s.gz / 1024 ).toFixed( 2 )} KB gzipped` );
+
+}
 
 // 2. Build a tiny benchmark module comparing ather3d BVH & dirty-epoch SceneGraph vs Three.js r188
 const benchOut = path.join( root, 'dist/ather3d_bench.mjs' );

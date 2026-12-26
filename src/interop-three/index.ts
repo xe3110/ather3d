@@ -1,9 +1,12 @@
-import { computeAABBFromPositions, type Vec3 } from '../math/index.ts';
+import { computeAABBFromPositions, multiplyMat4, type Mat4, type Vec3 } from '../math/index.ts';
 import {
 	SceneNode,
+	type CameraAttachment,
 	type GeometryData,
 	type LightAttachment,
 	type MaterialData,
+	type MeshAttachment,
+	type MorphTarget,
 	type ResourceHandle,
 	type SceneGraph,
 	type TextureData,
@@ -18,12 +21,14 @@ import {
 	physicalShading,
 	toonShading,
 	unlitShading,
-	useExtraMaps,
+	registerExtraMaps,
 	useShadingModel,
 	type MaterialTextureSlot,
 	type ShadingModel,
 	type ShadingModelDef,
 } from '../shading/index.ts';
+import { createExtraMaps } from '../shading/extra-maps.ts';
+import { imports } from './imported.ts';
 import { registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, type Renderer } from '../renderer/index.ts';
 
 /** Three.js material `type` → matching ather3d shading model. Anything else imports as PBR. */
@@ -40,6 +45,10 @@ const THREE_SHADING: Readonly<Record<string, ShadingModelDef>> = {
 export interface ThreeAttributeLike {
 	readonly array: ArrayLike<number> & ArrayBufferView;
 	readonly itemSize: number;
+	/** Integer data that stands for 0 to 1 (Three.js `normalized`), as 8- or 16-bit skin weights are. */
+	readonly normalized?: boolean;
+	/** A morph attribute's name (the glTF loader and Blender set it): the target's name. */
+	readonly name?: string;
 }
 
 export interface ThreeGeometryLike {
@@ -51,8 +60,29 @@ export interface ThreeGeometryLike {
 		/** The third UV set (r151+). Without `uv1`, the second set (older Three.js). */
 		readonly uv2?: ThreeAttributeLike;
 		readonly uv3?: ThreeAttributeLike;
+		/** A skinned mesh's 4 joint indices a vertex (into its skeleton's bones). */
+		readonly skinIndex?: ThreeAttributeLike;
+		/** A skinned mesh's 4 joint weights a vertex. */
+		readonly skinWeight?: ThreeAttributeLike;
+		/** Vertex colors, RGB or RGBA (linear), which materials with `vertexColors` multiply in. */
+		readonly color?: ThreeAttributeLike;
 	};
 	readonly index?: ThreeAttributeLike | null;
+	/** Morph targets (blend shapes): per target, its positions, normals and vertex colors. */
+	readonly morphAttributes?: { readonly position?: readonly ThreeAttributeLike[]; readonly normal?: readonly ThreeAttributeLike[]; readonly color?: readonly ThreeAttributeLike[] };
+	/** `true`: the targets hold offsets from the base shape (as glTF's do). `false` (Three.js's default): whole shapes. */
+	readonly morphTargetsRelative?: boolean;
+}
+
+/** A Three.js `Matrix4`: 16 column-major `elements`. */
+export interface ThreeMatrix4Like {
+	readonly elements: ArrayLike<number>;
+}
+
+/** A Three.js `Skeleton`: its bones (objects in the scene) and each one's inverse bind matrix. */
+export interface ThreeSkeletonLike {
+	readonly bones: readonly ThreeObject3DLike[];
+	readonly boneInverses: readonly ThreeMatrix4Like[];
 }
 
 /**
@@ -187,6 +217,8 @@ export interface ThreeTextureLike {
 
 export interface ThreeMaterialLike {
 	readonly type?: string;
+	readonly depthTest?: boolean;
+	readonly depthWrite?: boolean;
 	readonly color?: { readonly r: number; readonly g: number; readonly b: number };
 	readonly emissive?: { readonly r: number; readonly g: number; readonly b: number };
 	readonly emissiveIntensity?: number;
@@ -198,6 +230,10 @@ export interface ThreeMaterialLike {
 	readonly opacity?: number;
 	readonly transparent?: boolean;
 	readonly alphaTest?: number;
+	/** Multiply the color by the geometry's vertex colors. */
+	readonly vertexColors?: boolean;
+	/** `false` hides every mesh using the material, and its shadow. */
+	readonly visible?: boolean;
 	readonly side?: number;
 	readonly map?: ThreeTextureLike | null;
 	readonly alphaMap?: ThreeTextureLike | null;
@@ -266,6 +302,8 @@ export interface ThreeMaterialLike {
 
 export interface ThreeObject3DLike {
 	readonly name?: string;
+	/** Animation tracks may name an object by its `uuid` instead of its name. */
+	readonly uuid?: string;
 	readonly visible?: boolean;
 	readonly position: { readonly x: number; readonly y: number; readonly z: number };
 	readonly quaternion: { readonly x: number; readonly y: number; readonly z: number; readonly w: number };
@@ -295,6 +333,76 @@ export interface ThreeObject3DLike {
 	readonly penumbra?: number;
 	/** Directional / spot light target. Its `position` is read as a world position (true unless the target was re-parented). */
 	readonly target?: { readonly position: { readonly x: number; readonly y: number; readonly z: number } };
+	/** Light probe spherical harmonics (Three.js `LightProbe.sh`): 9 coefficients. */
+	readonly sh?: { readonly coefficients: readonly { readonly x: number; readonly y: number; readonly z: number }[] };
+	/** A `SkinnedMesh`'s skeleton. */
+	readonly skeleton?: ThreeSkeletonLike;
+	/** A `SkinnedMesh`'s bind matrix: the mesh's world matrix when it was bound to its skeleton. */
+	readonly bindMatrix?: ThreeMatrix4Like;
+	/** `'attached'` (default) or `'detached'`. */
+	readonly bindMode?: string;
+	/** A morphed mesh's weight for each morph target. */
+	readonly morphTargetInfluences?: ArrayLike<number>;
+	/** Morph target names → index, so animation tracks can name targets. */
+	readonly morphTargetDictionary?: Readonly<Record<string, number>>;
+	/** Euler angles, which `rotation` tracks animate (the import itself reads `quaternion`). */
+	readonly rotation?: { readonly x: number; readonly y: number; readonly z: number; readonly order?: string };
+	/** A `PerspectiveCamera`'s vertical field of view in degrees; a camera's `zoom` and clip planes. */
+	readonly fov?: number;
+	readonly zoom?: number;
+	readonly near?: number;
+	readonly far?: number;
+	/** An `OrthographicCamera`'s box, in its own space. */
+	readonly left?: number;
+	readonly right?: number;
+	readonly top?: number;
+	readonly bottom?: number;
+	/** Animation clips (Three.js `Object3D.animations`, where loaders and apps keep them); see `importThreeAnimations()`. */
+	readonly animations?: readonly ThreeAnimationClipLike[];
+}
+
+/** A Three.js `KeyframeTrack`, or its JSON. */
+export interface ThreeKeyframeTrackLike {
+	/** Which property it animates: `'Bone.quaternion'`, `'Face.morphTargetInfluences[smile]'`, `'Lamp.intensity'`, … */
+	readonly name: string;
+	readonly times: ArrayLike<number>;
+	/** Numbers; true/false for `'bool'` tracks; text for `'string'` ones. */
+	readonly values: ArrayLike<number | boolean | string>;
+	/** `'vector'`, `'quaternion'`, `'number'`, `'color'`, `'bool'` or `'string'` (Three.js `ValueTypeName`). */
+	readonly ValueTypeName?: string;
+	/** The JSON form's `ValueTypeName`. */
+	readonly type?: string;
+	/**
+	 * `2300` discrete, `2301` linear, `2302` smooth, `2303` Bezier (Three.js `getInterpolation()`); `undefined` when
+	 * the track has an interpolant of its own (`createInterpolant`).
+	 */
+	getInterpolation?(): number | undefined;
+	/** The JSON form's interpolation. */
+	readonly interpolation?: number;
+	/** A Bezier track's handles (`2303`): `[time, value]` per key and component. */
+	readonly settings?: { readonly inTangents?: ArrayLike<number>; readonly outTangents?: ArrayLike<number> };
+	/**
+	 * Three.js's interpolant factory. One of your own (a track whose `getInterpolation()` is `undefined`) is used as is:
+	 * the clip asks it for every value. The glTF loader marks cubic-spline tracks, whose values hold in-tangent,
+	 * value and out-tangent, with `isInterpolantFactoryMethodGLTFCubicSpline`.
+	 */
+	readonly createInterpolant?: ThreeInterpolantFactory | { readonly isInterpolantFactoryMethodGLTFCubicSpline?: boolean };
+}
+
+/** Three.js `KeyframeTrack.createInterpolant`: makes an `Interpolant` over the track's `times` and `values`. */
+export interface ThreeInterpolantFactory {
+	(this: ThreeKeyframeTrackLike, result?: Float32Array): { evaluate(time: number): ArrayLike<number> };
+	readonly isInterpolantFactoryMethodGLTFCubicSpline?: boolean;
+}
+
+/** A Three.js `AnimationClip`, or its JSON. */
+export interface ThreeAnimationClipLike {
+	readonly name: string;
+	/** In seconds; negative: until the last key. */
+	readonly duration?: number;
+	readonly tracks: readonly ThreeKeyframeTrackLike[];
+	/** `2500` normal, `2501` additive (Three.js `blendMode`). */
+	readonly blendMode?: number;
 }
 
 export interface ThreeColorLike {
@@ -310,6 +418,7 @@ const rgb = (c: ThreeColorLike | undefined): Vec3 => (c ? [c.r, c.g, c.b] : [1, 
  * anything that is not a supported light. Three.js multiplies ambient and hemisphere light by
  * the Lambert `1 / π` term and ather3d does not, so their intensities are divided by π to look
  * the same. Hemisphere lights always blend along world +Y here. Point-light shadows are dropped.
+ * Light probes keep their coefficients as they are.
  */
 export function importThreeLight(src: ThreeObject3DLike): LightAttachment | null {
 	const intensity = src.intensity ?? 1;
@@ -335,9 +444,37 @@ export function importThreeLight(src: ThreeObject3DLike): LightAttachment | null
 			return { kind: 'ambient-light', color: rgb(src.color), intensity: intensity / Math.PI };
 		case 'HemisphereLight':
 			return { kind: 'hemisphere-light', skyColor: rgb(src.color), groundColor: rgb(src.groundColor), intensity: intensity / Math.PI };
+		case 'LightProbe': {
+			const c = src.sh?.coefficients ?? [];
+			const sh = new Float32Array(27);
+			for (let j = 0; j < 9 && j < c.length; j++) sh.set([c[j]!.x, c[j]!.y, c[j]!.z], j * 3);
+			return { kind: 'light-probe', sh, intensity };
+		}
 		default:
 			return null;
 	}
+}
+
+/**
+ * A Three.js camera as a camera attachment. A `PerspectiveCamera` keeps its vertical `fov` (degrees) narrowed by
+ * `zoom`; an `OrthographicCamera` its box (`left`, `right`, `top`, `bottom`) and `zoom`, which shrinks the box about
+ * its center as in Three.js. Both keep their clip planes.
+ */
+export function importThreeCamera(src: ThreeObject3DLike): CameraAttachment {
+	const ortho = src.type === 'OrthographicCamera';
+	return {
+		kind: 'camera',
+		fovRad: threeFovRad(src.fov ?? 50, ortho ? 1 : (src.zoom ?? 1)),
+		near: src.near ?? 0.1,
+		far: src.far ?? 2000,
+		reverseZ: true,
+		...(ortho ? { ortho: { left: src.left ?? -1, right: src.right ?? 1, top: src.top ?? 1, bottom: src.bottom ?? -1, zoom: src.zoom ?? 1 } } : {}),
+	};
+}
+
+/** Three.js's effective vertical field of view, in radians: `fov` degrees, zoomed. */
+export function threeFovRad(fovDegrees: number, zoom: number): number {
+	return 2 * Math.atan(Math.tan((fovDegrees * Math.PI) / 360) / (zoom || 1));
 }
 
 /**
@@ -372,6 +509,58 @@ export function importThreeGeometry(src: ThreeGeometryLike): GeometryData {
 	const uvs2 = a.uv1 ? f32(a.uv2) : undefined;
 	const uvs3 = f32(a.uv3);
 
+	// Skinning: 4 joints and weights a vertex, as both libraries keep them.
+	const vertexCount = positions.length / 3;
+	let joints: Uint16Array | undefined;
+	let weights: Float32Array | undefined;
+	if (a.skinIndex?.itemSize === 4 && a.skinWeight?.itemSize === 4 && a.skinIndex.array.length >= vertexCount * 4 && a.skinWeight.array.length >= vertexCount * 4) {
+		const ji = a.skinIndex.array;
+		joints = ji instanceof Uint16Array ? ji : Uint16Array.from(ji);
+		const wa = a.skinWeight.array;
+		// Normalized integer weights stand for 0 to 1 (as glTF's 8- and 16-bit ones do).
+		const max = !a.skinWeight.normalized ? 1 : wa instanceof Uint8Array ? 255 : wa instanceof Uint16Array ? 65535 : wa instanceof Uint32Array ? 4294967295 : 1;
+		weights = wa instanceof Float32Array ? wa : Float32Array.from(wa, (w) => w / max);
+	}
+
+	// Morph targets: ather3d keeps offsets from the base shape; Three.js keeps those or (by default) whole shapes.
+	const morphTargets: MorphTarget[] = [];
+	const mp = src.morphAttributes?.position ?? [];
+	const mn = src.morphAttributes?.normal ?? [];
+	const relative = src.morphTargetsRelative === true;
+	const delta = (attr: ThreeAttributeLike | undefined, base: Float32Array | undefined): Float32Array | undefined => {
+		if (!attr || attr.itemSize !== 3 || attr.array.length < vertexCount * 3) return undefined;
+		const arr = attr.array instanceof Float32Array ? attr.array : Float32Array.from(attr.array);
+		if (relative) return arr;
+		if (!base) return undefined;
+		const out = new Float32Array(vertexCount * 3);
+		for (let i = 0; i < out.length; i++) out[i] = arr[i]! - base[i]!;
+		return out;
+	};
+	const baseNormals = src.attributes.normal?.array instanceof Float32Array ? normals : undefined;
+	// Vertex colors as RGBA floats (alpha 1 for RGB, or 0 for a morph target's RGB offset); normalized integers stand for 0 to 1.
+	const rgba = (attr: ThreeAttributeLike | undefined, alpha: number): Float32Array | undefined => {
+		if (!attr || (attr.itemSize !== 3 && attr.itemSize !== 4) || attr.array.length < vertexCount * attr.itemSize) return undefined;
+		const v = attr.array;
+		const max = !attr.normalized ? 1 : v instanceof Uint8Array || v instanceof Uint8ClampedArray ? 255 : v instanceof Uint16Array ? 65535 : v instanceof Int8Array ? 127 : v instanceof Int16Array ? 32767 : 1;
+		const out = new Float32Array(vertexCount * 4).fill(alpha);
+		for (let i = 0; i < vertexCount; i++) for (let c = 0; c < attr.itemSize; c++) out[i * 4 + c] = Math.max(-1, v[i * attr.itemSize + c]! / max);
+		return out;
+	};
+	const colors = rgba(a.color, 1);
+	const mc = src.morphAttributes?.color ?? [];
+	for (let t = 0; t < Math.max(mp.length, mn.length, mc.length); t++) {
+		const p = delta(mp[t], positions);
+		const n = delta(mn[t], baseNormals);
+		// A color target: an offset, or (by default) whole colors, from which the base colors are taken away.
+		let c = rgba(mc[t], relative ? 0 : 1);
+		if (c && !relative) {
+			if (!colors) c = undefined;
+			else for (let i = 0; i < c.length; i++) c[i] = c[i]! - colors[i]!;
+		}
+		const name = (mp[t] ?? mn[t] ?? mc[t])?.name;
+		morphTargets.push({ ...(name ? { name } : {}), ...(p ? { positions: p } : {}), ...(n ? { normals: n } : {}), ...(c ? { colors: c } : {}) });
+	}
+
 	return {
 		positions,
 		normals,
@@ -379,6 +568,9 @@ export function importThreeGeometry(src: ThreeGeometryLike): GeometryData {
 		...(uvs1 ? { uvs1 } : {}),
 		...(uvs2 ? { uvs2 } : {}),
 		...(uvs3 ? { uvs3 } : {}),
+		...(colors ? { colors } : {}),
+		...(joints && weights ? { joints, weights } : {}),
+		...(morphTargets.length > 0 ? { morphTargets } : {}),
 		indices,
 		bounds: computeAABBFromPositions(positions),
 	};
@@ -494,6 +686,17 @@ function threeUVMatrix(tex: ThreeTextureLike, h: ResourceHandle<TextureData>): U
 	return tex.flipY && !h.value.cube && !rowFlipped.has(h.value) ? [m[0], -m[1], m[2], -m[3], m[4], 1 - m[5]] : m;
 }
 
+/** While importThreeScene imports a material: told of each texture slot, so texture tracks can redo its transform. */
+let textureSink: ((tex: ThreeTextureLike, slot: MaterialTextureSlot, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1) => void) | null = null;
+
+/** The values Three.js builds a texture's UV transform from, which texture tracks animate. */
+export interface ThreeTextureState {
+	offset: [number, number];
+	repeat: [number, number];
+	center: [number, number];
+	rotation: number;
+}
+
 function threeTextureTransform(tex: ThreeTextureLike, h: ResourceHandle<TextureData>, defaultChannel: 0 | 1 = 0): TextureTransform | undefined {
 	const c = tex.channel;
 	const ch = c === 0 || c === 1 || c === 2 || c === 3 ? c : defaultChannel;
@@ -521,7 +724,8 @@ export function importThreeMaterial(
 ): MaterialData {
 	const def = THREE_SHADING[src?.type ?? ''];
 	if (def) useShadingModel(def);
-	useExtraMaps();
+	// Installed at once (not loaded on demand): imported scenes draw their bump, light and environment maps from the first frame.
+	registerExtraMaps(createExtraMaps);
 	const shading: ShadingModel = def?.name ?? 'pbr';
 	const resolve = options?.resolveTexture;
 	const transforms: Partial<Record<MaterialTextureSlot, TextureTransform>> = {};
@@ -536,6 +740,7 @@ export function importThreeMaterial(
 		if (!h) return undefined;
 		const xf = threeTextureTransform(tex, h, defaultChannel);
 		if (xf) transforms[slot] = xf;
+		textureSink?.(tex, slot, h, defaultChannel);
 		return h;
 	};
 
@@ -599,6 +804,10 @@ export function importThreeMaterial(
 		// onto the mesh attachment, so every imported material allows it.
 		castsShadow: true,
 		...(src?.side === 2 ? { doubleSided: true } : {}),
+		...(src?.depthTest === false ? { depthTest: false } : {}),
+		...(src?.depthWrite === false ? { depthWrite: false } : {}),
+		...(src?.visible === false ? { visible: false } : {}),
+		...(src?.vertexColors ? { vertexColors: true } : {}),
 		...(src?.emissive
 			? { emissiveFactor: [src.emissive.r * emScale, src.emissive.g * emScale, src.emissive.b * emScale] as [number, number, number] }
 			: {}),
@@ -671,6 +880,35 @@ export function importThreeMaterial(
 	};
 }
 
+/**
+ * `mesh` with `obj`'s skeleton as its skin, if every bone was imported. Three.js skins a vertex by
+ * `bindMatrixInverse · bone.matrixWorld · boneInverse · bindMatrix`, and with the default `'attached'` bind mode
+ * `bindMatrixInverse` is the mesh's inverse world matrix, so `boneInverse · bindMatrix` is exactly ather3d's
+ * inverse bind matrix. With `'detached'`, `bindMatrixInverse` stays `inverse(bindMatrix)`, which the skin's
+ * `bindMatrix` reproduces.
+ */
+function withSkin(obj: ThreeObject3DLike, mesh: MeshAttachment, nodes: ReadonlyMap<ThreeObject3DLike, SceneNode>): MeshAttachment {
+	const { bones, boneInverses } = obj.skeleton!;
+	const joints: SceneNode[] = [];
+	for (const bone of bones) {
+		const joint = nodes.get(bone);
+		if (!joint) {
+			console.warn(`ather3d/interop-three: bone "${bone.name ?? ''}" of skinned mesh "${obj.name ?? ''}" is outside the imported scene, so the mesh imports unskinned`);
+			return mesh;
+		}
+		joints.push(joint);
+	}
+	const bind = (obj.bindMatrix?.elements ?? IDENTITY) as Mat4;
+	const ibms = new Float32Array(bones.length * 16);
+	const m = new Float32Array(16);
+	for (let j = 0; j < bones.length; j++) ibms.set(multiplyMat4(m, (boneInverses[j]?.elements ?? IDENTITY) as Mat4, bind), j * 16);
+	// Detached: Three.js keeps bindMatrixInverse = inverse(bindMatrix), fixed, instead of the mesh's inverse world matrix.
+	const detached = obj.bindMode === 'detached' && obj.bindMatrix ? { bindMatrix: Float32Array.from(bind) } : {};
+	return { ...mesh, skin: { joints, inverseBindMatrices: ibms, ...detached } };
+}
+
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
 /** Recursively imports a duck-typed Three.js scene graph into an `ather3d` `SceneGraph`. */
 export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, options: ImportThreeOptions = {}): SceneNode {
 	const geomCache = new WeakMap<ThreeGeometryLike, ReturnType<typeof target.registry.create<GeometryData>>>();
@@ -678,6 +916,11 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 	const texSrgbCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
 	const texLinearCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
 	const builderHandles: Array<{ release(): void }> = [];
+	const nodes = new Map<ThreeObject3DLike, SceneNode>();
+	const materials = new Map<ThreeMaterialLike, ResourceHandle<MaterialData>>();
+	const textureUses = new Map<ThreeTextureLike, Array<{ data: MaterialData; slot: MaterialTextureSlot; h: ResourceHandle<TextureData>; channel: 0 | 1 }>>();
+	// Skinned meshes get their attachment once every bone has a node.
+	const skinned: Array<{ obj: ThreeObject3DLike; node: SceneNode; mesh: MeshAttachment }> = [];
 
 	const resolveTexture = (tex: ThreeTextureLike, srgb: boolean): ResourceHandle<TextureData> | undefined => {
 		if (options.resolveTexture) return options.resolveTexture(tex, srgb);
@@ -733,6 +976,7 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 
 		const light = importThreeLight(obj);
 		if (light) node.attach(light);
+		else if (obj.type === 'PerspectiveCamera' || obj.type === 'OrthographicCamera') node.attach(importThreeCamera(obj));
 		else if (obj.geometry) {
 			let gHandle = geomCache.get(obj.geometry);
 			if (!gHandle) {
@@ -741,7 +985,8 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 					gHandle = uploadGeometry(target, options.renderer, `three:geom:${obj.name ?? ''}`, data);
 				} else {
 					let bytes = data.positions.byteLength + data.normals.byteLength + data.indices.byteLength;
-					for (const uvs of [data.uvs, data.uvs1, data.uvs2, data.uvs3]) bytes += uvs?.byteLength ?? 0;
+					for (const arr of [data.uvs, data.uvs1, data.uvs2, data.uvs3, data.colors, data.joints, data.weights]) bytes += arr?.byteLength ?? 0;
+					for (const t of data.morphTargets ?? []) bytes += (t.positions?.byteLength ?? 0) + (t.normals?.byteLength ?? 0);
 					gHandle = target.registry.create(`three:geom:${obj.name ?? ''}`, data, bytes, () => {});
 				}
 				geomCache.set(obj.geometry, gHandle);
@@ -750,19 +995,37 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 			const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
 			let mHandle = rawMat ? matCache.get(rawMat) : undefined;
 			if (!mHandle) {
-				const mData = importThreeMaterial(rawMat, { resolveTexture });
+				const slots: Array<[ThreeTextureLike, MaterialTextureSlot, ResourceHandle<TextureData>, 0 | 1]> = [];
+				textureSink = (...use) => void slots.push(use);
+				let mData: MaterialData;
+				try {
+					mData = importThreeMaterial(rawMat, { resolveTexture });
+				} finally {
+					textureSink = null;
+				}
+				for (const [tex, slot, h, channel] of slots) {
+					let uses = textureUses.get(tex);
+					if (!uses) textureUses.set(tex, (uses = []));
+					uses.push({ data: mData, slot, h, channel });
+				}
 				mHandle = registerMaterial(target, `three:mat:${obj.name ?? ''}`, mData);
 				if (rawMat) matCache.set(rawMat, mHandle);
 				builderHandles.push(mHandle);
 			}
-			node.attach({
+			if (rawMat) materials.set(rawMat, mHandle);
+			const influences = obj.morphTargetInfluences;
+			const mesh: MeshAttachment = {
 				kind: 'mesh',
 				geometry: gHandle,
 				material: mHandle,
 				castShadow: obj.castShadow ?? false,
 				receiveShadow: obj.receiveShadow ?? false,
-			});
+				...(influences && influences.length > 0 && gHandle.value.morphTargets ? { morphWeights: Float32Array.from(influences) } : {}),
+			};
+			if (obj.skeleton && gHandle.value.joints) skinned.push({ obj, node, mesh });
+			else node.attach(mesh);
 		}
+		nodes.set(obj, node);
 
 		for (let i = 0; i < obj.children.length; i++) {
 			node.add(convert(obj.children[i]!));
@@ -771,8 +1034,29 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 	};
 
 	const importedRoot = convert(root);
+	for (const { obj, node, mesh } of skinned) node.attach(withSkin(obj, mesh, nodes));
+	const retexture = (tex: ThreeTextureLike, st: ThreeTextureState): void => {
+		// The animated values win, even on a texture with matrixAutoUpdate: false, whose fixed matrix Three.js keeps
+		// (so that there, animating its offset silently does nothing).
+		const moved: ThreeTextureLike = { ...tex, matrixAutoUpdate: true, offset: { x: st.offset[0], y: st.offset[1] }, repeat: { x: st.repeat[0], y: st.repeat[1] }, center: { x: st.center[0], y: st.center[1] }, rotation: st.rotation };
+		for (const { data, slot, h, channel } of textureUses.get(tex) ?? []) {
+			const xf = threeTextureTransform(moved, h, channel);
+			const all = { ...data.textureTransforms };
+			if (xf) all[slot] = xf;
+			else delete all[slot];
+			(data as { textureTransforms?: MaterialData['textureTransforms'] }).textureTransforms = all;
+		}
+	};
+	imports.set(importedRoot, { threeRoot: root, nodes, materials, textures: textureUses, retexture });
 	// Release temporary builder references now that nodes, materials, and scene.environment retain their handles.
 	for (const h of builderHandles) h.release();
 	target.add(importedRoot);
 	return importedRoot;
 }
+
+export {
+	importThreeAnimations,
+	type ImportThreeAnimationsOptions,
+	type ImportedThreeAnimations,
+	type SkippedThreeTrack,
+} from './animations.ts';

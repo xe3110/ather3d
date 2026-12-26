@@ -86,7 +86,9 @@ function finiteTuple(v: unknown, len: number, what: string): number[] {
 	return v as number[];
 }
 
-const LIGHT_KINDS: ReadonlySet<string> = new Set(['directional-light', 'point-light', 'spot-light', 'ambient-light', 'hemisphere-light']);
+const LIGHT_KINDS: ReadonlySet<string> = new Set(['directional-light', 'point-light', 'spot-light', 'ambient-light', 'hemisphere-light', 'light-probe', 'reflection-probe']);
+/** The first SH coefficient of uniform radiance 1 (√(4π) × Y00 = 2√π); a probe's other coefficients are then 0. */
+const SH_UNIFORM = 2 * Math.sqrt(Math.PI);
 const isLight = (a: NodeAttachment | null): a is LightAttachment => a !== null && LIGHT_KINDS.has(a.kind);
 
 /** Copies a light attachment into its wire form (fresh arrays, nothing shared with the scene). */
@@ -96,6 +98,10 @@ function lightSnapshot(a: LightAttachment): LightSnapshot {
 			return { kind: a.kind, skyColor: vec3(a.skyColor), groundColor: vec3(a.groundColor), intensity: a.intensity };
 		case 'ambient-light':
 			return { kind: a.kind, color: vec3(a.color), intensity: a.intensity };
+		case 'light-probe':
+			return { kind: a.kind, sh: Array.from(a.sh), intensity: a.intensity, ...(a.radius !== undefined ? { radius: a.radius } : {}) };
+		case 'reflection-probe':
+			return { kind: a.kind, size: vec3(a.size), intensity: a.intensity ?? 1, ...(a.blend !== undefined ? { blend: a.blend } : {}), ...(a.live ? { live: true } : {}) };
 		case 'point-light':
 			return { ...a, color: vec3(a.color) };
 		case 'directional-light':
@@ -154,6 +160,14 @@ function lightFromSpec(spec: LightSpec): LightAttachment {
 			return { kind: spec.kind, color: color(spec.color, 'color'), intensity };
 		case 'hemisphere-light':
 			return { kind: spec.kind, skyColor: color(spec.skyColor, 'skyColor'), groundColor: color(spec.groundColor, 'groundColor'), intensity };
+		case 'light-probe':
+			return { kind: spec.kind, sh: spec.sh === undefined ? [SH_UNIFORM, SH_UNIFORM, SH_UNIFORM, ...new Array<number>(24).fill(0)] : [...finiteTuple(spec.sh, 27, 'sh')], intensity, ...opt('radius', spec.radius, 'radius') };
+		case 'reflection-probe': {
+			const size = spec.size === undefined ? invalid('reflection-probe.size is required') : (finiteTuple(spec.size, 3, 'size') as Vec3T);
+			if (size.some((v) => v <= 0)) invalid('size must be positive');
+			if (spec.live !== undefined && typeof spec.live !== 'boolean') invalid('live must be a boolean');
+			return { kind: spec.kind, size, intensity, ...opt('blend', spec.blend, 'blend'), ...(spec.live ? { live: true } : {}) };
+		}
 	}
 }
 
@@ -308,7 +322,7 @@ export class DevtoolsSession implements Disposable {
 					triangles: a.geometry.isDisposed ? 0 : (a.geometry.value.indices.length / 3) * instanceCountOf(a),
 				};
 			case 'camera':
-				return { kind: 'camera', fovDeg: a.fovRad / DEG, near: a.near, far: a.far, reverseZ: a.reverseZ };
+				return { kind: 'camera', fovDeg: a.fovRad / DEG, near: a.near, far: a.far, reverseZ: a.reverseZ, ...(a.ortho ? { ortho: a.ortho } : {}) };
 			default:
 				return lightSnapshot(a);
 		}
@@ -466,11 +480,15 @@ export class DevtoolsSession implements Disposable {
 			case 'spot-light':
 			case 'ambient-light':
 			case 'hemisphere-light':
+			case 'light-probe':
+			case 'reflection-probe':
 				return lightFromSpec(spec);
 			case 'camera': {
 				const fovDeg = spec.fovDeg ?? 55;
 				if (!(fovDeg > 0 && fovDeg < 180)) return invalid('camera.fovDeg must be in (0, 180)');
-				return { kind: 'camera', fovRad: fovDeg * DEG, near: spec.near ?? 0.1, far: spec.far ?? 1000, reverseZ: spec.reverseZ ?? true };
+				const o = spec.ortho;
+				if (o && !('halfHeight' in o ? o.halfHeight > 0 : o.right !== o.left && o.top !== o.bottom && (o.zoom ?? 1) > 0)) return invalid('camera.ortho must be a non-empty box (or halfHeight > 0)');
+				return { kind: 'camera', fovRad: fovDeg * DEG, near: spec.near ?? 0.1, far: spec.far ?? 1000, reverseZ: spec.reverseZ ?? true, ...(o ? { ortho: o } : {}) };
 			}
 			default:
 				return invalid(`unknown attachment kind "${(spec as { kind: string }).kind}"`);

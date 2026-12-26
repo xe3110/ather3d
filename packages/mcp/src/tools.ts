@@ -99,6 +99,30 @@ export const attachmentSchema: JsonSchema = {
 		{ type: 'object', properties: { kind: { const: 'hemisphere-light' }, skyColor: vec3, groundColor: vec3, intensity: nonNeg }, required: ['kind'], additionalProperties: false },
 		{
 			type: 'object',
+			properties: {
+				kind: { const: 'light-probe' },
+				sh: { type: 'array', items: { type: 'number' }, minItems: 27, maxItems: 27, description: 'RGB of 9 spherical-harmonic radiance coefficients (Three.js SphericalHarmonics3 order and scale); default uniform white' },
+				intensity: nonNeg,
+				radius: { type: 'number', exclusiveMinimum: 0, description: 'makes the probe local: it lights meshes within this distance of its node, in place of scene-wide probes' },
+			},
+			required: ['kind'],
+			additionalProperties: false,
+		},
+		{
+			type: 'object',
+			description: 'local reflections; the app captures them with bakeReflectionProbes(), and until then the probe does nothing',
+			properties: {
+				kind: { const: 'reflection-probe' },
+				size: { type: 'array', items: { type: 'number', exclusiveMinimum: 0 }, minItems: 3, maxItems: 3, description: 'box size in world units, centered on the node: where the probe applies, and the walls reflections are projected onto' },
+				blend: { ...nonNeg, description: 'fade-out distance past the box (default 1)' },
+				intensity: nonNeg,
+				live: { type: 'boolean', description: 'capture it again every frame, so its reflections follow the scene (costly: six scene renders a frame)' },
+			},
+			required: ['kind', 'size'],
+			additionalProperties: false,
+		},
+		{
+			type: 'object',
 			properties: { kind: { const: 'camera' }, fovDeg: { type: 'number', exclusiveMinimum: 0, maximum: 179 }, near: { type: 'number', exclusiveMinimum: 0 }, far: { type: 'number', exclusiveMinimum: 0 }, reverseZ: { type: 'boolean' } },
 			required: ['kind'],
 			additionalProperties: false,

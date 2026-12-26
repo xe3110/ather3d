@@ -157,7 +157,7 @@ export function perspectiveZeroToOne(
 	return out;
 }
 
-/** WebGPU `[0, 1]` orthographic projection (ideal for directional shadow maps). */
+/** WebGPU `[0, 1]` (or, with `reverseZ`, `[1, 0]`) right-handed orthographic projection. */
 export function orthoZeroToOne(
 	out: Mat4,
 	left: number,
@@ -166,14 +166,15 @@ export function orthoZeroToOne(
 	top: number,
 	near: number,
 	far: number,
+	reverseZ = false,
 ): Mat4 {
 	out.fill(0);
 	out[0] = 2 / (right - left);
 	out[5] = 2 / (top - bottom);
-	out[10] = 1 / (near - far);
+	out[10] = reverseZ ? 1 / (far - near) : 1 / (near - far);
 	out[12] = -(right + left) / (right - left);
 	out[13] = -(top + bottom) / (top - bottom);
-	out[14] = near / (near - far);
+	out[14] = reverseZ ? far / (far - near) : near / (near - far);
 	out[15] = 1;
 	return out;
 }

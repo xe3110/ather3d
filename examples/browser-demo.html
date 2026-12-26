@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ather3d — WebGPU & WebGL2 Browser Demo</title>
-  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, image-based lighting, HDR sky backgrounds, bump and alpha-tested maps, textures and instancing, with a 22.2 KB gzipped core." />
+  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, image-based lighting, HDR sky backgrounds, bump and alpha-tested maps, textures, instancing and animation (skins, morph targets, Three.js clips), with a 23.4 KB gzipped core." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <style>
     html, body { margin: 0; height: 100%; background: #0f141c; color: #e6edf3; font-family: system-ui, sans-serif; overflow: hidden; }
@@ -14,6 +14,22 @@
     #hud a { color: #9cc2ff; }
     #hud .switch { margin-left: 4px; }
     #hud.error { border-color: #d46a6a; }
+    #nav { position: fixed; top: 12px; right: 12px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 46vw; }
+    #nav a { color: #e6edf3; text-decoration: none; background: rgba(15, 20, 28, 0.78); border: 1px solid rgba(255,255,255,0.12); border-radius: 999px; padding: 5px 11px; font-size: 13px; }
+    #nav a:hover { border-color: #9cc2ff; }
+    #nav a[aria-current="page"] { background: #2f6fd6; border-color: #2f6fd6; }
+    #panel { position: fixed; left: 12px; bottom: 12px; width: min(440px, calc(100vw - 24px)); max-height: 56vh; overflow: auto; background: rgba(15, 20, 28, 0.86); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 1.45; }
+    #panel h2 { margin: 0 0 8px; font-size: 15px; }
+    #panel button { font: inherit; color: #e6edf3; background: #1d2633; border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; padding: 5px 10px; margin: 0 6px 6px 0; cursor: pointer; }
+    #panel button:hover { border-color: #9cc2ff; }
+    #panel button[aria-pressed="true"], #panel button[aria-checked="true"] { background: #2f6fd6; border-color: #2f6fd6; }
+    #panel .choice { display: inline; }
+    #panel .readout { margin: 4px 0 8px; color: #9cc2ff; font-variant-numeric: tabular-nums; min-height: 1.45em; }
+    #panel .readout:empty { display: none; }
+    #panel .info p { margin: 6px 0; color: #c4ceda; }
+    #panel .info ul { margin: 4px 0; padding-left: 18px; color: #c4ceda; }
+    #panel code { color: #ffd28a; }
+    @media (max-width: 720px) { #nav { position: fixed; top: auto; bottom: calc(56vh + 24px); left: 12px; right: 12px; max-width: none; justify-content: flex-start; } }
   </style>
 </head>
 <body>
@@ -25,8 +41,10 @@
     <a href="https://www.npmjs.com/package/ather3d">npm</a>
     <a id="switch" class="switch" href="?backend=webgl2">Try WebGL2</a>
   </div>
+  <nav id="nav" aria-label="Demos"></nav>
+  <section id="panel" hidden></section>
   <script type="module">
-    import { mountBrowserDemo } from '../dist/browser-demo.js';
+    import { startDemo } from '../dist/browser-demo.js';
     const canvas = document.getElementById('c');
     const hud = document.getElementById('hud');
     const status = document.getElementById('status');
@@ -36,15 +54,18 @@
     };
     resize();
     window.addEventListener('resize', resize);
-    const preferred = new URLSearchParams(location.search).get('backend') === 'webgl2' ? 'webgl2' : 'webgpu';
+    const params = new URLSearchParams(location.search);
+    const preferred = params.get('backend') === 'webgl2' ? 'webgl2' : 'webgpu';
     try {
-      const demo = await mountBrowserDemo(canvas, preferred);
-      status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
+      const demo = await startDemo({ canvas, preferred, status, nav: document.getElementById('nav'), panel: document.getElementById('panel') });
+      // The backend switch keeps the route.
       const sw = document.getElementById('switch');
+      const other = new URLSearchParams(location.search);
       if (demo.backendKind === 'webgl2') {
         sw.textContent = 'Try WebGPU';
-        sw.href = '?';
-      }
+        other.delete('backend');
+      } else other.set('backend', 'webgl2');
+      sw.href = location.pathname + (other.size ? `?${other}` : '');
     } catch (err) {
       hud.classList.add('error');
       status.textContent = `ather3d could not start: ${err instanceof Error ? err.message : String(err)}. This demo needs WebGPU or WebGL 2.`;

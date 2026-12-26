@@ -1,4 +1,5 @@
 import type { ResourceHandle, SceneGraph, TextureData } from '../core/index.ts';
+import { encodeF16 } from '../hal/index.ts';
 import { createMat4 } from '../math/index.ts';
 import { createPrefilterShaders, FRAME_LAYOUT } from '../shading/index.ts';
 import { adoptTexture, uploadTexture, type Renderer } from './index.ts';
@@ -21,15 +22,16 @@ const SAMPLES = 64;
  * Prefilters an environment for image-based lighting, like Three.js's `PMREMGenerator`: the result is an
  * `rgba16float` cube whose mip levels hold the environment's reflection at rising roughness (GGX, from
  * mirror at level 0 to fully rough at the 16×16 level), then its diffuse irradiance (8×8 and below, from 9
- * spherical-harmonic terms). Set it as `scene.environment` or a material's `envMapTexture`; it needs
- * `useExtraMaps()` like any environment map.
+ * spherical-harmonic terms). Set it as `scene.environment` or a material's `envMapTexture`; like any environment map, its shader
+ * code loads on demand (see `useExtraMaps()`).
  *
  * `source` is a 2:1 equirectangular image or a cube texture (`cube: true`), in `rgba8unorm`,
  * `rgba8unorm-srgb` or `rgba16float`. Converting it to a cube, its mips and the spherical harmonics run on
  * the CPU. The GGX blur, the costly part, runs on the GPU when it can render to float textures, and
  * otherwise (or with `cpu: true`) on the CPU, with the same samples.
  *
- * A GPU-made result lives only on the GPU: after a device loss, call this again.
+ * A GPU-made result keeps its source cube on the CPU in half floats (about as much memory as the result takes on the GPU), and the renderer
+ * filters it again by itself after a device loss, before the next frame draws.
  */
 export function prefilterEnvironment(
 	scene: SceneGraph,
@@ -55,33 +57,39 @@ export function prefilterEnvironment(
 	const sh = irradianceSH(radiance[shLevel]!, size >> shLevel);
 
 	if (onGPU) {
-		const src = b.createTexture({ label: `${label}:radiance`, width: size, height: size, format: 'rgba16float', usage: 'sampled', cube: true, initialData: radiance[0]!, mipLevels: radiance.slice(1) });
 		const out = b.createTexture({ label, width: size, height: size, format: 'rgba16float', usage: 'render-target', cube: true, mipLevelCount: levels });
+		// Kept as half floats, to filter again after a device loss.
+		const kept = radiance.map((l) => encodeF16(l));
+		// Shaders live as long as the backend (and come back after a device loss by themselves): made once.
 		const shader = b.createShader({ label: 'ather3d:prefilter', ...createPrefilterShaders() });
-		const pipe = b.createPipeline({ label: 'ather3d:prefilter', shaderId: shader, cullMode: 'none', depthWrite: false, shadowPass: true, colorTarget: 'rgba16float', depthTest: false });
-		const vb = b.createBuffer({ label: 'ather3d:fullscreenTri', byteLength: 96, usage: 'vertex', initialData: new Float32Array([-1, -1, 0, 0, 0, 0, 0, 0, 3, -1, 0, 0, 0, 0, 0, 0, -1, 3, 0, 0, 0, 0, 0, 0]) });
-		const ib = b.createBuffer({ label: 'ather3d:fullscreenTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
-		const fu = new Float32Array(FRAME_LAYOUT.size);
-		for (let j = 0; j < 9; j++) fu.set(sh.subarray(j * 3, j * 3 + 3), FRAME_LAYOUT.lights + j * 4);
-		const identity = createMat4();
-		for (let level = 0; level < levels; level++) {
-			for (let face = 0; face < 6; face++) {
-				fu.set([face, level < specLevels ? level / (specLevels - 1) : -1, size, size >> level], FRAME_LAYOUT.shadowParams);
-				b.setFrameUniforms(fu, src);
-				b.beginPass({ label: `${label}:L${level}F${face}`, kind: 'shadow', clearColor: [0, 0, 0, 1], colorTexture: out, colorFace: face, colorMip: level });
-				b.bindPipeline(pipe);
-				b.setObjectUniforms(identity, identity);
-				b.bindGeometry(vb, ib, 'uint16');
-				b.drawIndexed(3);
-				b.endPass();
+		const filter = (): void => {
+			const src = b.createTexture({ label: `${label}:radiance`, width: size, height: size, format: 'rgba16float', usage: 'sampled', cube: true, initialData: kept[0]!, mipLevels: kept.slice(1) });
+			const pipe = b.createPipeline({ label: 'ather3d:prefilter', shaderId: shader, cullMode: 'none', depthWrite: false, shadowPass: true, colorTarget: 'rgba16float', depthTest: false });
+			const vb = b.createBuffer({ label: 'ather3d:fullscreenTri', byteLength: 96, usage: 'vertex', initialData: new Float32Array([-1, -1, 0, 0, 0, 0, 0, 0, 3, -1, 0, 0, 0, 0, 0, 0, -1, 3, 0, 0, 0, 0, 0, 0]) });
+			const ib = b.createBuffer({ label: 'ather3d:fullscreenTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
+			const fu = new Float32Array(FRAME_LAYOUT.size);
+			for (let j = 0; j < 9; j++) fu.set(sh.subarray(j * 3, j * 3 + 3), FRAME_LAYOUT.lights + j * 4);
+			const identity = createMat4();
+			for (let level = 0; level < levels; level++) {
+				for (let face = 0; face < 6; face++) {
+					fu.set([face, level < specLevels ? level / (specLevels - 1) : -1, size, size >> level], FRAME_LAYOUT.shadowParams);
+					b.setFrameUniforms(fu, src);
+					b.beginPass({ label: `${label}:L${level}F${face}`, kind: 'shadow', clearColor: [0, 0, 0, 1], colorTexture: out, colorFace: face, colorMip: level });
+					b.bindPipeline(pipe);
+					b.setObjectUniforms(identity, identity);
+					b.bindGeometry(vb, ib, 'uint16');
+					b.drawIndexed(3);
+					b.endPass();
+				}
 			}
-		}
-		b.destroyPipeline(pipe);
-		b.destroyBuffer(vb);
-		b.destroyBuffer(ib);
-		b.destroyTexture(src);
+			b.destroyPipeline(pipe);
+			b.destroyBuffer(vb);
+			b.destroyBuffer(ib);
+			b.destroyTexture(src);
+		};
+		filter();
 		const data: TextureData = { width: size, height: size, format: 'rgba16float', data: new Float32Array(0), cube: true };
-		return adoptTexture(scene, renderer, label, data, out, (size * size * 6 * 8 * 4) / 3);
+		return adoptTexture(scene, renderer, label, data, out, (size * size * 6 * 8 * 4) / 3, filter);
 	}
 
 	const out: Float32Array[] = [];
@@ -149,7 +157,7 @@ function linearPixels(t: TextureData): Float32Array {
 		for (let i = 0; i < d.length; i++) out[i] = halfToFloat(d[i]!);
 		return out;
 	}
-	if (t.format !== 'rgba8unorm' && t.format !== 'rgba8unorm-srgb') throw new Error(`ather3d: prefilterEnvironment can't read ${t.format} textures.`);
+	if (t.format !== 'rgba8unorm' && t.format !== 'rgba8unorm-srgb') throw new Error(`ather3d: environment textures can't be ${t.format} (use rgba8unorm, rgba8unorm-srgb or rgba16float).`);
 	const srgb = t.format === 'rgba8unorm-srgb';
 	const lut = new Float32Array(256);
 	for (let i = 0; i < 256; i++) {
@@ -240,12 +248,30 @@ const SH_K = [1 / 4, 1 / 2, 1 / 2, 1 / 2, 15 / 16, 15 / 16, 5 / 64, 15 / 16, 15 
  * polynomial `shTerms(n)` takes so that their sum is irradiance ÷ π at `n` (Ramamoorthi & Hanrahan).
  */
 function irradianceSH(level: Float32Array, w: number): Float32Array {
+	return Float32Array.from(projectSH(level, w), (v, j) => (v * SH_K[(j / 3) | 0]!) / Math.PI);
+}
+
+/** Per term and channel, the integral of the level's radiance times the polynomial `shTerms`. */
+function projectSH(level: Float32Array, w: number): Float64Array {
 	const L = new Float64Array(27);
 	eachTexel(w, (o, x, y, z, len) => {
 		const t = shTerms(x, y, z), solid = 4 / (w * w * len ** 3);
 		for (let j = 0; j < 27; j++) L[j] = L[j]! + level[o + (j % 3)]! * t[(j / 3) | 0]! * solid;
 	});
-	return Float32Array.from(L, (v, j) => (v * SH_K[(j / 3) | 0]!) / Math.PI);
+	return L;
+}
+
+/** The real SH basis constants of the 9 terms (Y00, Y1m, Y2m), which Three.js's coefficients include. */
+const SH_Y = [0.282095, 0.488603, 0.488603, 0.488603, 1.092548, 1.092548, 0.315392, 1.092548, 0.546274];
+
+/**
+ * Projects an environment onto the 9 spherical-harmonic terms of a light probe, as Three.js's
+ * `LightProbeGenerator` does: the result is the `sh` of a `{ kind: 'light-probe' }` light, 27 numbers in the order and
+ * scale of Three.js's `SphericalHarmonics3`. `source` is a 2:1 equirectangular image or a cube texture (`cube: true`),
+ * in `rgba8unorm`, `rgba8unorm-srgb` or `rgba16float`, read on the CPU.
+ */
+export function lightProbeFromEnvironment(source: TextureData): Float32Array {
+	return Float32Array.from(projectSH(radianceCube(source, 32)[0]!, 32), (v, j) => v * SH_Y[(j / 3) | 0]!);
 }
 
 function irradianceLevel(face: Float32Array, w: number, sh: Float32Array): void {

@@ -191,8 +191,12 @@ export interface TextureData {
 
 /** Vertex delta for a single morph target (blend shape). */
 export interface MorphTarget {
+	/** The target's name (glTF `mesh.extras.targetNames`, Three.js `morphTargetDictionary`), by which clips find it. */
+	readonly name?: string;
 	readonly positions?: Float32Array;
 	readonly normals?: Float32Array;
+	/** Vertex color deltas, 4 `float32` (RGBA) per vertex, as `GeometryData.colors` (glTF `COLOR_0` targets, Three.js `morphAttributes.color`). */
+	readonly colors?: Float32Array;
 }
 
 export interface GeometryData {
@@ -205,6 +209,11 @@ export interface GeometryData {
 	readonly uvs2?: Float32Array;
 	/** Optional fourth UV set (`TEXCOORD_3`, 2 `float32` per vertex). */
 	readonly uvs3?: Float32Array;
+	/**
+	 * Optional vertex colors (`COLOR_0`), 4 `float32` per vertex: linear RGBA. Materials with `vertexColors: true`
+	 * multiply their base color by them (alpha too); others ignore them.
+	 */
+	readonly colors?: Float32Array;
 	readonly indices: Uint16Array | Uint32Array;
 	readonly bounds: AABB;
 	/**
@@ -214,7 +223,7 @@ export interface GeometryData {
 	readonly joints?: Uint16Array;
 	/** Per-vertex joint weights, laid out like `joints` (4 or 8 `float32` per vertex: `WEIGHTS_0`, then `WEIGHTS_1`). */
 	readonly weights?: Float32Array;
-	/** Morph target (blend shape) position/normal deltas. */
+	/** Morph target (blend shape) position, normal and color deltas. */
 	readonly morphTargets?: readonly MorphTarget[];
 }
 
@@ -309,6 +318,20 @@ export interface MaterialData {
 	readonly doubleSided?: boolean;
 	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
 	readonly alphaCutoff?: number;
+	/**
+	 * `false` draws the mesh over everything, hidden by nothing (Three.js `material.depthTest`): for gizmos, labels
+	 * and helpers. Such meshes draw after all others, farthest first. Default `true`.
+	 */
+	readonly depthTest?: boolean;
+	/** Whether the mesh hides what draws after it behind it (Three.js `material.depthWrite`). Default: `true`, or `false` for `alphaMode: 'blend'`. */
+	readonly depthWrite?: boolean;
+	/** `false` hides every mesh using the material, and its shadow (Three.js `material.visible`). Default `true`. */
+	readonly visible?: boolean;
+	/**
+	 * Multiplies the base color by the mesh's vertex colors (`GeometryData.colors`, morphed when its morph targets
+	 * have colors), as Three.js's `material.vertexColors` does. A mesh without colors draws as if they were white.
+	 */
+	readonly vertexColors?: boolean;
 	readonly receiveShadows?: boolean;
 	/**
 	 * Phong specular highlight color, Toon Fresnel rim tint, or (physical) a tint on the dielectric
@@ -425,6 +448,10 @@ export type BaseMaterialInput = Partial<
 		| 'textureTransforms'
 		| 'doubleSided'
 		| 'alphaMode'
+	| 'depthTest'
+	| 'depthWrite'
+		| 'visible'
+		| 'vertexColors'
 		| 'alphaCutoff'
 		| 'receiveShadows'
 	>
@@ -618,6 +645,12 @@ export interface SkeletonData {
 	/** Packed column-major `mat4` per joint (16 floats each). Identity matrices are used if omitted. */
 	readonly inverseBindMatrices?: Float32Array;
 	readonly skeletonRoot?: SceneNode;
+	/**
+	 * A fixed bind matrix, column-major (Three.js `bindMode: 'detached'`): the skin is taken relative to it instead of
+	 * the mesh's world matrix, so moving the mesh moves the deformed shape with it, however the joints move. Default:
+	 * none, the glTF rule (the mesh's world matrix, Three.js `'attached'`).
+	 */
+	readonly bindMatrix?: ArrayLike<number>;
 }
 
 export interface MeshAttachment {
@@ -720,19 +753,84 @@ export interface HemisphereLightAttachment {
 	readonly intensity: number;
 }
 
+/**
+ * Diffuse light from all around, stored as 9 spherical-harmonic terms (Three.js's `LightProbe`). It lights only the
+ * diffuse part of lit materials, and ignores the node's rotation. Make one from an environment image with
+ * `lightProbeFromEnvironment()` (ather3d/renderer).
+ *
+ * Without `radius` it lights the whole scene, as in Three.js. With `radius` it is a local probe at the node's world
+ * position, blended per pixel, which takes the place of the scene-wide probes as far as it reaches. Every local
+ * probe that reaches a draw's world bounds is blended into it, with no limit.
+ */
+export interface LightProbeAttachment {
+	readonly kind: 'light-probe';
+	/**
+	 * 27 numbers: the RGB of 9 coefficients of radiance, in the order and scale of Three.js's
+	 * `SphericalHarmonics3` (L00, L1-1, L10, L11, L2-2, L2-1, L20, L21, L22), so Three.js probes copy over as they are.
+	 */
+	readonly sh: ArrayLike<number>;
+	readonly intensity: number;
+	/**
+	 * Makes the probe local: it fully lights surfaces within half this distance of the node, and fades out to none
+	 * at this distance. Where local probes overlap, their weights are normalized. Default: none.
+	 */
+	readonly radius?: number;
+}
+
+/**
+ * Local reflections (Unity's and Unreal's reflection probes, which Three.js doesn't have): a capture of the scene
+ * around the node's world position that shiny surfaces inside its box reflect, in place of `scene.environment`.
+ * `bakeReflectionProbes()` (ather3d/renderer) captures every reflection probe of a scene, and
+ * `updateReflectionProbes()` captures them again; until the first bake a probe does nothing, and after it a probe
+ * added to the scene is captured after the first frame that draws it. Reflections are
+ * box-projected: a surface reflects the capture as if the scene sat on the box's walls, so a room's floor reflects
+ * its walls where they stand. The box turns and scales with its node. Where the capture saw nothing (the sky),
+ * surfaces reflect `scene.environment` instead. Each capture sees the other probes' reflections (and its own, from
+ * the capture before). Every probe that reaches a draw is blended into it per pixel, with no limit. Materials that
+ * sample an environment (metallic-roughness and physical materials, Phong's specular and Three.js env blending) use them.
+ */
+export interface ReflectionProbeAttachment {
+	readonly kind: 'reflection-probe';
+	/** The box's size in its node's units, centered on the node: the room the probe sees, and where it applies. */
+	readonly size: Vec3;
+	/** Past the box, the reflection fades out to none over this distance, in world units (default `1`). Where probes overlap, their weights are normalized. */
+	readonly blend?: number;
+	/** Scales the captured light (default `1`). */
+	readonly intensity?: number;
+	/**
+	 * Capture the probe again after every frame that draws it, so its reflections follow the scene (six more scene
+	 * renders and its filter passes a frame: use it for few probes, at a small `size`). Default: only when baked or updated.
+	 */
+	readonly live?: boolean;
+}
+
 export type LightAttachment =
 	| DirectionalLightAttachment
 	| PointLightAttachment
 	| SpotLightAttachment
 	| AmbientLightAttachment
-	| HemisphereLightAttachment;
+	| HemisphereLightAttachment
+	| LightProbeAttachment
+	| ReflectionProbeAttachment;
+
+/**
+ * What an orthographic camera sees, in its own space: `left`/`right`/`top`/`bottom` as Three.js's
+ * `OrthographicCamera` takes them (fixed, whatever the canvas's shape; `zoom` shrinks the box about its center), or
+ * `halfHeight`, half the view's height, with the width following the canvas's aspect ratio.
+ */
+export type OrthographicView =
+	| { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number; readonly zoom?: number }
+	| { readonly halfHeight: number };
 
 export interface CameraAttachment {
 	readonly kind: 'camera';
+	/** Vertical field of view of a perspective camera. An orthographic camera (`ortho`) ignores it. */
 	readonly fovRad: number;
 	readonly near: number;
 	readonly far: number;
 	readonly reverseZ: boolean;
+	/** Makes the camera orthographic: parallel projection of this box (Three.js `OrthographicCamera`). */
+	readonly ortho?: OrthographicView;
 }
 
 export type NodeAttachment = MeshAttachment | LightAttachment | CameraAttachment;
@@ -752,7 +850,7 @@ export interface SceneNodeOptions {
  * automatic ref-count release on `Symbol.dispose`.
  */
 export class SceneNode implements Disposable {
-	readonly name: string;
+	name: string;
 	readonly children: SceneNode[] = [];
 	readonly localMatrix: Mat4 = createMat4();
 	readonly worldMatrix: Mat4 = createMat4();

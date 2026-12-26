@@ -87,9 +87,21 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 		}
 		return false;
 	};
-	const LIGHT_KIND = { 'directional-light': 'directional', 'point-light': 'point', 'spot-light': 'spot', 'ambient-light': 'ambient', 'hemisphere-light': 'hemisphere' } as const;
+	const LIGHT_KIND = { 'directional-light': 'directional', 'point-light': 'point', 'spot-light': 'spot', 'ambient-light': 'ambient', 'hemisphere-light': 'hemisphere', 'light-probe': 'probe', 'reflection-probe': 'reflection' } as const;
+	// A probe's first coefficient for uniform radiance 1: 2√π.
+	const SH_UNIFORM = 2 * Math.sqrt(Math.PI);
 	const lightInfo = (a: LightSnapshot): LightInfo => {
-		const o: LightInfo = { kind: LIGHT_KIND[a.kind], color: [...(a.kind === 'hemisphere-light' ? a.skyColor : a.color)] as Vec3, intensity: a.intensity, castShadow: 'castShadow' in a && a.castShadow };
+		const color = a.kind === 'hemisphere-light' ? a.skyColor : a.kind === 'light-probe' ? [0, 1, 2].map((c) => (a.sh[c] ?? 0) / SH_UNIFORM) : a.kind === 'reflection-probe' ? [1, 1, 1] : a.color;
+		const o: LightInfo = { kind: LIGHT_KIND[a.kind], color: [...color] as Vec3, intensity: a.intensity, castShadow: 'castShadow' in a && a.castShadow };
+		if (a.kind === 'light-probe') {
+			o.sh = [...a.sh];
+			if (a.radius !== undefined) o.radius = a.radius;
+		}
+		if (a.kind === 'reflection-probe') {
+			o.size = [...a.size] as Vec3;
+			if (a.blend !== undefined) o.blend = a.blend;
+			if (a.live) o.live = true;
+		}
 		if (a.kind === 'hemisphere-light') o.groundColor = [...a.groundColor] as Vec3;
 		if ('target' in a && a.target) o.target = [...a.target] as Vec3;
 		const r = a as { range?: number; decay?: number; angle?: number; penumbra?: number };
@@ -125,8 +137,20 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 				return { kind: 'ambient-light', color, intensity };
 			case 'hemisphere':
 				return { kind: 'hemisphere-light', skyColor: color, groundColor: l.groundColor ? tuple<Vec3>(l.groundColor, 3, 'light.groundColor') : (same?.groundColor ?? [1, 1, 1]), intensity };
+			case 'probe': {
+				const sh = l.sh ? tuple<number[]>(l.sh, 27, 'light.sh') : !l.color && same?.sh ? same.sh : [...color.map((c) => c * SH_UNIFORM), ...new Array<number>(24).fill(0)];
+				const radius = l.radius ?? same?.radius;
+				return { kind: 'light-probe', sh, intensity, ...(radius !== undefined ? { radius: num(radius, 'light.radius') } : {}) };
+			}
+			case 'reflection': {
+				const size = l.size ? tuple<Vec3>(l.size, 3, 'light.size') : same?.size;
+				if (!size) return fail('light.size is required for a reflection probe');
+				const blend = l.blend ?? same?.blend;
+				const live = l.live ?? same?.live;
+				return { kind: 'reflection-probe', size, intensity, ...(blend !== undefined ? { blend: num(blend, 'light.blend') } : {}), ...(live ? { live: true } : {}) };
+			}
 			default:
-				return fail(`light.kind must be one of directional | point | spot | ambient | hemisphere (got ${JSON.stringify(kind)})`);
+				return fail(`light.kind must be one of directional | point | spot | ambient | hemisphere | probe | reflection (got ${JSON.stringify(kind)})`);
 		}
 	};
 	const ref = (n: N): NodeRef => {

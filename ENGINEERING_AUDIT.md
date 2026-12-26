@@ -16,7 +16,7 @@
 | `WebGLRenderer` + Shadowed PBR Cube (`MeshStandardMaterial` + `DirectionalLight`) | 522.53 KB | **125.61 KB** | 102.50 KB |
 | `WebGPURenderer` + Standard Cube (`src/Three.WebGPU.js`) | 800.54 KB | **215.06 KB** | 173.65 KB |
 
-*Key insight:* Importing a single basic cube via `WebGLRenderer` pulls in **~124 KB gzipped** (`518 KB` minified) because `WebGLRenderer.js` (3,818 LOC) unconditionally imports 33 subsystems including `ShaderLib`, `ShaderChunk`, `WebGLShadowMap`, `WebGLMorphtargets`, `WebXRManager`, and all lighting paths. Using `WebGPURenderer` (`three/webgpu`) pulls in **~215 KB gzipped** (`801 KB` minified) due to `"sideEffects": ["./src/nodes/**/*"]` and monolithic `Renderer.js` (4,417 LOC) + `WebGPUBackend.js` (3,421 LOC) + `src/nodes/` (225 modules).
+*Key insight:* Importing a single basic cube via `WebGLRenderer` pulls in **~124 KB gzipped** (`518 KB` minified) because `WebGLRenderer.js` (3,818 LOC) unconditionally imports 38 modules, 26 of them `webgl/` subsystems such as `WebGLShadowMap`, `WebGLMorphtargets` and `WebGLPrograms` (which pulls in `ShaderLib`, `ShaderChunk` and all lighting paths), plus `WebXRManager`. Using `WebGPURenderer` (`three/webgpu`) pulls in **~215 KB gzipped** (`801 KB` minified) due to `"sideEffects": ["./src/nodes/**/*"]` and monolithic `Renderer.js` (4,417 LOC) + `WebGPUBackend.js` (3,421 LOC) + `src/nodes/` (225 modules).
 
 ### 2. CPU Microbenchmarks
 | Benchmark | Median Time | Notes |

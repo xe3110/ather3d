@@ -28,8 +28,10 @@ import type {
 	TextureTransform,
 } from '../core/index.ts';
 import type { Mat4 } from '../math/index.ts';
+import type { CameraAttachment } from '../core/index.ts';
+import type { ProbeDraw } from '../shading/extra-maps.ts';
 import type { deformGeometry } from '../animation/index.ts';
-import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineTextureSlot } from '../hal/index.ts';
+import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineTextureSlot, RenderPassDescriptor } from '../hal/index.ts';
 import {
 	compileShadowCasterToGLSL300,
 	compileShadowCasterToWGSL,
@@ -38,6 +40,8 @@ import {
 	compileToGLSL300,
 	compileToWGSL,
 	createBackgroundShaders,
+	extraMapsReady,
+	extraMapCode,
 	createStandardPBRMaterial,
 	FRAME_LAYOUT,
 	getShadingModel,
@@ -157,10 +161,29 @@ interface BackgroundResources {
 
 let backgroundSupport: ((b: GraphicsBackend) => BackgroundResources) | undefined;
 
+/** A scene's baked reflection probes, as `bakeReflectionProbes()` (./reflection.ts) hands them to the renderer. */
+export interface ReflectionProbeSet {
+	/** The captures, packed into the layers of a 2D array. */
+	readonly atlas: GPUTextureRef;
+	/** Per probe drawn, its 6-texel probe-table record (see `ExtraMapCode.probeTable`). */
+	readonly records: readonly Float32Array[];
+	/** A black cube, the environment of lit materials where the scene has none, so they look reflections up. */
+	readonly fallback: ResourceHandle<TextureData>;
+}
+
+let reflectionSupport: ((scene: SceneGraph, probes: readonly SceneNode[]) => ReflectionProbeSet | undefined) | undefined;
+
+/** @internal Installed by `bakeReflectionProbes()`: the scene's baked probes among `probes`, if any. */
+export function setReflectionSupport(fn: typeof reflectionSupport): void {
+	reflectionSupport ??= fn;
+}
+
 /**
  * Lets `scene.background` be a texture: an equirectangular sky, a cube, or (with `scene.backgroundMapping =
  * 'screen'`) an image stretched over the view. Call once before rendering; colors work without it, and apps that
  * never call it leave the background shaders out of their bundle. `importThreeScene()` calls it for a texture background.
+ * Sky and cube backgrounds sample like environment maps, with the code `useExtraMaps()` loads on demand: the first
+ * frames show the clear color until it arrives, unless you await `useExtraMaps()` first.
  */
 export function useBackgroundTextures(): void {
 	backgroundSupport ??= (b) => {
@@ -180,6 +203,8 @@ export function useBackgroundTextures(): void {
 				const slot = mode === 'screen' ? 0 : 23;
 				let p = pipes.get(mode);
 				if (!p) {
+					// Sky and cube backgrounds sample like environment maps: until that code has loaded, the clear color shows.
+					if (mode !== 'screen' && !extraMapsReady()) return;
 					const label = `Background:${mode}`;
 					p = b.createPipeline({
 						label,
@@ -272,10 +297,12 @@ interface UploadedGeometry {
 	readonly vertexBuffer: GPUBufferRef;
 	readonly indexBuffer: GPUBufferRef;
 	readonly indexFormat: 'uint16' | 'uint32';
-	/** `TEXCOORD_1..3` buffers (null when the mesh lacks that set). */
+	/** `TEXCOORD_1..3` and `COLOR_0` buffers (null when the mesh lacks one). */
 	readonly uvBuffers: readonly (GPUBufferRef | null)[];
 	/** Zeros, bound for a UV set a material reads but the mesh lacks. */
 	zeroUvBuffer: GPUBufferRef | null;
+	/** White, bound for vertex colors a material reads but the mesh lacks. */
+	whiteBuffer?: GPUBufferRef | null;
 }
 
 function slotTextureByKey(m: MaterialData, key: string): ResourceHandle<TextureData> | undefined {
@@ -300,6 +327,19 @@ interface MaterialDrawPlan {
 	/** Bit k: reads `TEXCOORD_k` (k = 1..3). */
 	readonly uvSets: number;
 	readonly def: ShadingModelDef;
+	/** The shader blends local light probes, so each draw passes the ones near it in the object uniforms. */
+	readonly localProbes?: boolean;
+	/** The shader blends reflection probes into its environment lookups: each draw passes the ones near it too. */
+	readonly reflections?: boolean;
+}
+
+/** How a material plan draws, past its material: the probes the scene has, and whether it draws into a capture. */
+interface PlanOptions {
+	readonly probe?: boolean;
+	readonly localProbes?: boolean;
+	readonly reflections?: boolean;
+	/** Linear HDR output into a target of this format (a reflection-probe capture; `rgba8unorm` encoded). */
+	readonly hdr?: 'rgba16float' | 'rgba8unorm' | undefined;
 }
 
 interface CpuDeformScratch {
@@ -311,6 +351,8 @@ interface CpuDeformScratch {
 interface DeformedBufferEntry {
 	readonly geometry: GeometryData;
 	readonly vertexBuffer: GPUBufferRef;
+	/** Morphed vertex colors, for a mesh whose morph targets have colors: the buffer, and the weights it holds. */
+	colors?: MorphedColors;
 	/** Allocated the first time this mesh is deformed on the CPU. */
 	cpu: CpuDeformScratch | null;
 	jointMatrices: Float32Array;
@@ -352,12 +394,23 @@ export type GpuMeshDeformerFactory = (backend: GraphicsBackend) => GpuMeshDeform
 /** Morph + skinning deformer. Registered by `useMeshDeformation()` in `ather3d/animation`, so apps without animation don't bundle it. */
 let _meshDeformer: typeof deformGeometry | null = null;
 let _gpuDeformerFactory: GpuMeshDeformerFactory | null = null;
+/** @internal A mesh's morphed vertex colors: their GPU buffer, the floats in it, and the weights they are for. */
+export interface MorphedColors {
+	readonly buffer: GPUBufferRef;
+	readonly data: Float32Array;
+	weights: Float32Array;
+}
+/** @internal Brings a mesh's morphed vertex colors up to date in their own buffer (made on first use), when its weights changed. */
+export type ColorMorpher = (backend: GraphicsBackend, entry: { colors?: MorphedColors }, geometry: GeometryData, weights: Float32Array) => void;
+/** Registered with the deformer by `ather3d/animation`, so apps that never morph colors don't carry it. */
+let _colorMorpher: ColorMorpher | null = null;
 let _warnedNoDeformer = false;
 
 /** @internal Called by `useMeshDeformation()` in `ather3d/animation`. */
-export function registerMeshDeformer(deformer: typeof deformGeometry, gpu?: GpuMeshDeformerFactory): void {
+export function registerMeshDeformer(deformer: typeof deformGeometry, gpu?: GpuMeshDeformerFactory, colors?: typeof _colorMorpher): void {
 	_meshDeformer = deformer;
 	if (gpu) _gpuDeformerFactory = gpu;
+	if (colors) _colorMorpher = colors;
 }
 
 const _uploadedGeometries = new WeakMap<GeometryData, UploadedGeometry>();
@@ -440,6 +493,16 @@ export class Renderer implements Disposable {
 	private readonly _customIdBySource = new Map<string, number>();
 	private readonly _frustum = new Frustum();
 	private readonly _worldAABB: AABB = { min: [0, 0, 0], max: [0, 0, 0] };
+	/** Shader keys whose shader blends reflection probes. */
+	private readonly _reflectShaders = new Set<string>();
+	/** The backend's `recoveryCount` when GPU-made textures were last restored. */
+	private _recoveries = 0;
+	/**
+	 * @internal While `bakeReflectionProbes()` captures a probe: the cube face drawn into instead of the canvas, in
+	 * linear HDR with alpha 0 where nothing was drawn, leaving reflection probes and the background out; `flip`: the
+	 * camera mirrors, so faces wind the other way.
+	 */
+	_target: { readonly pass: Partial<RenderPassDescriptor>; readonly flip: boolean; readonly format: 'rgba16float' | 'rgba8unorm' } | undefined;
 
 	constructor(options: RendererOptions) {
 		this.backend = options.backend;
@@ -560,6 +623,7 @@ export class Renderer implements Disposable {
 		sceneEnv: ResourceHandle<TextureData> | null = null,
 		caster?: 'depth' | 'moments',
 		mirrored = false,
+		{ probe = false, localProbes = false, reflections = false, hdr }: PlanOptions = {},
 	): MaterialDrawPlan {
 		const shading = mat.shading ?? 'pbr';
 		const def = getShadingModel(shading);
@@ -571,6 +635,10 @@ export class Renderer implements Disposable {
 		const envCombine = shading === 'unlit' || shading === 'lambert' || shading === 'phong' ? mat.envMapCombine ?? (mat.envMapMode === 'refraction' ? 'multiply' : undefined) : undefined;
 		const envRefraction = !!envCombine && mat.envMapMode === 'refraction';
 		const objectSpaceNormals = mat.normalMapType === 'object';
+		const lightProbe = probe && def.lit && !caster && customSpec?.kind !== 'raw';
+		// Vertex colors tint the base color in the main pass (shadows, as in Three.js, ignore them).
+		const vertexColors = mat.vertexColors === true && !caster && customSpec?.kind !== 'raw';
+		const local = lightProbe && localProbes;
 		// WebGPU and WebGL 2 guarantee 16 sampled textures per fragment stage (1 reserved for shadowMap when active).
 		const maxDeclared = usesShadows ? 15 : 16;
 
@@ -633,7 +701,11 @@ export class Renderer implements Disposable {
 			slotKeyParts.push(`${meta.index}:${existingLeader ? existingLeader.index : ''}:${uvSet}:${uvTransform ?? ''}${cube ? 'c' : ''}`);
 		}
 
-		const key = `${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}|${slotKeyParts.join(',')}`;
+		// Reflection probes wrap the environment lookup, so only materials with an environment can blend them.
+		const reflect = reflections && !caster && customSpec?.kind !== 'raw' && bindings.some((b) => b.slot === 'envMap');
+		const output = caster ? undefined : hdr;
+		if (vertexColors) uvSets |= 16;
+		const key = `${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}|${slotKeyParts.join(',')}`;
 		const pipeKey = mirrored ? `${key}|m` : key;
 
 		let pipeline = this._pipelineCache.get(pipeKey);
@@ -666,12 +738,19 @@ export class Renderer implements Disposable {
 					...(customSpec?.kind === 'graph' ? { customColor: customSpec.color } : {}),
 					...(envCombine ? { envCombine, envRefraction } : {}),
 					...(objectSpaceNormals ? { objectSpaceNormals } : {}),
+					...(lightProbe ? { lightProbe, ...(local ? { localProbes: true } : {}) } : {}),
+					...(reflect ? { reflectionProbes: true } : {}),
+					...(output ? { hdrOutput: output } : {}),
 					...(doubleSided ? { doubleSided } : {}),
+					...(vertexColors ? { vertexColors } : {}),
 				};
 				const glsl = compileToGLSL300(graph, vsm);
+				const wgsl = compileToWGSL(graph, vsm);
+				// The model may not look the environment up at all (Lambert): then it has no reflections to blend.
+				if (wgsl.includes('var reflTex')) this._reflectShaders.add(key);
 				shaderId = this.backend.createShader({
 					label: `${shading}:${key}`,
-					wgsl: compileToWGSL(graph, vsm),
+					wgsl,
 					glslVertex: glsl.vertex,
 					glslFragment: glsl.fragment,
 				});
@@ -696,22 +775,26 @@ export class Renderer implements Disposable {
 				shaderId,
 				...winding,
 				cullMode: doubleSided ? 'none' : 'back',
-				depthWrite: alphaMode !== 'blend',
+				depthWrite: mat.depthWrite ?? alphaMode !== 'blend',
+				...(mat.depthTest === false ? { depthTest: false } : {}),
 				shadowPass: false,
 				alphaBlend: alphaMode === 'blend',
 				reverseZ,
 				materialTextures: declaredSlots,
 				uvSets,
 				receiveShadows: usesShadows,
+				...(local ? { localProbes: true } : {}),
+				...(this._reflectShaders.has(key) ? { reflectionProbes: true } : {}),
+				...(output ? { colorTarget: output } : {}),
 			});
 			this._pipelineCache.set(pipeKey, pipeline);
 		}
-		return { pipeline, transforms, uvSets, def };
+		return { pipeline, transforms, uvSets, def, ...(local ? { localProbes: true } : {}), ...(this._reflectShaders.has(key) ? { reflections: true } : {}) };
 	}
 
 	/**
 	 * The shadow-pass plan for a mesh whose shadow differs from its mesh's shape: an alpha-tested (`mask`)
-	 * material, or a displacement map (with `useExtraMaps()`). `null` for every other mesh, which the shared depth
+	 * material, or a displacement map (once the extra-map code has loaded). `null` for every other mesh, which the shared depth
 	 * pipeline draws. Custom shaders keep the shared pipeline.
 	 */
 	private _casterPlan(mat: MaterialData, moments: boolean, sceneEnv: ResourceHandle<TextureData> | null, mirrored: boolean): MaterialDrawPlan | null {
@@ -772,11 +855,17 @@ export class Renderer implements Disposable {
 		this.backend.setMaterialUniforms(mu.subarray(0, MATERIAL_UNIFORM_FLOATS + transforms.length * 8), ...texRefs);
 	}
 
-	/** The mesh's extra UV buffers, with a shared zero buffer for a set the pipeline reads but the mesh lacks. */
-	private _uvBuffersFor(uploaded: UploadedGeometry, geom: GeometryData, uvSets: number): (GPUBufferRef | null)[] {
+	/**
+	 * The mesh's extra UV and color buffers (its morphed colors, if any), with a zero buffer for a UV set and a
+	 * white one for colors the pipeline reads but the mesh lacks.
+	 */
+	private _uvBuffersFor(uploaded: UploadedGeometry, geom: GeometryData, uvSets: number, colors?: GPUBufferRef): (GPUBufferRef | null)[] {
 		return uploaded.uvBuffers.map((b, k) => {
+			if (k === 3 && colors) return colors;
 			if (b || !(uvSets & (2 << k))) return b;
 			const vc = Math.max(1, Math.floor(geom.positions.length / 3));
+			if (k === 3)
+				return (uploaded.whiteBuffer ??= this.backend.createBuffer({ label: 'ather3d:whiteColors', byteLength: vc * 16, usage: 'vertex', initialData: new Float32Array(vc * 4).fill(1) }));
 			return (uploaded.zeroUvBuffer ??= this.backend.createBuffer({
 				label: 'ather3d:zeroUV',
 				byteLength: vc * 8,
@@ -839,6 +928,7 @@ export class Renderer implements Disposable {
 		entry.frame = this._frameNumber;
 		const skin = hasSkin ? attachment.skin : undefined;
 		const morphWeights = hasMorph ? attachment.morphWeights : undefined;
+		if (morphWeights && _colorMorpher && geom.morphTargets!.some((t) => t.colors)) _colorMorpher(this.backend, entry, geom, morphWeights);
 
 		if (this.meshDeformation === 'gpu') {
 			if (this._gpuDeformer === undefined) this._gpuDeformer = _gpuDeformerFactory?.(this.backend) ?? null;
@@ -878,20 +968,46 @@ export class Renderer implements Disposable {
 	private _releaseDeformed(node: SceneNode, entry: DeformedBufferEntry): void {
 		this._gpuDeformer?.release(node);
 		this.backend.destroyBuffer(entry.vertexBuffer);
+		if (entry.colors) this.backend.destroyBuffer(entry.colors.buffer);
 		this._deformedBuffers.delete(node);
 	}
 
 	render(scene: SceneGraph, cameraNode: SceneNode, aspect: number): FrameStats {
-		const visitedNodes = scene.update();
 		const cam = cameraNode.attachment;
 		if (cam?.kind !== 'camera') {
 			throw new Error('ather3d: cameraNode must have a camera attachment');
 		}
+		return this._render(scene, cameraNode.worldMatrix, cam, aspect);
+	}
+
+	/** @internal Renders from a camera at `camWorld`, into `_target` when set (see ./reflection.ts). */
+	_render(scene: SceneGraph, camWorld: Mat4, cam: CameraAttachment, aspect: number): FrameStats {
+		const visitedNodes = scene.update();
+		const target = this._target;
+		if (this.backend.recoveryCount !== this._recoveries) {
+			this._recoveries = this.backend.recoveryCount;
+			for (const r of _restorers.values()) if (r.backend === this.backend) r.restore();
+		}
 
 		// WebGL2 uses standard [-1, 1] depth; WebGPU supports reverse-Z [1, 0] natively.
 		const useReverseZ = cam.reverseZ && this.backend.kind !== 'webgl2';
-		perspectiveZeroToOne(this._proj, cam.fovRad, aspect, cam.near, cam.far, useReverseZ);
-		invertMat4(this._view, cameraNode.worldMatrix);
+		const ortho = cam.ortho;
+		if (ortho) {
+			let l: number, r: number, t: number, b: number;
+			if ('halfHeight' in ortho) {
+				t = ortho.halfHeight;
+				b = -t;
+				r = t * aspect;
+				l = -r;
+			} else {
+				// As Three.js's OrthographicCamera: zoom shrinks the box about its center.
+				const z = ortho.zoom ?? 1, cx = (ortho.left + ortho.right) / 2, cy = (ortho.top + ortho.bottom) / 2;
+				const dx = (ortho.right - ortho.left) / (2 * z), dy = (ortho.top - ortho.bottom) / (2 * z);
+				[l, r, t, b] = [cx - dx, cx + dx, cy + dy, cy - dy];
+			}
+			orthoZeroToOne(this._proj, l, r, b, t, cam.near, cam.far, useReverseZ);
+		} else perspectiveZeroToOne(this._proj, cam.fovRad, aspect, cam.near, cam.far, useReverseZ);
+		invertMat4(this._view, camWorld);
 		multiplyMat4(this._viewProj, this._proj, this._view);
 		this._frustum.setFromViewProjection(this._viewProj, useReverseZ);
 
@@ -900,11 +1016,15 @@ export class Renderer implements Disposable {
 		let ambientR = 0, ambientG = 0, ambientB = 0;
 		let skyR = 0, skyG = 0, skyB = 0, groundR = 0, groundG = 0, groundB = 0;
 		let hasAmbientLight = false;
+		// Scene-wide and local (with a radius) light probes.
+		const probes: SceneNode[] = [];
+		const locals: SceneNode[] = [];
+		const reflectors: SceneNode[] = [];
 		const collect = (n: SceneNode): void => {
 			if (!n.visible) return;
 			const a = n.attachment;
 			if (a?.kind === 'mesh') {
-				meshes.push({ node: n, attachment: a });
+				if (a.material.value.visible !== false) meshes.push({ node: n, attachment: a });
 			} else if (a?.kind === 'directional-light' || a?.kind === 'point-light' || a?.kind === 'spot-light') {
 				direct.push({ node: n, light: a });
 			} else if (a?.kind === 'ambient-light') {
@@ -920,13 +1040,24 @@ export class Renderer implements Disposable {
 				groundR += a.groundColor[0] * a.intensity;
 				groundG += a.groundColor[1] * a.intensity;
 				groundB += a.groundColor[2] * a.intensity;
+			} else if (a?.kind === 'light-probe') {
+				(a.radius! > 0 ? locals : probes).push(n);
+			} else if (a?.kind === 'reflection-probe') {
+				reflectors.push(n);
 			}
 			for (let i = 0; i < n.children.length; i++) collect(n.children[i]!);
 		};
 		collect(scene.root);
-		const sceneEnv = scene.environment;
+		// Baked reflection probes (a capture sees the others' last captures, and its own); their shader code is in the
+		// extra-map chunk too.
+		const refl = reflectors.length > 0 && extraMapsReady() ? reflectionSupport?.(scene, reflectors) : undefined;
+		const sceneEnv = scene.environment ?? refl?.fallback ?? null;
+		// Light probes draw once their shader code (in the extra-map chunk) has loaded; until then the fallback ambient stands in.
+		const probe = probes.length + locals.length > 0 && extraMapsReady();
+		const localProbes = probe && locals.length > 0;
+		if (probe) hasAmbientLight = true;
 		// The renderer's ambientIntensity is a fallback for scenes without ambient, hemisphere or environment IBL.
-		if (!hasAmbientLight && !sceneEnv) ambientR = ambientG = ambientB = this._ambientIntensity;
+		if (!hasAmbientLight && !scene.environment) ambientR = ambientG = ambientB = this._ambientIntensity;
 
 		// Keep lights in scene order within MAX_LIGHTS, promoting any shadow-casting lights past the cap into the front.
 		const promoted: typeof direct = [];
@@ -958,6 +1089,8 @@ export class Renderer implements Disposable {
 
 		const fu = this._frameUniforms;
 		fu.fill(0);
+		const probeCode = probe ? extraMapCode()! : undefined;
+		probeCode?.sumProbes(probes, fu, FRAME_LAYOUT.probe, 4);
 		const L0 = FRAME_LAYOUT.lights;
 		let nextTile = 0;
 		let firstShadowLight = -1;
@@ -1086,11 +1219,13 @@ export class Renderer implements Disposable {
 			nextTile += need;
 		}
 
-		const camWorld = cameraNode.worldMatrix;
 		fu.set(this._viewProj, FRAME_LAYOUT.viewProj);
-		fu[FRAME_LAYOUT.cameraPos] = camWorld[12]!;
-		fu[FRAME_LAYOUT.cameraPos + 1] = camWorld[13]!;
-		fu[FRAME_LAYOUT.cameraPos + 2] = camWorld[14]!;
+		// The shaders' view direction runs to cameraPos. An orthographic camera views along one direction everywhere,
+		// so its cameraPos is put far behind it, where those directions are all the same to float precision.
+		const back = ortho ? Math.max(cam.far, 1) * 1e3 / (Math.hypot(camWorld[8]!, camWorld[9]!, camWorld[10]!) || 1) : 0;
+		fu[FRAME_LAYOUT.cameraPos] = camWorld[12]! + camWorld[8]! * back;
+		fu[FRAME_LAYOUT.cameraPos + 1] = camWorld[13]! + camWorld[9]! * back;
+		fu[FRAME_LAYOUT.cameraPos + 2] = camWorld[14]! + camWorld[10]! * back;
 		for (let c = 0; c < 2; c++) {
 			const x = camWorld[c * 4]!, y = camWorld[c * 4 + 1]!, z = camWorld[c * 4 + 2]!;
 			const inv = 1 / (Math.hypot(x, y, z) || 1);
@@ -1189,9 +1324,15 @@ export class Renderer implements Disposable {
 			readonly plan: MaterialDrawPlan;
 			readonly instanceCount: number;
 			readonly viewDepth: number;
+			/** Where the draw's lists of local light probes and reflection probes start in the probe table, and their lengths (`ObjectUniforms.probe`). */
+			probes?: Float32Array;
 		}
 		const opaqueList: DrawItem[] = [];
 		const transparentList: DrawItem[] = [];
+		const overlayList: DrawItem[] = [];
+		// Draws that blend local light probes or reflection probes, and their world bounds, which choose the probes.
+		const probeDraws: DrawItem[] = [];
+		const probeBounds: ProbeDraw[] = [];
 		let culledNodes = 0;
 
 		for (let i = 0; i < meshes.length; i++) {
@@ -1209,20 +1350,44 @@ export class Renderer implements Disposable {
 			}
 			const mat = entry.attachment.material.value;
 			const receiveSh = entry.attachment.receiveShadow && mat.receiveShadows !== false && hasShadowLight;
-			const plan = this._buildMaterialPlan(mat, receiveSh, useReverseZ, vsm ? vsmSupport!.shaders : undefined, sceneEnv, undefined, isMirrored(entry.node.worldMatrix));
+			const plan = this._buildMaterialPlan(mat, receiveSh, useReverseZ, vsm ? vsmSupport!.shaders : undefined, sceneEnv, undefined, isMirrored(entry.node.worldMatrix) !== !!target?.flip, {
+				probe,
+				localProbes,
+				reflections: !!refl,
+				hdr: target?.format,
+			});
 			const wx = entry.node.worldMatrix[12]!;
 			const wy = entry.node.worldMatrix[13]!;
 			const wz = entry.node.worldMatrix[14]!;
 			// View-space Z (more negative = further away)
 			const viewZ = this._view[2]! * wx + this._view[6]! * wy + this._view[10]! * wz + this._view[14]!;
-			const item: DrawItem = { node: entry.node, attachment: entry.attachment, plan, instanceCount, viewDepth: viewZ };
-			if (this._effectiveAlphaMode(mat) === 'blend') transparentList.push(item);
+			const { min, max } = this._worldAABB;
+			const item: DrawItem = {
+				node: entry.node,
+				attachment: entry.attachment,
+				plan,
+				instanceCount,
+				viewDepth: viewZ,
+			};
+			if (plan.localProbes || plan.reflections) {
+				probeDraws.push(item);
+				probeBounds.push({ bounds: { min: [...min], max: [...max] }, light: !!plan.localProbes, reflect: !!plan.reflections });
+			}
+			if (mat.depthTest === false) overlayList.push(item);
+			else if (this._effectiveAlphaMode(mat) === 'blend') transparentList.push(item);
 			else opaqueList.push(item);
+		}
+
+		if (probeDraws.length) {
+			const [table, ranges] = extraMapCode()!.probeTable(locals, refl?.records ?? [], probeBounds);
+			probeDraws.forEach((d, i) => (d.probes = ranges[i]!));
+			this.backend.setLightProbes(table, refl?.atlas);
 		}
 
 		// Minimize GPU pipeline switches for opaque; back-to-front for transparent
 		opaqueList.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id);
 		transparentList.sort((a, b) => a.viewDepth - b.viewDepth);
+		overlayList.sort((a, b) => a.viewDepth - b.viewDepth);
 
 		let drawCalls = 0;
 		let triangles = 0;
@@ -1236,8 +1401,9 @@ export class Renderer implements Disposable {
 			kind: 'main',
 			clearColor: Array.isArray(bg) ? [enc(bg[0]), enc(bg[1]), enc(bg[2]), 1] : [0.06, 0.08, 0.11, 1],
 			reverseZ: useReverseZ,
+			...target?.pass,
 		});
-		if (bg && !Array.isArray(bg)) {
+		if (bg && !Array.isArray(bg) && !target) {
 			if (backgroundSupport) (this._background ??= backgroundSupport(this.backend)).draw(scene, this._viewProj, this._matUniforms);
 			else if (!this._warnedBackground) {
 				this._warnedBackground = true;
@@ -1256,14 +1422,14 @@ export class Renderer implements Disposable {
 				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv);
 
 				normalMatrixFromMat4(this._normalMat, item.node.worldMatrix);
-				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat);
+				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat, item.probes);
 
 				const geom = item.attachment.geometry.value;
 				const uploaded = _uploadedGeometries.get(geom);
 				if (uploaded) {
 					const vBuf = deformed.get(item.node)?.vertexBuffer ?? uploaded.vertexBuffer;
 					const instBuf = item.attachment.instances ? this._getOrCreateInstanceBuffer(item.attachment.instances) : null;
-					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...this._uvBuffersFor(uploaded, geom, uvSets));
+					this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...this._uvBuffersFor(uploaded, geom, uvSets, deformed.get(item.node)?.colors?.buffer));
 				}
 				this.backend.drawIndexed(geom.indices.length, item.instanceCount);
 				drawCalls += 1;
@@ -1273,6 +1439,7 @@ export class Renderer implements Disposable {
 
 		drawList(opaqueList);
 		drawList(transparentList);
+		drawList(overlayList);
 		this.backend.endPass();
 
 		return {
@@ -1297,7 +1464,10 @@ export class Renderer implements Disposable {
 		this._background = null;
 		for (const p of this._pipelineCache.values()) this.backend.destroyPipeline(p);
 		for (const b of this._instanceBuffers.values()) this.backend.destroyBuffer(b);
-		for (const d of this._deformedBuffers.values()) this.backend.destroyBuffer(d.vertexBuffer);
+		for (const d of this._deformedBuffers.values()) {
+			this.backend.destroyBuffer(d.vertexBuffer);
+			if (d.colors) this.backend.destroyBuffer(d.colors.buffer);
+		}
 		this._gpuDeformer?.dispose();
 		this._gpuDeformer = null;
 		this._pipelineCache.clear();
@@ -1442,9 +1612,9 @@ export function uploadGeometry(
 		usage: 'index',
 		initialData: geometry.indices,
 	});
-	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3].map((uvs, k) =>
+	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3, geometry.colors].map((uvs, k) =>
 		uvs
-			? renderer.backend.createBuffer({ label: `${label}:uv${k + 1}`, byteLength: uvs.byteLength, usage: 'vertex', initialData: uvs })
+			? renderer.backend.createBuffer({ label: `${label}:${k === 3 ? 'colors' : `uv${k + 1}`}`, byteLength: uvs.byteLength, usage: 'vertex', initialData: uvs })
 			: null,
 	);
 	const indexFormat: 'uint16' | 'uint32' = geometry.indices instanceof Uint32Array ? 'uint32' : 'uint16';
@@ -1459,6 +1629,7 @@ export function uploadGeometry(
 		renderer.backend.destroyBuffer(iBuf);
 		for (const b of uvBuffers) if (b) renderer.backend.destroyBuffer(b);
 		if (record.zeroUvBuffer) renderer.backend.destroyBuffer(record.zeroUvBuffer);
+		if (record.whiteBuffer) renderer.backend.destroyBuffer(record.whiteBuffer);
 	});
 }
 
@@ -1473,13 +1644,19 @@ export function adoptTexture(
 	texture: TextureData,
 	gpuTex: GPUTextureRef,
 	bytes: number,
+	restore?: () => void,
 ): ResourceHandle<TextureData> {
 	_uploadedTextures.set(texture, gpuTex);
+	if (restore) _restorers.set(gpuTex, { backend: renderer.backend, restore });
 	return scene.registry.create(label, texture, bytes, () => {
 		_uploadedTextures.delete(texture);
+		_restorers.delete(gpuTex);
 		renderer.backend.destroyTexture(gpuTex);
 	});
 }
+
+/** GPU-made textures (`adoptTexture`'s `restore`) to draw again after a device loss, which leaves them empty. */
+const _restorers = new Map<GPUTextureRef, { readonly backend: GraphicsBackend; readonly restore: () => void }>();
 
 export function uploadTexture(
 	scene: SceneGraph,
@@ -1508,8 +1685,12 @@ export function uploadTexture(
 	return adoptTexture(scene, renderer, label, texture, gpuTex, bytes);
 }
 
-export { prefilterEnvironment, type PrefilterOptions } from './pmrem.ts';
+export { lightProbeFromEnvironment, prefilterEnvironment, type PrefilterOptions } from './pmrem.ts';
+export { bakeReflectionProbes, updateReflectionProbes, type BakeReflectionOptions } from './reflection.ts';
 export { decodeRGBE } from './hdr.ts';
+export { decodeEXR, type DecodeEXROptions } from './exr.ts';
+export { useEXRZstd } from './exr-zstd.ts';
+export { useEXRHTJ2K } from './exr-htj2k.ts';
 
 export function registerMaterial(
 	scene: SceneGraph,

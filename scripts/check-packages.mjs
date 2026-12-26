@@ -78,6 +78,22 @@ if (!ok) throw new Error('an export is missing');
 		errors.push(`importing the installed packages failed: ${String(e.stderr || e.message).trim().split('\n').slice(-3).join(' ')}`);
 	}
 
+	// The installed engine loads its on-demand map chunk (dist/lib/shading/extra-maps.js) by itself.
+	writeFileSync(
+		path.join(app, 'maps.mjs'),
+		`import { compileToWGSL, createStandardPBRMaterial, useExtraMaps } from 'ather3d/shading';
+const bumped = () => compileToWGSL(createStandardPBRMaterial({ textures: [{ slot: 'bump' }] })).includes('perturbBump');
+if (bumped()) throw new Error('map code was there before it loaded');
+await useExtraMaps();
+if (!bumped()) throw new Error('map code did not load');
+`,
+	);
+	try {
+		execFileSync(process.execPath, ['maps.mjs'], { cwd: app, stdio: 'pipe' });
+	} catch (e) {
+		errors.push(`the installed ather3d didn't load its on-demand map code: ${String(e.stderr || e.message).trim().split('\n').slice(-3).join(' ')}`);
+	}
+
 	// Talk to an MCP server over stdio: send the messages, collect replies until one has `untilId`.
 	const converse = (command, args, messages, untilId, { timeoutMs = 20000, env } = {}) =>
 		new Promise((resolve) => {

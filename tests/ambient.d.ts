@@ -9,6 +9,11 @@ declare module 'node:assert/strict' {
 		match(value: string, regexp: RegExp, msg?: string): void;
 		throws(fn: () => unknown, expected?: RegExp, msg?: string): void;
 		rejects(fn: () => Promise<unknown>, expected?: RegExp, msg?: string): Promise<void>;
+		fail(msg?: string): never;
 	};
 	export default assert;
+}
+declare module 'node:zlib' {
+	export function deflateSync(data: Uint8Array): Uint8Array;
+	export function zstdCompressSync(data: Uint8Array): Uint8Array;
 }

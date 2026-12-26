@@ -268,6 +268,8 @@ interface GLTFMesh {
 	readonly name?: string;
 	readonly primitives: readonly GLTFPrimitive[];
 	readonly weights?: readonly number[];
+	/** Morph target names, as exporters (Blender, three.js) write them. */
+	readonly extras?: { readonly targetNames?: readonly unknown[] };
 }
 
 interface GLTFNode {
@@ -1099,6 +1101,16 @@ export async function loadGLTF(
 					const acc = prim.attributes[`TEXCOORD_${k}`];
 					return acc !== undefined ? readAccessorAsFloat32(doc, buffers, acc) : undefined;
 				});
+				// COLOR_0 as linear RGBA (integer colors are always normalized, as the spec says).
+				const rgba = (acc: number | undefined, alpha: number): Float32Array | undefined => {
+					if (acc === undefined) return undefined;
+					const c = readAccessorAsFloat32(doc, buffers, acc, true);
+					if (doc.accessors?.[acc]?.type !== 'VEC3') return c;
+					const out = new Float32Array(vertCount * 4).fill(alpha);
+					for (let v = 0; v < vertCount; v++) out.set(c.subarray(v * 3, v * 3 + 3), v * 4);
+					return out;
+				};
+				const colors = rgba(prim.attributes['COLOR_0'], 1);
 				const influences = readSkinInfluences(doc, buffers, prim.attributes, vertCount, (n) =>
 					warn(`mesh "${meshDef.name ?? mi}" uses ${n} bones per vertex; keeping the 8 strongest for each vertex`),
 				);
@@ -1106,9 +1118,12 @@ export async function loadGLTF(
 				const weights = influences?.weights;
 				let morphTargets: MorphTarget[] | undefined;
 				if (prim.targets && prim.targets.length > 0) {
-					morphTargets = prim.targets.map((t) => ({
+					const names = meshDef.extras?.targetNames;
+					morphTargets = prim.targets.map((t, ti) => ({
+						...(typeof names?.[ti] === 'string' ? { name: names[ti] as string } : {}),
 						...(t['POSITION'] !== undefined ? { positions: readAccessorAsFloat32(doc, buffers, t['POSITION']!) } : {}),
 						...(t['NORMAL'] !== undefined ? { normals: readAccessorAsFloat32(doc, buffers, t['NORMAL']!) } : {}),
+						...(t['COLOR_0'] !== undefined ? { colors: rgba(t['COLOR_0'], 0)! } : {}),
 					}));
 				}
 
@@ -1119,6 +1134,7 @@ export async function loadGLTF(
 					...(uvs1 !== undefined ? { uvs1 } : {}),
 					...(uvs2 !== undefined ? { uvs2 } : {}),
 					...(uvs3 !== undefined ? { uvs3 } : {}),
+					...(colors !== undefined ? { colors } : {}),
 					indices,
 					bounds: computeAABBFromPositions(positions),
 					...(joints !== undefined ? { joints } : {}),
@@ -1128,6 +1144,9 @@ export async function loadGLTF(
 				const gHandle = uploadGeometry(scene, renderer, `${meshDef.name ?? `gltf:mesh:${mi}`}:p${pi}`, geomData);
 				geometries.push(gHandle);
 				const mHandle = prim.material !== undefined ? (materialByIndex.get(prim.material) ?? getDefaultMaterial()) : getDefaultMaterial();
+				// glTF multiplies the base color by COLOR_0 (morphed with the targets' COLOR_0). Other primitives of
+				// the material read white, so they don't change.
+				if (colors || morphTargets?.some((t) => t.colors)) (mHandle.value as { vertexColors?: boolean }).vertexColors = true;
 				list.push({ geometry: gHandle, material: mHandle });
 			}
 			meshPrimitives.set(mi, list);

@@ -46,8 +46,8 @@ Dependency direction is one-way: `mcp → codemode → bridge(protocol types) �
 2. The core `package.json` has zero runtime dependencies and lists no `@ather3d/*` package.
 3. Every companion lists `ather3d` / `@ather3d/*` **only** in `peerDependencies` and declares `"sideEffects": false`.
 4. The bridge imports no `node:*` module and no server package, so it is browser-safe.
-5. The core example bundle contains no devtools code (62.8 KiB minified).
-6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 59.6 KiB vs 98.5 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
+5. The core example bundle contains no devtools code (72.8 KiB minified, up front).
+6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 82.6 KiB vs 122.2 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
 
 ```ts
 // examples/devtools-dev-only.ts
@@ -57,7 +57,7 @@ if (import.meta.env.DEV) {
 }
 ```
 
-**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). It reached 36.01 KB after the browser backends and texture support were added in v0.2 and 40.97 KB with the additional shading models (unused ones are tree-shaken out). It reached 46.13 KB with multiple light kinds and reached 49.76 KB with the shadow atlas and point-light shadows, reached 51.75 KB with support for skinned and morphed meshes, reached 55.85 KB with normal, occlusion and emissive maps, reached 56.74 KB with GPU mesh deformation, reached 57.12 KB with compressed textures and node-aimed lights, reached 63.40 KB with 17-slot material texture binding, `TEXCOORD_1` and `KHR_texture_transform` support, reached 59.41 KB after the physical model took its own texture slots and uniform packing, reached 60.31 KB with VSM shadow support in the backends, reached 62.85 KB with alpha, separate roughness/metalness and Phong specular maps, reached 63.03 KB with `TEXCOORD_2`/`TEXCOORD_3` and the camera basis for matcaps, reached 63.61 KB with cube textures and cube render-target passes in the backends, reached 66.51 KB with shadows that follow alpha-tested and displaced silhouettes, and is now 68.55 KB with `scene.background` colors, both-face shadows for double-sided meshes, anisotropic filtering and the material options for object-space normal maps and Three.js env blending. `prefilterEnvironment()`, `decodeRGBE()`, and the matcap and toon gradient-map shaders ship only with apps that use them. Bump, displacement, light and environment maps are opt-in with `useExtraMaps()` and leave their shader code out otherwise. The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the current figures.
+**One core change was required.** `MeshAttachment.instances?: Float32Array` adds GPU instancing: one `drawIndexed(count, instanceCount)` call per pass. The renderer culls instanced meshes with union bounds, and the raycaster reports `instanceIndex`. Two small helpers support it, `composeInstanceMatrices()` and `instanceCountOf()`, plus a read-only `Raycaster.hasBVH()`. This is an engine feature, not devtools code. Without it the "100 instanced cubes" scenario and the uninstanced-duplicates audit would be meaningless. The minified core example bundle grew from 23.10 KB to 24.17 KB (+0.38 KB gzipped). It reached 36.01 KB after the browser backends and texture support were added in v0.2 and 40.97 KB with the additional shading models (unused ones are tree-shaken out). It reached 46.13 KB with multiple light kinds and reached 49.76 KB with the shadow atlas and point-light shadows, reached 51.75 KB with support for skinned and morphed meshes, reached 55.85 KB with normal, occlusion and emissive maps, reached 56.74 KB with GPU mesh deformation, reached 57.12 KB with compressed textures and node-aimed lights, reached 63.40 KB with 17-slot material texture binding, `TEXCOORD_1` and `KHR_texture_transform` support, reached 59.41 KB after the physical model took its own texture slots and uniform packing, reached 60.31 KB with VSM shadow support in the backends, reached 62.85 KB with alpha, separate roughness/metalness and Phong specular maps, reached 63.03 KB with `TEXCOORD_2`/`TEXCOORD_3` and the camera basis for matcaps, reached 63.61 KB with cube textures and cube render-target passes in the backends, reached 66.51 KB with shadows that follow alpha-tested and displaced silhouettes, reached 68.55 KB with `scene.background` colors, both-face shadows for double-sided meshes, anisotropic filtering and the material options for object-space normal maps and Three.js env blending, and reached 71.25 KB with back-face normals, mirrored meshes, on-demand loading of the map code, light and reflection probes, and refiltering prefiltered environments after a device loss, then 71.45 KB with materials that draw on top (`depthTest`, `depthWrite`), 71.9 KB with orthographic cameras and hidden materials, and 72.85 KB with vertex colors. `prefilterEnvironment()`, `decodeRGBE()`, and the matcap and toon gradient-map shaders ship only with apps that use them. Bump, displacement, light and environment map shader code loads on demand, the first time a material uses one of those maps, so apps that don't use them never load it. The benchmark tables in `ATHER3D_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md` show the current figures.
 
 ---
 
@@ -135,7 +135,7 @@ npx @ather3d/mcp [--transport stdio|http] [--port 3333] [--ws-port 7357] [--enab
 
 ## 4. `@ather3d/codemode`
 
-The agent sends one script instead of dozens of round trips. The globals are `scene`, `assets`, `audit`, `ather` and `console`. The stub is about 4.8 KB, roughly 1.2K tokens, and is shipped in the tool description so the model can write correct code on its first attempt.
+The agent sends one script instead of dozens of round trips. The globals are `scene`, `assets`, `audit`, `ather` and `console`. The stub is about 6.2 KB, roughly 1.6K tokens, and is shipped in the tool description so the model can write correct code on its first attempt.
 
 **Execution pipeline** ([`runner.ts`](packages/codemode/src/runner.ts), [`index.ts`](packages/codemode/src/index.ts)):
 1. **Snapshot:** fetch the live scene snapshot through the endpoint.
@@ -194,7 +194,7 @@ The [`examples/agent-codemode-grid.ts`](examples/agent-codemode-grid.ts) example
 
 ```text
 tools: inspect_node, audit_scene, export_diff, create_node, update_node, delete_node, undo, redo, raycast_query, compile_material_graph, inspect_asset, execute_codemode
-execute_codemode description carries the SDK stub: 5283 chars
+execute_codemode description carries the SDK stub: 6820 chars
 
 [dry run · naive] ok=true {"drawCalls":{"before":2,"after":202},"duplicateGroups":[100]} (mutations=102, typechecked=true)
 [dry run · instanced] ok=true {"node":"n5","instances":100,"triangles":1212} drawCallDelta=2 gpuMemoryDelta≈7112 B

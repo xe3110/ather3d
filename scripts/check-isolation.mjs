@@ -8,6 +8,7 @@
 //   6. an app that guards the bridge with `import.meta.env.DEV` ships zero bridge bytes
 //      when DEV=false (and the same bundle with DEV=true does include it — the control).
 import { buildSync } from 'esbuild';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,9 +74,48 @@ const bundle = (entry, define = {}) =>
 	}).outputFiles.map((f) => f.text).join('\n');
 const leaks = (text) => MARKERS.filter((m) => text.includes(m));
 
-const cube = bundle('examples/minimal-pbr-cube.ts');
+// Bundles `contents` with code splitting, as Vite, Rollup and webpack do by default: `upFront` is the code an app
+// loads before it runs (its entry chunk and every chunk that one imports statically), `lazy` the code loaded on demand.
+// `source` is an entry file, or `{ contents }` for a virtual one.
+const splitBuild = (source, sourcefile = source) => {
+	const result = buildSync({
+		...(typeof source === 'string' ? { entryPoints: [path.join(root, source)] } : { stdin: { contents: source.contents, resolveDir: root, loader: 'ts', sourcefile } }),
+		bundle: true,
+		minify: true,
+		splitting: true,
+		format: 'esm',
+		target: 'es2022',
+		outdir: path.join(root, 'dist/isolation-split'),
+		write: false,
+		metafile: true,
+		platform: 'browser',
+		tsconfig: path.join(root, 'packages/tsconfig.json'),
+		logLevel: 'silent',
+	});
+	const outputs = result.metafile.outputs;
+	const textOf = (rel) => result.outputFiles.find((f) => path.relative(root, f.path) === rel)?.text ?? '';
+	const entry = Object.keys(outputs).find((k) => outputs[k].entryPoint);
+	if (!entry) throw new Error(`${sourcefile}: entry chunk not found`);
+	const seen = new Set();
+	const visit = (k) => {
+		if (seen.has(k)) return;
+		seen.add(k);
+		for (const imp of outputs[k].imports) if (imp.kind === 'import-statement') visit(imp.path);
+	};
+	visit(entry);
+	const join = (keys) => keys.map(textOf).join('\n');
+	return {
+		upFront: join([...seen]),
+		lazy: join(Object.keys(outputs).filter((k) => !seen.has(k))),
+		upFrontBytes: [...seen].reduce((n, k) => n + outputs[k].bytes, 0),
+	};
+};
+
+const cubeBuild = splitBuild('examples/minimal-pbr-cube.ts');
+const cube = cubeBuild.upFront;
+if (cubeBuild.upFrontBytes < 30 * 1024) errors.push(`core example bundle is suspiciously small (${cubeBuild.upFrontBytes} bytes): did the bundler drop it?`);
 if (leaks(cube).length) errors.push(`core example bundle contains devtools code: ${leaks(cube).join(', ')}`);
-ok.push(`core example bundle: ${(cube.length / 1024).toFixed(1)} KiB, devtools markers: none`);
+ok.push(`core example bundle: ${(cubeBuild.upFrontBytes / 1024).toFixed(1)} KiB up front, devtools markers: none`);
 // Shading models other than PBR must tree-shake out of an app that never creates them.
 // 'slot:"iridescenceThickness"' is the physical model's texture slot table; '.clearcoatRoughness??' its uniform packing.
 const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + emissive', 'slot:"iridescenceThickness"', '.clearcoatRoughness??', 'albedo.rgb * mcColor', 'slot:"gradient"', 'slot:"matcap"'].filter((m) => cube.includes(m));
@@ -85,10 +125,44 @@ else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, ph
 const vsmMarkers = ['VSMMomentPipeline', 'VSMBlurH', 'VSMMoments', 'v / (v + e * e)', 'exp(-f32(i * i) * 0.125)'].filter((m) => cube.includes(m));
 if (vsmMarkers.length) errors.push(`example bundle without useVSMShadows() contains VSM code: ${vsmMarkers.join(', ')}`);
 else ok.push('example bundle without useVSMShadows(): VSM shaders and passes tree-shaken out');
-// Bump, displacement, light and environment map shader code must tree-shake out of an app that never calls useExtraMaps().
-const mapMarkers = ['perturbBump', 'sampleEnv', 'envBRDF', 'u_lightMapIntensity`', 'bumpUV', 'onm.', 'refract('].filter((m) => cube.includes(m));
-if (mapMarkers.length) errors.push(`example bundle without useExtraMaps() contains extra-map code: ${mapMarkers.join(', ')}`);
-else ok.push('example bundle without useExtraMaps(): bump, displacement, light, environment and object-space normal map code tree-shaken out');
+// Bump, displacement, light and environment map shader code loads on demand: an app loads none of it up front, and
+// it sits in a chunk of its own that the renderer imports the first time a material uses one of those maps.
+const MAP_MARKERS = ['perturbBump', 'sampleEnv', 'envBRDF', 'u_lightMapIntensity`', 'bumpUV', 'onm.', 'refract(', 'N.z * N.z - 1.0)', 'reflAt('];
+const mapMarkers = MAP_MARKERS.filter((m) => cube.includes(m));
+const lazyMaps = MAP_MARKERS.filter((m) => cubeBuild.lazy.includes(m));
+if (mapMarkers.length) errors.push(`example app loads extra-map code up front: ${mapMarkers.join(', ')}`);
+else if (lazyMaps.length !== MAP_MARKERS.length) errors.push(`extra-map chunk is missing: ${MAP_MARKERS.filter((m) => !lazyMaps.includes(m)).join(', ')}`);
+else ok.push('example app: bump, displacement, light, environment and object-space normal map and light-probe code loads on demand, none of it up front');
+// The Three.js importer installs that code at once, so imported scenes draw their maps from the first frame.
+const importerMaps = MAP_MARKERS.filter((m) => !splitBuild({ contents: "export { importThreeScene } from './src/interop-three/index.ts';" }, 'importer-app.ts').upFront.includes(m));
+if (importerMaps.length) errors.push(`Three.js importer app doesn't load the extra-map code up front: ${importerMaps.join(', ')}`);
+else ok.push('Three.js importer app: extra-map code loaded up front (installed at once)');
+// ...and installs it synchronously: in a fresh process, a bump-mapped shader compiled right after importThreeMaterial()
+// (with no await in between) already perturbs the normal, while one compiled before it does not (the control).
+{
+	const out = path.join(root, 'dist/isolation-importer.mjs');
+	buildSync({
+		stdin: {
+			contents: `import { importThreeMaterial } from './src/interop-three/index.ts';
+import { compileToWGSL, createStandardPBRMaterial } from './src/shading/index.ts';
+const bumped = () => compileToWGSL(createStandardPBRMaterial({ textures: [{ slot: 'bump' }] })).includes('perturbBump');
+const before = bumped();
+importThreeMaterial({ type: 'MeshStandardMaterial' });
+console.log(JSON.stringify({ before, after: bumped() }));`,
+			resolveDir: root,
+			loader: 'ts',
+			sourcefile: 'importer-sync.ts',
+		},
+		bundle: true,
+		format: 'esm',
+		platform: 'node',
+		outfile: out,
+		logLevel: 'silent',
+	});
+	const r = JSON.parse(execFileSync(process.execPath, [out], { encoding: 'utf8' }).trim().split('\n').pop());
+	if (r.before !== false || r.after !== true) errors.push(`Three.js importer doesn't install the extra-map code synchronously: ${JSON.stringify(r)}`);
+	else ok.push('Three.js importer: extra-map code installed synchronously (control: absent before the import)');
+}
 // Background textures: their shaders and pass must tree-shake out of an app that never calls useBackgroundTextures().
 const bgMarkers = ['Background:', 'backgroundTri', 'ra.xyz / ra.w', 'bgSky'].filter((m) => cube.includes(m));
 if (bgMarkers.length) errors.push(`example bundle without useBackgroundTextures() contains background code: ${bgMarkers.join(', ')}`);
@@ -97,42 +171,67 @@ else ok.push('example bundle without useBackgroundTextures(): background shaders
 const pmremMarkers = ['ather3d:prefilter', 'reverseBits', 'radicalInverse', 'FORMAT=32-bit_rle_rgbe', 'envDiffuse', 'envDir('].filter((m) => cube.includes(m));
 if (pmremMarkers.length) errors.push(`example bundle contains environment prefiltering or .hdr code: ${pmremMarkers.join(', ')}`);
 else ok.push('example bundle without prefilterEnvironment() or decodeRGBE(): prefiltering, its shaders and the .hdr decoder tree-shaken out');
+// The OpenEXR decoder (its zlib inflater, Huffman, wavelet and DCT code) must tree-shake out of an app that never calls it.
+const exrMarkers = ['decodeEXR', 'OpenEXR', 'zlib data', 'PIZ Huffman'].filter((m) => cube.includes(m));
+if (exrMarkers.length) errors.push(`example bundle without decodeEXR() contains OpenEXR code: ${exrMarkers.join(', ')}`);
+else ok.push('example bundle without decodeEXR(): the OpenEXR decoder tree-shaken out');
+// OpenEXR's newest compressions are opt-in: an app that decodes EXR without useEXRZstd() / useEXRHTJ2K() carries
+// neither decoder (and one that opts in carries it: the control).
+{
+	const ZSTD = ['bad Zstandard bitstream', 'Zstandard table ends early'], HT = ['bad HTJ2K codestream', 'HTJ2K packet ends early'];
+	const app = (names) => splitBuild({ contents: `export { ${names} } from './src/renderer/index.ts';` }, 'exr-app.ts').upFront;
+	const plain = app('decodeEXR'), zstd = app('decodeEXR, useEXRZstd'), ht = app('decodeEXR, useEXRHTJ2K');
+	const has = (text, markers) => markers.filter((m) => text.includes(m));
+	if (has(plain, [...ZSTD, ...HT]).length) errors.push(`decodeEXR-only app contains Zstandard / HTJ2K code: ${has(plain, [...ZSTD, ...HT]).join(', ')}`);
+	else if (has(zstd, ZSTD).length !== ZSTD.length || has(zstd, HT).length || has(ht, HT).length !== HT.length || has(ht, ZSTD).length) errors.push('control failed: useEXRZstd() / useEXRHTJ2K() apps should carry their own decoder and only it');
+	else ok.push(`decodeEXR-only app: Zstandard and HTJ2K decoders tree-shaken out (useEXRZstd() +${((zstd.length - plain.length) / 1024).toFixed(1)} KiB, useEXRHTJ2K() +${((ht.length - plain.length) / 1024).toFixed(1)} KiB minified)`);
+}
+// Reflection-probe baking (captures, mip chain, atlas filtering) must tree-shake out of an app that never bakes.
+const bakeMarkers = ['ather3d:reflectionCapture', 'ather3d:reflectionMips', 'ReflectionCapture', 'bakeReflectionProbes', 'updateReflectionProbes', 'ather3d:reflectionDepth'].filter((m) => cube.includes(m));
+if (bakeMarkers.length) errors.push(`example bundle contains reflection-probe baking: ${bakeMarkers.join(', ')}`);
+else ok.push('example bundle without bakeReflectionProbes(): reflection-probe capture and filtering tree-shaken out');
 // Animation and mesh deformation (CPU and GPU) must tree-shake out of an app that never animates.
-const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong', 'MeshDeformPass', 'transformFeedbackVaryings'].filter((m) => cube.includes(m));
+const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong', 'MeshDeformPass', 'transformFeedbackVaryings', 'ather3d:morphedColors'].filter((m) => cube.includes(m));
 if (animationMarkers.length) errors.push(`PBR-only example bundle contains animation / deformation code: ${animationMarkers.join(', ')}`);
 else ok.push('PBR-only example bundle: animation and mesh deformation tree-shaken out');
+// Three.js import carries no animation code unless the app imports its clips; the clip tools and skeleton helper
+// stay out of an app that animates without them (and apps that use them carry them: the controls).
+{
+	const app = (src) => splitBuild({ contents: src }, 'anim-app.ts').upFront;
+	const ANIM = ['CUBICSPLINE', 'pingpong', 'transformFeedbackVaryings', 'MeshDeformPass'];
+	const IMPORT_ANIM = ['Three.js cannot parse this track name', 'has no ather3d counterpart'];
+	const TOOLS = ['subclip: end', 'ather3d:skeleton-helper', 'bone:'];
+	const JSON_CLIPS = ['a property track needs a name from nameProperty', 'needs importThreeAnimations() and the scene it imported'];
+	const BEZIER = ['numbers in each handle array'];
+	// Timing (shiftClip / scaleClip), morph sequences, and the old JSON format: each only in apps that use it.
+	const EXTRA = { timing: ['scaleTrack: factor'], sequences: ['createMorphSequenceClip: fps'], legacy: ['"scl"'] };
+	const has = (text, markers) => markers.filter((m) => text.includes(m));
+	const sceneOnly = app("export { importThreeScene } from './src/interop-three/index.ts';");
+	const withClips = app("export { importThreeScene, importThreeAnimations } from './src/interop-three/index.ts';");
+	const mixerOnly = app("export { AnimationMixer } from './src/animation/index.ts';");
+	const withTools = app("export { AnimationMixer, subclip, createSkeletonHelper } from './src/animation/index.ts';");
+	const withJSON = app("export { AnimationMixer, clipToJSON, clipFromJSON } from './src/animation/index.ts';");
+	const withBezier = app("export { AnimationMixer, bezierInterpolant } from './src/animation/index.ts';");
+	const extraApps = { timing: app("export { AnimationMixer, scaleClip } from './src/animation/index.ts';"), sequences: app("export { AnimationMixer, createMorphSequenceClips } from './src/animation/index.ts';"), legacy: app("export { AnimationMixer, clipFromJSON, clipJSONFromLegacy } from './src/animation/index.ts';") };
+	const extraAll = Object.values(EXTRA).flat();
+	const strays = Object.entries(EXTRA).flatMap(([k, m]) => [...has(mixerOnly, m), ...has(withJSON, m), ...has(withTools, m), ...Object.entries(extraApps).filter(([o]) => o !== k).flatMap(([, text]) => has(text, m))]);
+	if (strays.length) errors.push(`apps carry shiftClip/scaleClip, morph sequence or old-JSON code they don't use: ${[...new Set(strays)].join(', ')}`);
+	else if (Object.entries(EXTRA).some(([k, m]) => has(extraApps[k], m).length !== m.length)) errors.push('control failed: scaleClip / createMorphSequenceClips / clipJSONFromLegacy apps should carry their code');
+	else ok.push(`shiftClip/scaleClip, createMorphSequenceClips and clipJSONFromLegacy: only in apps that use them (+${Object.values(extraApps).map((t) => ((t.length - mixerOnly.length) / 1024).toFixed(1)).join(' / +')} KiB minified, ${extraAll.length} markers)`);
+	if (has(sceneOnly, [...ANIM, ...IMPORT_ANIM]).length) errors.push(`importThreeScene-only app contains animation code: ${has(sceneOnly, [...ANIM, ...IMPORT_ANIM]).join(', ')}`);
+	else if (has(mixerOnly, [...TOOLS, ...JSON_CLIPS, ...BEZIER]).length) errors.push(`AnimationMixer-only app contains clip tools / skeleton helper / clip JSON / Bezier curves: ${has(mixerOnly, [...TOOLS, ...JSON_CLIPS, ...BEZIER]).join(', ')}`);
+	else if (has(withClips, JSON_CLIPS).length) errors.push(`importThreeAnimations app contains clip JSON: ${has(withClips, JSON_CLIPS).join(', ')}`);
+	else if (has(withClips, IMPORT_ANIM).length !== IMPORT_ANIM.length || has(withTools, TOOLS).length !== TOOLS.length || has(withJSON, JSON_CLIPS).length !== JSON_CLIPS.length || has(withBezier, BEZIER).length !== BEZIER.length) errors.push('control failed: importThreeAnimations / subclip / createSkeletonHelper / clipToJSON / bezierInterpolant apps should carry their code');
+	else ok.push(`Three.js import without importThreeAnimations(): no animation code (importThreeAnimations() +${((withClips.length - sceneOnly.length) / 1024).toFixed(1)} KiB); AnimationMixer without subclip / createSkeletonHelper / clipToJSON / bezierInterpolant: none of them (+${((withTools.length - mixerOnly.length) / 1024).toFixed(1)} KiB, +${((withJSON.length - mixerOnly.length) / 1024).toFixed(1)} KiB, +${((withBezier.length - mixerOnly.length) / 1024).toFixed(1)} KiB minified)`);
+}
 
-// The meshopt decoder and KTX2 reader load on demand: nothing a glTF app loads up front (its entry
-// chunk and every chunk that one imports statically) may contain them.
-const gltfBuild = buildSync({
-	stdin: { contents: "export { loadGLB } from './src/gltf/index.ts';", resolveDir: root, loader: 'ts', sourcefile: 'gltf-app.ts' },
-	bundle: true,
-	minify: true,
-	splitting: true,
-	format: 'esm',
-	target: 'es2022',
-	outdir: path.join(root, 'dist/isolation-gltf'),
-	write: false,
-	metafile: true,
-	logLevel: 'silent',
-});
-const outputs = gltfBuild.metafile.outputs;
-const textOf = (rel) => gltfBuild.outputFiles.find((f) => path.relative(root, f.path) === rel)?.text ?? '';
-const entry = Object.keys(outputs).find((k) => outputs[k].entryPoint);
-const upFront = new Set();
-const visit = (k) => {
-	if (upFront.has(k)) return;
-	upFront.add(k);
-	for (const imp of outputs[k].imports) if (imp.kind === 'import-statement') visit(imp.path);
-};
-if (entry) visit(entry);
+// The meshopt decoder and KTX2 reader load on demand: nothing a glTF app loads up front may contain them.
+const gltfBuild = splitBuild({ contents: "export { loadGLB } from './src/gltf/index.ts';" }, 'gltf-app.ts');
 const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file'];
-const eager = lazyMarkers.filter((m) => [...upFront].some((k) => textOf(k).includes(m)));
-const lazy = lazyMarkers.filter((m) => Object.keys(outputs).some((k) => !upFront.has(k) && textOf(k).includes(m)));
-const upFrontKiB = [...upFront].reduce((n, k) => n + outputs[k].bytes, 0) / 1024;
-if (!entry) errors.push('glTF isolation bundle: entry chunk not found');
-else if (eager.length || lazy.length !== lazyMarkers.length) errors.push(`glTF app loads on-demand decoders up front: ${eager.join(', ') || 'none'}; on demand: ${lazy.join(', ') || 'none'}`);
-else ok.push(`glTF app: meshopt decoder and KTX2 reader load on demand (${upFrontKiB.toFixed(1)} KiB up front)`);
+const eager = lazyMarkers.filter((m) => gltfBuild.upFront.includes(m));
+const lazy = lazyMarkers.filter((m) => gltfBuild.lazy.includes(m));
+if (eager.length || lazy.length !== lazyMarkers.length) errors.push(`glTF app loads on-demand decoders up front: ${eager.join(', ') || 'none'}; on demand: ${lazy.join(', ') || 'none'}`);
+else ok.push(`glTF app: meshopt decoder and KTX2 reader load on demand (${(gltfBuild.upFrontBytes / 1024).toFixed(1)} KiB up front)`);
 
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });

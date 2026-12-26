@@ -1,10 +1,60 @@
 import { createMat4, invertMat4, multiplyMat4, type Mat4 } from '../math/index.ts';
 import type { GeometryData, SceneNode, SkeletonData } from '../core/index.ts';
-import { registerMeshDeformer } from '../renderer/index.ts';
+import { registerMeshDeformer, type ColorMorpher } from '../renderer/index.ts';
 import { createGpuMeshDeformer, jointInfluences } from './gpu-deform.ts';
 export { jointInfluences } from './gpu-deform.ts';
+export { bezierInterpolant } from './bezier.ts';
+export { booleanProperty, textProperty, textTrack, type BooleanKeys, type StringKeys, type TextBindingTarget } from './discrete.ts';
+export {
+	createMorphSequenceClip,
+	createMorphSequenceClips,
+	findClip,
+	groupClip,
+	optimizeClip,
+	resetDuration,
+	retargetClip,
+	scaleClip,
+	scaleTrack,
+	shiftClip,
+	shiftTrack,
+	smoothTrack,
+	subclip,
+	trimClip,
+	validateClip,
+	type SmoothEnding,
+} from './clip-tools.ts';
+export { clipFromJSON, clipJSONFromLegacy, clipToJSON, type AnimationClipJSON, type LegacyAnimationJSON, type LegacyAnimationKey, type AnimationTrackJSON, type ClipToJSONOptions, type SkippedJSONTrack } from './clip-json.ts';
+export { createSkeletonHelper, type SkeletonHelper, type SkeletonHelperOptions } from './skeleton-helper.ts';
 
-export type InterpolationMode = 'STEP' | 'LINEAR' | 'CUBICSPLINE';
+/**
+ * Your own interpolation, for a track whose curve none of the built-in modes draws (Three.js's `Interpolant`
+ * subclasses). Set it as a track's `interpolation`; the mixer and `evaluateTrack()` call it for every sample.
+ */
+export interface Interpolant {
+	/** A name for tools and messages (`'bounce'`, …). */
+	readonly name?: string;
+	/** Values per key, as a multiple of the track's stride (default 1; 3 holds an in-tangent, value and out-tangent, as glTF cubic splines do). */
+	readonly valuesPerKey?: number;
+	/** Which of a key's `valuesPerKey` blocks is the key's value (default 0; 1 for glTF-style tangents around it). `makeClipAdditive()` changes this block. */
+	readonly valueBlock?: number;
+	/**
+	 * Writes the track's value at `time` into `out` (`trackStride(track)` floats). `time` is within the keys' range
+	 * (the mixer clamps it there) and `i` is the key at or before it, so the curve runs from key `i` to key `i + 1`;
+	 * at the last key, or on a track of one key, `i` is the last key. Rotations are normalized afterwards.
+	 *
+	 * Read the keys from `track` itself, not from copies you keep: tools that change keys (`subclip()` moves
+	 * their times, `makeClipAdditive()` their values) hand you the changed track.
+	 */
+	interpolate(track: KeyframeTrack, i: number, time: number, out: Float32Array): void;
+}
+
+export type InterpolationMode = 'STEP' | 'LINEAR' | 'CUBICSPLINE' | Interpolant;
+
+/** The values a track stores per key, as a multiple of its stride: 3 for cubic splines, `valuesPerKey` for an `Interpolant`, else 1. */
+export function valuesPerKey(track: { readonly interpolation: InterpolationMode }): number {
+	const m = track.interpolation;
+	return m === 'CUBICSPLINE' ? 3 : typeof m === 'object' ? (m.valuesPerKey ?? 1) : 1;
+}
 export type NodeTrackPath = 'translation' | 'rotation' | 'scale' | 'weights';
 export type TrackPath = NodeTrackPath | 'property';
 export type AnimationLoopMode = 'repeat' | 'once' | 'pingpong';
@@ -41,6 +91,12 @@ export interface PropertyBindingTarget {
 	readonly property: string;
 	/** Number of float components (`1` for scalar, `3` for RGB, `4` for RGBA). */
 	readonly stride: number;
+	/**
+	 * `true` for a value that can't be in between (true/false, text, a choice): actions don't average it, the one
+	 * with the most weight sets it, and below a total weight of ½ it returns to rest, as Three.js blends its bool and
+	 * string tracks. Additive actions set it as normal ones do.
+	 */
+	readonly discrete?: boolean;
 	read(out: Float32Array): void;
 	write(value: Float32Array): void;
 }
@@ -122,6 +178,8 @@ export interface AnimationClip {
 	readonly name: string;
 	readonly duration: number;
 	readonly tracks: readonly KeyframeTrack[];
+	/** How actions made from this clip blend by default (`makeClipAdditive` sets `'additive'`; default `'normal'`). */
+	readonly blendMode?: AnimationBlendMode;
 }
 
 /** Computes the component stride per keyframe value for a track. */
@@ -131,8 +189,7 @@ export function trackStride(track: KeyframeTrack): number {
 	if (track.path === 'rotation') return 4;
 	const n = track.times.length;
 	if (n === 0) return 0;
-	const factor = track.interpolation === 'CUBICSPLINE' ? 3 : 1;
-	return Math.max(1, Math.floor(track.values.length / (n * factor)));
+	return Math.max(1, Math.floor(track.values.length / (n * valuesPerKey(track))));
 }
 
 function normalizeQuat4(out: Float32Array): void {
@@ -159,7 +216,23 @@ export function evaluateTrack(track: KeyframeTrack, time: number, out: Float32Ar
 	if (count === 0) return;
 
 	const stride = trackStride(track);
-	const isCubic = track.interpolation === 'CUBICSPLINE';
+	const mode = track.interpolation;
+	if (typeof mode === 'object') {
+		// Your own curve: clamp to the keys, find the key at or before, and let it draw.
+		const t = Math.min(Math.max(time, times[0]!), times[count - 1]!);
+		let lo = 0, hi = count - 1;
+		if (t >= times[hi]!) lo = hi;
+		else
+			while (lo + 1 < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (times[mid]! <= t) lo = mid;
+				else hi = mid;
+			}
+		mode.interpolate(track, lo, t, out);
+		if (track.path === 'rotation') normalizeQuat4(out);
+		return;
+	}
+	const isCubic = mode === 'CUBICSPLINE';
 	const keyOffset = (k: number): number => (isCubic ? (k * 3 + 1) * stride : k * stride);
 
 	if (count === 1 || time <= times[0]!) {
@@ -302,6 +375,7 @@ export class AnimationAction {
 
 	constructor(clip: AnimationClip) {
 		this.clip = clip;
+		this.blendMode = clip.blendMode ?? 'normal';
 	}
 
 	play(): this {
@@ -462,6 +536,59 @@ export class AnimationAction {
 		return this;
 	}
 
+	/** The clip this action plays (Three.js `getClip()`). */
+	getClip(): AnimationClip {
+		return this.clip;
+	}
+
+	/**
+	 * Whether the action is moving its clip now: playing, not paused, not finished, not waiting for `startAt()`, and
+	 * with a `timeScale` other than 0 (Three.js `isRunning()`).
+	 */
+	isRunning(): boolean {
+		return this.enabled && !this.paused && !this._finished && this.timeScale !== 0 && this._startAtTime === null;
+	}
+
+	/** Whether the action is playing, whatever its state: since `play()`, until `stop()` (Three.js `isScheduled()`). */
+	isScheduled(): boolean {
+		return this.enabled;
+	}
+
+	/** Sets `weight` and cancels any fade (Three.js `setEffectiveWeight()`). */
+	setEffectiveWeight(weight: number): this {
+		this.stopFading();
+		this.weight = weight;
+		return this;
+	}
+
+	/** The weight the action blends with now, fades included: `weight`, or 0 when it isn't playing (Three.js `getEffectiveWeight()`). */
+	getEffectiveWeight(): number {
+		return this.enabled ? this.weight : 0;
+	}
+
+	/** Sets `timeScale` and cancels any warp (Three.js `setEffectiveTimeScale()`). */
+	setEffectiveTimeScale(timeScale: number): this {
+		this.stopWarping();
+		this.timeScale = timeScale;
+		return this;
+	}
+
+	/** The speed the action plays at now, warps included: `timeScale`, or 0 while paused (Three.js `getEffectiveTimeScale()`). */
+	getEffectiveTimeScale(): number {
+		return this.paused ? 0 : this.timeScale;
+	}
+
+	/** Sets `timeScale` so that one pass through the clip takes `durationSeconds`, and cancels any warp (Three.js `setDuration()`). */
+	setDuration(durationSeconds: number): this {
+		return this.setEffectiveTimeScale(durationSeconds > 0 ? this.clip.duration / durationSeconds : 0);
+	}
+
+	/** Cancels any `warp()` or `halt()`, keeping the current `timeScale` (Three.js `stopWarping()`). */
+	stopWarping(): this {
+		this._warpActive = false;
+		return this;
+	}
+
 	/** Whether this action is waiting on a scheduled `startAt()` timestamp. */
 	isWaiting(mixerTime: number): boolean {
 		return this._startAtTime !== null && mixerTime < this._startAtTime;
@@ -619,7 +746,8 @@ function trackKey(track: KeyframeTrack): string {
 /**
  * Converts a regular `AnimationClip` into an additive clip by subtracting the pose at
  * `referenceTimeSeconds` of `referenceClip` (by default the clip itself, at its start).
- * Play the result with `action.blendMode = 'additive'`.
+ * The result's `blendMode` is `'additive'`, so its actions play as a layer. True/false and text tracks (`discrete`
+ * targets) are kept as they are, as Three.js keeps its bool and string tracks.
  */
 export function makeClipAdditive(
 	clip: AnimationClip,
@@ -640,45 +768,45 @@ export function makeClipAdditive(
 	const tracks: KeyframeTrack[] = clip.tracks.map((track) => {
 		const refTrack = refMap.get(trackOwner(track))?.get(trackKey(track)) ?? track;
 		const stride = trackStride(track);
-		if (stride === 0 || refTrack.times.length === 0) return track;
+		// True/false and text values have no difference to take: an additive action sets them as they are.
+		if (stride === 0 || refTrack.times.length === 0 || (track.path === 'property' && track.target.discrete)) return track;
 
 		const refVal = new Float32Array(stride);
 		evaluateTrack(refTrack, referenceTimeSeconds, refVal);
 
 		const values = new Float32Array(track.values);
-		const isCubic = track.interpolation === 'CUBICSPLINE';
 		const keyCount = track.times.length;
+		// Each key holds `per` blocks of `stride` values; block `vb` is the key's value (glTF cubic splines: in-tangent,
+		// value, out-tangent; an Interpolant says its own).
+		const mode = track.interpolation;
+		const per = valuesPerKey(track);
+		const vb = mode === 'CUBICSPLINE' ? 1 : typeof mode === 'object' ? (mode.valueBlock ?? 0) : 0;
 
 		if (track.path === 'rotation') {
 			// Inverse of unit reference quaternion: conjugate (-x, -y, -z, w)
 			const invRef = new Float32Array([-refVal[0]!, -refVal[1]!, -refVal[2]!, refVal[3]!]);
 			const cur = new Float32Array(4);
 			const delta = new Float32Array(4);
-			for (let k = 0; k < keyCount; k++) {
-				const off = isCubic ? (k * 3 + 1) * 4 : k * 4;
-				cur.set(values.subarray(off, off + 4));
-				multiplyQuat4(delta, invRef, cur);
-				normalizeQuat4(delta);
-				values.set(delta, off);
-				if (isCubic) {
-					// Tangents are derivatives of the curve, so they take the same (linear) left-multiply, unnormalized.
-					for (const t of [off - 4, off + 4]) {
-						cur.set(values.subarray(t, t + 4));
-						multiplyQuat4(delta, invRef, cur);
-						values.set(delta, t);
-					}
+			for (let k = 0; k < keyCount; k++)
+				for (let blk = 0; blk < per; blk++) {
+					// The value is normalized; tangents are derivatives of the curve, so they take the same (linear)
+					// left-multiply, unnormalized.
+					const off = (k * per + blk) * 4;
+					cur.set(values.subarray(off, off + 4));
+					multiplyQuat4(delta, invRef, cur);
+					if (blk === vb) normalizeQuat4(delta);
+					values.set(delta, off);
 				}
-			}
 		} else {
 			for (let k = 0; k < keyCount; k++) {
-				const off = isCubic ? (k * 3 + 1) * stride : k * stride;
+				const off = (k * per + vb) * stride;
 				for (let c = 0; c < stride; c++) values[off + c] = values[off + c]! - refVal[c]!;
 			}
 		}
 		return { ...track, values };
 	});
 
-	return { name: clip.name, duration: clip.duration, tracks };
+	return { name: clip.name, duration: clip.duration, tracks, blendMode: 'additive' };
 }
 
 /** Blend state for one animated property (a node's transform/morph weights or an arbitrary `PropertyBindingTarget`). */
@@ -693,6 +821,8 @@ interface Binding {
 	readonly values: Float32Array;
 	readonly addValues: Float32Array;
 	readonly outValues: Float32Array;
+	/** True/false, text and other values that can't be in between: the action with the most weight sets them. */
+	readonly discrete: boolean;
 	weight: number;
 	hasAdditive: boolean;
 	applied: boolean;
@@ -765,6 +895,8 @@ function powQuat4(out: Float32Array, q: Float32Array, t: number): void {
  */
 export class AnimationMixer implements Disposable {
 	time = 0;
+	/** Scales every `update()` step: 0 freezes the whole mixer, 2 plays everything twice as fast (Three.js `mixer.timeScale`). */
+	timeScale = 1;
 	private readonly _actions = new Map<AnimationClip, AnimationAction>();
 	private readonly _bindings = new Map<object, Map<string, Binding>>();
 	private readonly _bindingList: Binding[] = [];
@@ -804,13 +936,29 @@ export class AnimationMixer implements Disposable {
 		this._listeners.get(type)?.delete(listener as unknown as (event: AnimationEvent) => void);
 	}
 
-	clipAction(clip: AnimationClip): AnimationAction {
+	/**
+	 * The action that plays `clip`, made the first time it is asked for. `clip` may also be the name of a clip this
+	 * mixer already has an action for (Three.js takes a name too, looking it up on the root's `animations`).
+	 */
+	clipAction(clip: AnimationClip | string): AnimationAction {
+		if (typeof clip === 'string') {
+			const found = this.existingAction(clip);
+			if (!found) throw new Error(`ather3d: AnimationMixer.clipAction: no clip named "${clip}" has an action yet; pass the clip itself`);
+			return found;
+		}
 		let action = this._actions.get(clip);
 		if (!action) {
 			action = new AnimationAction(clip);
 			this._actions.set(clip, action);
 		}
 		return action;
+	}
+
+	/** The action for `clip` (or for the clip of that name) if this mixer has made one, else `null` (Three.js `existingAction()`). */
+	existingAction(clip: AnimationClip | string): AnimationAction | null {
+		if (typeof clip !== 'string') return this._actions.get(clip) ?? null;
+		for (const [c, a] of this._actions) if (c.name === clip) return a;
+		return null;
 	}
 
 	stopAll(): void {
@@ -825,7 +973,8 @@ export class AnimationMixer implements Disposable {
 		for (const action of this._actions.values()) {
 			action._resetClock();
 		}
-		this.update(timeSeconds);
+		// `timeSeconds` is mixer time, so `timeScale` does not apply (in Three.js it does: setTime(1) at timeScale 2 poses 2 s).
+		this._step(timeSeconds);
 		return this;
 	}
 
@@ -959,6 +1108,7 @@ export class AnimationMixer implements Disposable {
 				values: new Float32Array(stride),
 				addValues,
 				outValues: new Float32Array(stride),
+				discrete: propTarget?.discrete === true,
 				weight: 0,
 				hasAdditive: false,
 				applied: false,
@@ -969,7 +1119,12 @@ export class AnimationMixer implements Disposable {
 		return b;
 	}
 
+	/** Advances every playing action by `deltaSeconds × timeScale` and writes the blended pose. */
 	update(deltaSeconds: number): void {
+		this._step(deltaSeconds * this.timeScale);
+	}
+
+	private _step(deltaSeconds: number): void {
 		this.time += deltaSeconds;
 		const bindings = this._bindingList;
 		for (let i = 0; i < bindings.length; i++) {
@@ -996,7 +1151,7 @@ export class AnimationMixer implements Disposable {
 			const w = action.weight;
 			if (w <= 0) continue;
 
-			const isAdditive = action.blendMode === 'additive';
+			const additiveAction = action.blendMode === 'additive';
 			for (let i = 0; i < action.clip.tracks.length; i++) {
 				const track = action.clip.tracks[i]!;
 				const stride = trackStride(track);
@@ -1005,7 +1160,7 @@ export class AnimationMixer implements Disposable {
 				const sample = this._scratch.subarray(0, stride);
 				evaluateTrack(track, action.time, sample);
 				const b = this._binding(track, stride);
-				if (isAdditive) {
+				if (additiveAction && !b.discrete) {
 					if (track.path === 'rotation') {
 						// Scale the delta rotation's angle by the weight, then compose onto the additive accumulator.
 						powQuat4(this._quatScratch, sample, w);
@@ -1019,7 +1174,10 @@ export class AnimationMixer implements Disposable {
 					b.hasAdditive = true;
 				} else {
 					if (b.weight === 0) b.values.set(sample.subarray(0, b.values.length));
-					else blendInto(b.values, sample, w / (b.weight + w), track.path === 'rotation');
+					else if (b.discrete) {
+						// As Three.js's PropertyMixer selects: an action outweighing all before it sets the value.
+						if (w / (b.weight + w) >= 0.5) b.values.set(sample.subarray(0, b.values.length));
+					} else blendInto(b.values, sample, w / (b.weight + w), track.path === 'rotation');
 					b.weight += w;
 				}
 			}
@@ -1032,7 +1190,10 @@ export class AnimationMixer implements Disposable {
 				const base = b.outValues;
 				if (b.weight > 0) {
 					base.set(b.values);
-					if (b.weight < 1) blendInto(base, b.rest, 1 - b.weight, b.path === 'rotation');
+					if (b.weight < 1) {
+						if (!b.discrete) blendInto(base, b.rest, 1 - b.weight, b.path === 'rotation');
+						else if (b.weight <= 0.5) base.set(b.rest);
+					}
 				} else {
 					base.set(b.rest);
 				}
@@ -1073,12 +1234,16 @@ const _invMeshWorld = createMat4();
 const _tmpMat = createMat4();
 const _ibmView = createMat4();
 
+const _bindView = createMat4();
+
 /**
  * Computes packed joint skinning matrices `inv(meshWorldMatrix) * joint[j].worldMatrix * inverseBindMatrix[j]`
- * per glTF 2.0 §3.7.3.2 into `out` (length ≥ `skin.joints.length * 16`).
+ * per glTF 2.0 §3.7.3.2 into `out` (length ≥ `skin.joints.length * 16`). With `skin.bindMatrix` (a detached skin),
+ * that matrix stands in for `meshWorldMatrix`.
  */
 export function computeSkinMatrices(skin: SkeletonData, meshWorldMatrix: Mat4, out: Float32Array): Float32Array {
-	const ok = invertMat4(_invMeshWorld, meshWorldMatrix);
+	if (skin.bindMatrix) _bindView.set(skin.bindMatrix);
+	const ok = invertMat4(_invMeshWorld, skin.bindMatrix ? _bindView : meshWorldMatrix);
 	const joints = skin.joints;
 	const ibms = skin.inverseBindMatrices;
 	for (let j = 0; j < joints.length; j++) {
@@ -1202,12 +1367,42 @@ export function deformGeometry(
 }
 
 /**
+ * A mesh's vertex colors with its morph targets' color deltas weighted in (Three.js `morphAttributes.color`), into
+ * `out` (4 floats a vertex). A mesh without `colors` starts from white.
+ */
+export function morphColors(geometry: GeometryData, morphWeights: ArrayLike<number>, out: Float32Array): void {
+	if (geometry.colors) out.set(geometry.colors.subarray(0, out.length));
+	else out.fill(1);
+	const targets = geometry.morphTargets ?? [];
+	for (let t = 0, n = Math.min(targets.length, morphWeights.length); t < n; t++) {
+		const w = morphWeights[t]!;
+		const dc = targets[t]!.colors;
+		if (!dc || w === 0) continue;
+		for (let i = 0, m = Math.min(out.length, dc.length); i < m; i++) out[i] = out[i]! + dc[i]! * w;
+	}
+}
+
+/** Morphs a mesh's vertex colors on the CPU into their own buffer, when the weights changed since last time. */
+const morphColorBuffer: ColorMorpher = (backend, entry, geom, weights) => {
+	let c = entry.colors;
+	if (!c) {
+		const vc = Math.floor(geom.positions.length / 3);
+		c = entry.colors = { buffer: backend.createBuffer({ label: 'ather3d:morphedColors', byteLength: vc * 16, usage: 'vertex' }), data: new Float32Array(vc * 4), weights: new Float32Array(weights.length).fill(NaN) };
+	} else if (c.weights.length === weights.length && c.weights.every((w, i) => w === weights[i])) return;
+	if (c.weights.length !== weights.length) c.weights = new Float32Array(weights.length);
+	c.weights.set(weights);
+	morphColors(geom, weights, c.data);
+	backend.writeBuffer(c.buffer, c.data, 0);
+};
+
+/**
  * Lets the renderer deform skinned and morphed meshes, once per frame: on the GPU with WebGPU (compute
  * shader) or WebGL 2 (transform feedback), and on the CPU with the headless backend, with
- * `meshDeformation: 'cpu'`, or for a mesh past a GPU limit. `AnimationMixer` and the glTF loader call
- * this for you; call it yourself only when you set `skin` or `morphWeights` on meshes by hand without
- * either. Apps that never call it don't bundle the deformation code.
+ * `meshDeformation: 'cpu'`, or for a mesh past a GPU limit. Morphed vertex colors are worked out on the CPU,
+ * only in frames whose weights changed. `AnimationMixer` and the glTF loader call this for you; call it yourself
+ * only when you set `skin` or `morphWeights` on meshes by hand without either. Apps that never call it don't
+ * bundle the deformation code.
  */
 export function useMeshDeformation(): void {
-	registerMeshDeformer(deformGeometry, (backend) => createGpuMeshDeformer(backend, computeSkinMatrices));
+	registerMeshDeformer(deformGeometry, (backend) => createGpuMeshDeformer(backend, computeSkinMatrices), morphColorBuffer);
 }

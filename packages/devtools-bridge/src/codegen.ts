@@ -23,7 +23,7 @@ export type CodegenAttachment =
 			readonly instances: { readonly specs: readonly InstanceSpec[] } | { readonly matrices: Float32Array } | null;
 	  }
 	| LightSnapshot
-	| { readonly kind: 'camera'; readonly fovRad: number; readonly near: number; readonly far: number; readonly reverseZ: boolean };
+	| { readonly kind: 'camera'; readonly fovRad: number; readonly near: number; readonly far: number; readonly reverseZ: boolean; readonly ortho?: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number; readonly zoom?: number } | { readonly halfHeight: number } };
 
 export interface CodegenNode {
 	readonly key: string;
@@ -161,7 +161,7 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 		} else if (a && a.kind !== 'camera') {
 			props.push(`attachment: { ${lightFields(a)} }`);
 		} else if (a?.kind === 'camera') {
-			props.push(`attachment: { kind: 'camera', fovRad: ${fmt(a.fovRad)}, near: ${fmt(a.near)}, far: ${fmt(a.far)}, reverseZ: ${a.reverseZ} }`);
+			props.push(`attachment: { kind: 'camera', fovRad: ${fmt(a.fovRad)}, near: ${fmt(a.near)}, far: ${fmt(a.far)}, reverseZ: ${a.reverseZ}${a.ortho ? `, ortho: { ${Object.entries(a.ortho).map(([k, v]) => `${k}: ${fmt(v as number)}`).join(', ')} }` : ''} }`);
 		}
 		lines.push(props.length ? `const ${v} = new SceneNode({\n${props.map((p) => `\t${p},`).join('\n')}\n});` : `const ${v} = new SceneNode();`);
 		lines.push(`${n.parent === null ? 'scene' : (vars.get(n.parent) ?? 'scene')}.add(${v});`);

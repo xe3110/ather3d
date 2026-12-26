@@ -2,12 +2,12 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type NodeAttachment, type ResourceHandle, type TextureData } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData } from '../../src/core/index.ts';
 import { WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
-import { useMeshDeformation } from '../../src/animation/index.ts';
+import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
-import { Renderer, createBoxGeometry, createSphereGeometry, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
+import { Renderer, bakeReflectionProbes, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
 import {
 	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useExtraMaps,
 	createCustomMaterial, createLambertMaterial, createMatcapMaterial, createPhongMaterial, createPhysicalMaterial, createStandardPBRMaterial, createToonMaterial, createUnlitMaterial,
@@ -263,6 +263,10 @@ interface SceneOptions {
 	readonly meshDeformation?: 'gpu' | 'cpu';
 	/** Look up from (0, -14, 0) instead of down from (0, 14, 0); screen x still follows world x, screen y now follows -z. */
 	readonly fromBelow?: boolean;
+	/** An orthographic camera instead of the 60° perspective one, looking the same way. */
+	readonly ortho?: OrthographicView;
+	/** Called after the scene is built, before the first frame (to bake reflection probes). */
+	readonly bake?: (scene: SceneGraph, renderer: Renderer) => Promise<void>;
 	/** Called after the first frame with a function that renders one more frame. */
 	readonly more?: (frame: () => FrameStats, sync: () => Promise<void>, backend: GraphicsBackend) => Promise<void>;
 }
@@ -315,10 +319,11 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 		name: 'Camera',
 		position: [0, opts.fromBelow ? -14 : 14, 0],
 		quaternion: quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], opts.fromBelow ? Math.PI / 2 : -Math.PI / 2),
-		attachment: { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: true },
+		attachment: { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: true, ...(opts.ortho ? { ortho: opts.ortho } : {}) },
 	});
 	scene.add(cam);
 	if (device) device.pushErrorScope('validation');
+	await opts.bake?.(scene, renderer);
 	lastStats = renderer.render(scene, cam, 1);
 	if (opts.more) {
 		const gl = kind === 'webgl2' ? (backend as unknown as { _gl: WebGL2RenderingContext })._gl : null;
@@ -770,6 +775,261 @@ async function lightChecks(kind: Backend): Promise<void> {
 		add('Hemi', { kind: 'hemisphere-light', skyColor: [0, 0, 0], groundColor: [1, 1, 1], intensity: 1 });
 	});
 	expect('hemisphere: an up-facing floor takes the sky color', sky > 120 && at(0, 0) < 10, { sky, ground: at(0, 0) });
+
+	// Light probes from a 2:1 environment that is one color above the horizon and another below.
+	const halves = (up: Vec3, down: Vec3): TextureData => ({
+		width: 32,
+		height: 16,
+		format: 'rgba16float',
+		data: new Float32Array(32 * 16 * 4).map((_, i) => (i % 4 === 3 ? 1 : ((i >> 2) < 256 ? up : down)[i % 4]!)),
+	});
+	const probeSH = { redSky: lightProbeFromEnvironment(halves([1, 0, 0], [0, 0, 1])), blueSky: lightProbeFromEnvironment(halves([0, 0, 1], [1, 0, 0])), gray: lightProbeFromEnvironment(halves([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])) };
+	const probeRGB: Record<string, [number, number, number]> = {};
+	for (const [name, sh] of Object.entries(probeSH)) {
+		for (const [model, m] of [['lambert', lambertMaterial({ baseColor: [1, 1, 1, 1] })], ['pbr', pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0, roughness: 1 })]] as const) {
+			await render(`light probe ${name} ${model}`, (s, add, mat, box) => {
+				floor(s, mat, box, m);
+				add('Probe', { kind: 'light-probe', sh, intensity: 1 });
+			});
+			probeRGB[`${name}/${model}`] = rgbAt(0, 0);
+		}
+	}
+	await render('ambient gray', (s, add, mat, box) => {
+		floor(s, mat, box);
+		add('Fill', { kind: 'ambient-light', color: [1, 1, 1], intensity: 0.5 });
+	});
+	const ambientGray = rgbAt(0, 0);
+	for (const model of ['lambert', 'pbr']) {
+		const [r, , b] = probeRGB[`redSky/${model}`]!, [r2, , b2] = probeRGB[`blueSky/${model}`]!;
+		expect(`light probe (${model}): an up-facing floor takes the sky's color, not the ground's`, r > 120 && b < 10 && b2 > 120 && r2 < 10, probeRGB);
+	}
+	// Local probes: two tiles, each under its own probe, with a white scene-wide probe that a third, distant tile keeps.
+	const evenSH = (c: Vec3): Float32Array => Float32Array.from({ length: 27 }, (_, i) => (i < 3 ? c[i]! * 2 * Math.sqrt(Math.PI) : 0));
+	for (const [name, m] of [['lambert', lambertMaterial({ baseColor: [1, 1, 1, 1] })], ['pbr', pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0, roughness: 1 })]] as const) {
+		await render(`local light probes ${name}`, (s, add, mat, box) => {
+			const material = mat(m);
+			for (const x of [-5, 0, 5]) s.add(new SceneNode({ name: `Tile${x}`, scale: [4, 0.2, 4], position: [x, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material, castShadow: false, receiveShadow: false } }));
+			add('Sky', { kind: 'light-probe', sh: evenSH([0.5, 0.5, 0.5]), intensity: 1 });
+			s.add(new SceneNode({ name: 'RedProbe', position: [-5, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([1, 0, 0]), intensity: 1, radius: 3 } }));
+			s.add(new SceneNode({ name: 'BlueProbe', position: [5, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([0, 0, 1]), intensity: 1, radius: 3 } }));
+		});
+		const left = rgbAt(-5, 0), right = rgbAt(5, 0), middle = rgbAt(0, 0);
+		expect(`local light probes (${name}): each tile takes its own probe in place of the scene-wide one, and a tile outside both keeps it`, left[0] > 200 && left[1] < 10 && left[2] < 10 && right[2] > 200 && right[0] < 10 && right[1] < 10 && Math.abs(middle[0] - ambientGray[0]) <= 2 && Math.abs(middle[2] - ambientGray[2]) <= 2, { left, right, middle, ambientGray });
+	}
+	// One long mesh across both probes' areas: blended per pixel, its ends take the probes and its middle the scene-wide one.
+	for (const [name, m] of [['lambert', lambertMaterial({ baseColor: [1, 1, 1, 1] })], ['pbr', pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0, roughness: 1 })]] as const) {
+		await render(`local light probes on one mesh ${name}`, (s, add, mat, box) => {
+			s.add(new SceneNode({ name: 'Strip', scale: [14, 0.2, 4], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: false, receiveShadow: false } }));
+			add('Sky', { kind: 'light-probe', sh: evenSH([0.5, 0.5, 0.5]), intensity: 1 });
+			s.add(new SceneNode({ name: 'RedProbe', position: [-5, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([1, 0, 0]), intensity: 1, radius: 3 } }));
+			s.add(new SceneNode({ name: 'BlueProbe', position: [5, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([0, 0, 1]), intensity: 1, radius: 3 } }));
+		});
+		const left = rgbAt(-5, 0), fade = rgbAt(-2.6, 0), middle = rgbAt(0, 0), right = rgbAt(5, 0);
+		expect(
+			`local light probes (${name}): one mesh is lit per pixel, red and blue at its ends, the scene-wide gray between, fading from one to the other`,
+			left[0] > 200 && left[2] < 10 && right[2] > 200 && right[0] < 10 && Math.abs(middle[1] - ambientGray[1]) <= 2 && fade[0] > middle[0] + 5 && fade[0] < left[0] - 5 && fade[2] < middle[2] - 5,
+			{ left, fade, middle, right, ambientGray },
+		);
+	}
+	// Six probes along one mesh (past the old limit of 4 a draw): each spot under one takes its color.
+	await render('local light probes, six on one mesh', (s, add, mat, box) => {
+		s.add(new SceneNode({ name: 'Strip', scale: [14, 0.2, 4], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(lambertMaterial({ baseColor: [1, 1, 1, 1] })), castShadow: false, receiveShadow: false } }));
+		add('Sky', { kind: 'light-probe', sh: evenSH([0.5, 0.5, 0.5]), intensity: 1 });
+		[-5, -3, -1, 1, 3, 5].forEach((x, i) => s.add(new SceneNode({ name: `Probe${x}`, position: [x, 0.2, 0], attachment: { kind: 'light-probe', sh: evenSH([0, 1, 2].map((c) => (c === i % 3 ? 1 : 0)) as Vec3), intensity: 1, radius: 1.6 } })));
+	});
+	const six = [-5, -3, -1, 1, 3, 5].map((x) => rgbAt(x, 0));
+	expect('local light probes: a mesh that six probes reach blends all six (no limit of 4)', six.every((p, i) => p.every((c, k) => (k === i % 3 ? c > 200 : c < 10))), { six });
+	// Two probes at one spot: per pixel their weights are normalized to an average, not added.
+	await render('local light probes overlap', (s, _add, mat, box) => {
+		floor(s, mat, box);
+		s.add(new SceneNode({ name: 'RedProbe', position: [0, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([1, 0, 0]), intensity: 1, radius: 6 } }));
+		s.add(new SceneNode({ name: 'GreenProbe', position: [0, 1, 0], attachment: { kind: 'light-probe', sh: evenSH([0, 1, 0]), intensity: 1, radius: 6 } }));
+	});
+	const both = rgbAt(0, 0);
+	expect('local light probes: overlapping probes average per pixel instead of adding up', Math.abs(both[0] - both[1]) <= 2 && Math.abs(both[0] - ambientGray[0]) <= 2 && both[2] < 10, { both, half: ambientGray });
+	// Reflection probes: tiles on a room's ceiling are captured, then hidden, so a mirror floor shows them only
+	// through the probe: red over x < -1.1, blue over x > 1.1, green over 1.5 < z < 5.5 near x = 0.
+	const room = (roughness: number, env?: boolean) => async (s: SceneGraph, mat: MatFn, box: Box, pmrem?: PmremFn): Promise<void> => {
+		s.add(new SceneNode({ name: 'Floor', scale: [30, 0.2, 30], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'Room', position: [0, 2, 0], attachment: { kind: 'reflection-probe', size: [12, 8, 12], blend: 1 } }));
+		if (env) s.environment = pmrem!('Green', halves([0, 1, 0], [0, 1, 0]), { size: 64 });
+	};
+	const tiles = (s: SceneGraph, mat: MatFn, box: Box): SceneNode[] =>
+		([[[-3.3, 0], [4.4, 11], [1, 0, 0]], [[3.3, 0], [4.4, 11], [0, 0, 1]], [[0, 3.5], [1.8, 4], [0, 1, 0]]] as const).map(([[x, z], [w, d], c]) => {
+			const n = new SceneNode({ name: `Tile${x},${z}`, position: [x, 5.8, z], scale: [w, 0.1, d], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [...c, 1] })), castShadow: false, receiveShadow: false } });
+			s.add(n);
+			return n;
+		}).concat((() => {
+			// A one-sided shell around the probe: from inside, a capture that winds its faces right culls it.
+			const shell = new SceneNode({ name: 'Shell', position: [0, 2, 0], scale: [11.5, 7.5, 11.5], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 1, 0, 1] })), castShadow: false, receiveShadow: false } });
+			s.add(shell);
+			return [shell];
+		})());
+	const reflection: Record<string, Record<string, [number, number, number]>> = {};
+	for (const [name, roughness, env] of [['mirror', 0, false], ['rough', 0.7, false], ['sky', 0, true], ['mirror8', 0, false]] as const) {
+		let hidden: SceneNode[] = [];
+		await render(`reflection probe ${name}`, (s, _add, mat, box, _u, _t, pmrem) => {
+			void room(roughness, env)(s, mat, box, pmrem);
+			hidden = tiles(s, mat, box);
+		}, undefined, { bake: async (s, r) => {
+			await bakeReflectionProbes(s, r, name === 'mirror8' ? { format: 'rgba8unorm' } : {});
+			for (const t of hidden) t.visible = false;
+		} });
+		reflection[name] = { left: rgbAt(-3, 0), right: rgbAt(3, 0), edge: rgbAt(-0.95, 0), gap: rgbAt(0, 0), back: rgbAt(0, 3), outside: rgbAt(7.6, 0) };
+	}
+	const { mirror, rough, sky: open, mirror8 } = reflection as Record<string, Record<string, [number, number, number]>>;
+	expect(
+		'reflection probe: 8-bit captures (without float render targets) reflect as the float ones do',
+		(['left', 'right', 'back', 'gap', 'edge'] as const).every((k) => mirror8![k]!.every((c, i) => Math.abs(c - mirror![k]![i]!) < 16)),
+		{ mirror8, mirror },
+	);
+	expect(
+		'reflection probe: a mirror floor reflects the captured ceiling, the right way round on both axes',
+		mirror!.left![0] > 150 && mirror!.left![2] < 20 && mirror!.right![2] > 150 && mirror!.right![0] < 20 && mirror!.back![1] > 150 && mirror!.back![0] < 40 && mirror!.gap!.every((c) => c < 40),
+		mirror,
+	);
+	expect('reflection probe: box projection puts the reflection where the ceiling is, not as if it were infinitely far', mirror!.edge![0] > 150, { edge: mirror!.edge });
+	expect('reflection probe: past its box and blend distance, a probe reflects nothing', mirror!.outside!.every((c) => c < 10), { outside: mirror!.outside });
+	expect('reflection probe: a rough floor blurs the reflection (the gap between the tiles takes their color)', rough!.gap![0] > 20 && rough!.gap![2] > 20 && rough!.left![0] < mirror!.left![0] && rough!.left![0] > rough!.left![2] + 60 && rough!.right![2] > rough!.right![0] + 60, rough);
+	expect('reflection probe: where the capture saw nothing, the floor reflects scene.environment', open!.gap![1] > 150 && open!.gap![0] < 40 && open!.left![0] > 150 && open!.left![1] < 60, open);
+	// Two probes under one red ceiling, the east one at intensity 0: alone, each gives full red or black; where both
+	// boxes reach, their weights are normalized, so the floor there takes half the red, not all of it.
+	let ceiling: SceneNode | undefined;
+	await render('reflection probes overlap', (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'Floor', scale: [30, 0.2, 30], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0 })), castShadow: false, receiveShadow: false } }));
+		ceiling = new SceneNode({ name: 'Ceiling', position: [0, 5.8, 0], scale: [16, 0.1, 12], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1] })), castShadow: false, receiveShadow: false } });
+		s.add(ceiling);
+		s.add(new SceneNode({ name: 'West', position: [-4, 2, 0], attachment: { kind: 'reflection-probe', size: [8, 8, 12], blend: 4 } }));
+		s.add(new SceneNode({ name: 'East', position: [4, 2, 0], attachment: { kind: 'reflection-probe', size: [8, 8, 12], blend: 4, intensity: 0 } }));
+	}, undefined, { bake: async (s, r) => {
+		await bakeReflectionProbes(s, r);
+		ceiling!.visible = false;
+	} });
+	// Floor points whose reflections stay inside their probes' boxes.
+	const west = rgbAt(-4, 0), east = rgbAt(4, 0), mid = rgbAt(0, 0);
+	expect('reflection probes: each reflects in its own box (with its intensity), and where they overlap their weights are normalized', west[0] > 200 && east[0] < 20 && mid[0] > 150 && mid[0] < west[0] - 12, { west, mid, east });
+	// Two rooms, a red ceiling over the west one and a blue one over the east: each probe's capture in its own cell,
+	// side by side in one layer, or one to a layer where the GPU's textures are too small for two.
+	for (const layered of [false, true]) {
+		let hidden: SceneNode[] = [];
+		await render(`reflection probes ${layered ? 'in two layers' : 'in one layer'}`, (s, _add, mat, box) => {
+			s.add(new SceneNode({ name: 'Floor', scale: [30, 0.2, 30], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0 })), castShadow: false, receiveShadow: false } }));
+			hidden = ([[-6, [1, 0, 0]], [6, [0, 0, 1]]] as const).map(([x, c]) => new SceneNode({ name: `Ceiling${x}`, position: [x, 5.8, 0], scale: [7.8, 0.1, 8], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [...c, 1] })), castShadow: false, receiveShadow: false } }));
+			for (const n of hidden) s.add(n);
+			for (const x of [-6, 6]) s.add(new SceneNode({ name: `Room${x}`, position: [x, 2, 0], attachment: { kind: 'reflection-probe', size: [8, 8, 8], blend: 0.5 } }));
+		}, undefined, { bake: async (s, r) => {
+			if (layered) (r.backend as { maxTextureSize: number }).maxTextureSize = 3 * (128 + 2) + 1;
+			await bakeReflectionProbes(s, r);
+			for (const t of hidden) t.visible = false;
+		} });
+		const west = rgbAt(-6, 0), east = rgbAt(6, 0);
+		expect(`reflection probes: each reads its own capture ${layered ? 'from its own layer' : 'from its cell of a shared layer'}`, west[0] > 150 && west[2] < 30 && east[2] > 150 && east[0] < 30, { west, east });
+	}
+	// A probe box 6 × 8 × 4, scaled by 2 along its X and turned 90° about Y: in the world 4 wide (X) and 12 deep (Z).
+	{
+		let hidden: SceneNode[] = [];
+		await render('reflection probe turned', (s, _add, mat, box) => {
+			s.add(new SceneNode({ name: 'Floor', scale: [30, 0.2, 30], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0 })), castShadow: false, receiveShadow: false } }));
+			s.add(new SceneNode({ name: 'Room', position: [0, 2, 0], scale: [2, 1, 1], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], Math.PI / 2), attachment: { kind: 'reflection-probe', size: [6, 8, 4], blend: 0.5 } }));
+			hidden = tiles(s, mat, box);
+		}, undefined, { bake: async (s, r) => {
+			await bakeReflectionProbes(s, r);
+			for (const t of hidden) t.visible = false;
+		} });
+		const left = rgbAt(-3, 0), back = rgbAt(0, 3);
+		expect('reflection probe: the box turns and scales with its node', left.every((c) => c < 10) && back[1] > 150 && back[0] < 40, { left, back });
+	}
+	// Interreflection: a mirror ceiling over a mirror floor, a red tile on the floor's west half. Each capture sees the
+	// last one: the first only the tile; the second also the ceiling reflecting it, which the floor then shows.
+	const mirrors: Record<string, [number, number, number][]> = {};
+	for (const [name, bounces, update] of [['one bounce', 1, false], ['two bounces', 2, false], ['updated', 1, true]] as const) {
+		let hidden: SceneNode[] = [];
+		await render(`reflection probes, ${name}`, (s, _add, mat, box) => {
+			const glass = mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0 }));
+			s.add(new SceneNode({ name: 'Floor', scale: [44, 0.2, 44], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: glass, castShadow: false, receiveShadow: false } }));
+			hidden = [
+				new SceneNode({ name: 'Ceiling', scale: [44, 0.1, 44], position: [0, 5.85, 0], attachment: { kind: 'mesh', geometry: box, material: glass, castShadow: false, receiveShadow: false } }),
+				new SceneNode({ name: 'Tile', scale: [16.5, 0.1, 8], position: [-9.75, 0.05, 0], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1] })), castShadow: false, receiveShadow: false } }),
+			];
+			for (const n of hidden) s.add(n);
+			s.add(new SceneNode({ name: 'Room', position: [0, 2.9, 0], attachment: { kind: 'reflection-probe', size: [40, 6, 40], blend: 1 } }));
+		}, undefined, { bake: async (s, r) => {
+			await bakeReflectionProbes(s, r, { bounces });
+			if (update) updateReflectionProbes(s);
+			for (const t of hidden) t.visible = false;
+		} });
+		mirrors[name] = [rgbAt(-3, 0), rgbAt(3, 0)];
+	}
+	expect(
+		'reflection probes: with a second bounce, captures see reflections (here a mirror ceiling reflecting the floor), as after an update',
+		mirrors['one bounce']![0]!.every((c) => c < 30) && mirrors['two bounces']![0]![0] > 120 && mirrors['two bounces']![1]!.every((c) => c < 30) && mirrors['updated']![0]![0] > 120,
+		mirrors,
+	);
+	// A live probe is captured again after each frame: the hidden tiles leave its reflection by the next one.
+	{
+		let hidden: SceneNode[] = [];
+		let probe: SceneNode | undefined;
+		await render('reflection probe live', (s, _add, mat, box, _u, _t, pmrem) => {
+			void room(0)(s, mat, box, pmrem);
+			probe = [...s.root.children].find((n) => n.name === 'Room')!;
+			probe.attachment = { kind: 'reflection-probe', size: [12, 8, 12], blend: 1, live: true };
+			hidden = tiles(s, mat, box);
+		}, undefined, { bake: async (s, r) => {
+			await bakeReflectionProbes(s, r, { size: 32 });
+			for (const t of hidden) t.visible = false;
+		}, more: async (frame, sync) => {
+			await sync();
+			await new Promise((r) => setTimeout(r, 0));
+			// Not live for the last frame, so no capture follows it before the pixels are read.
+			probe!.attachment = { kind: 'reflection-probe', size: [12, 8, 12], blend: 1 };
+			frame();
+		} });
+		const left = rgbAt(-3, 0);
+		expect('reflection probe: a live probe follows the scene, a frame behind', left.every((c) => c < 20), { left, baked: mirror!.left });
+	}
+	// A probe added after the bake (here, a bake with no probes) is captured by itself after its first frame.
+	{
+		let hidden: SceneNode[] = [];
+		let scene0: SceneGraph | undefined;
+		await render('reflection probe added after the bake', (s, _add, mat, box) => {
+			scene0 = s;
+			s.add(new SceneNode({ name: 'Floor', scale: [30, 0.2, 30], position: [0, -0.1, 0], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0 })), castShadow: false, receiveShadow: false } }));
+			hidden = tiles(s, mat, box);
+		}, undefined, { bake: async (s, r) => void (await bakeReflectionProbes(s, r)), more: async (frame) => {
+			scene0!.add(new SceneNode({ name: 'Room', position: [0, 2, 0], attachment: { kind: 'reflection-probe', size: [12, 8, 12], blend: 1 } }));
+			frame();
+			await new Promise((r) => setTimeout(r, 0));
+			for (const t of hidden) t.visible = false;
+			frame();
+		} });
+		const left = rgbAt(-3, 0), right = rgbAt(3, 0);
+		expect('reflection probe: one added after the bake is captured by itself', left[0] > 150 && left[2] < 20 && right[2] > 150 && right[0] < 20, { left, right });
+	}
+	if (kind === 'webgl2') {
+		// After a lost context, the captures are empty until the next frame captures them again, by itself.
+		await render('reflection probe after a lost context', (s, _add, mat, box, upload) => {
+			void room(0)(s, mat, box);
+			// A down-facing tile: the probe sees it; the camera above culls it.
+			const q = [-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5];
+			const down = upload('Down', { positions: new Float32Array(q), normals: new Float32Array([0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0]), uvs: new Float32Array(8), indices: new Uint16Array([0, 1, 2, 0, 2, 3]), bounds: { min: [-0.5, 0, -0.5], max: [0.5, 0, 0.5] } });
+			s.add(new SceneNode({ name: 'RedTile', position: [-3.3, 5.8, 0], scale: [4.4, 1, 11], attachment: { kind: 'mesh', geometry: down, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1] })), castShadow: false, receiveShadow: false } }));
+		}, undefined, { bake: (s, r) => bakeReflectionProbes(s, r).then(() => undefined), more: async (frame, _sync, backend) => {
+			const gl = (backend as unknown as { _gl: WebGL2RenderingContext })._gl;
+			const ext = gl.getExtension('WEBGL_lose_context')!;
+			const recovered = backend.recoveryCount + 1;
+			ext.loseContext();
+			await new Promise((r) => setTimeout(r, 50));
+			ext.restoreContext();
+			for (let i = 0; i < 200 && backend.recoveryCount < recovered; i++) await new Promise((r) => setTimeout(r, 10));
+			frame();
+			await new Promise((r) => setTimeout(r, 0));
+			frame();
+		} });
+		const left = rgbAt(-3, 0);
+		expect('reflection probe: captured again by itself after a lost WebGL context', left[0] > 150 && left[2] < 20, { left });
+	}
+	const gray = probeRGB['gray/lambert']!;
+	expect('light probe: an even probe lights like ambient light of its color', gray.every((c, i) => Math.abs(c - ambientGray[i]!) <= 2 && c > 60), { gray, ambientGray });
 
 	// Normal map: light from +X at a grazing angle; left tile's normal tilts toward +X (bright), right tilts toward -X (dark).
 	const solidTex = (rgba: [number, number, number, number], format: TextureData['format']): TextureData => ({
@@ -1225,6 +1485,22 @@ async function lightChecks(kind: Backend): Promise<void> {
 	}
 	const gap = Math.max(...(Object.keys(pg) as (keyof typeof pg)[]).flatMap((k) => pg[k].map((v, i) => Math.abs(v - pc[k][i]!))));
 	expect('PMREM: the GPU and CPU blurs agree', gap <= 10, { maxChannelGap: gap, gpu: pg, cpu: pc });
+	if (kind === 'webgl2') {
+		// A lost context empties the GPU-made cube: the renderer filters it again by itself before the next frame.
+		await render('PMREM on the GPU after a lost context', pmremScene(false), undefined, { more: async (frame, _sync, backend) => {
+			const gl = (backend as unknown as { _gl: WebGL2RenderingContext })._gl;
+			const ext = gl.getExtension('WEBGL_lose_context')!;
+			const recovered = backend.recoveryCount + 1;
+			ext.loseContext();
+			await new Promise((r) => setTimeout(r, 50));
+			ext.restoreContext();
+			for (let i = 0; i < 200 && backend.recoveryCount < recovered; i++) await new Promise((r) => setTimeout(r, 10));
+			frame();
+		} });
+		const pl = pmremProbes();
+		const lostGap = Math.max(...(Object.keys(pg) as (keyof typeof pg)[]).flatMap((k) => pg[k].map((v, i) => Math.abs(v - pl[k][i]!))));
+		expect('PMREM: a GPU-made cube is filtered again after a lost WebGL context', lostGap <= 2, { maxChannelGap: lostGap, before: pg, after: pl });
+	}
 
 	// Every face of the GPU-made cube: a mirror sphere seen from above reflects nearly every direction (its rim
 	// the lower hemisphere), under a sky whose color is its own direction (0.1 + 0.8 × (dir + 1) / 2). A face the
@@ -1250,6 +1526,23 @@ async function lightChecks(kind: Backend): Promise<void> {
 	// From above the ball shows the upper sky and the horizon; from below, the lower sky (the -Y face).
 	await render('PMREM mirror ball on the GPU', dirSphere(false));
 	const bg = ballSamples();
+	{
+		// Orthographic: 8 wide; a box at the floor and one 10 higher, near the camera, show at the same size, and a
+		// glossy floor lit from straight above shines the same everywhere (one view direction, not a point of view).
+		const o = (x: number, y: number) => p(0.5 + x / 8, 0.5 + y / 8);
+		await render('orthographic camera', (s, add, mat, box) => {
+			floor(s, mat, box, phongMaterial({ baseColor: [0.1, 0.1, 0.1, 1], specularColor: [0.35, 0.35, 0.35], shininess: 60 }));
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: false, direction: [0, -1, 0] } as NodeAttachment, [0, 10, 0]);
+			s.add(new SceneNode({ name: 'Low', position: [-2, 0.5, 0], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 0, 1, 1] })), castShadow: false, receiveShadow: false } }));
+			s.add(new SceneNode({ name: 'High', position: [2, 10, 0], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 0, 1, 1] })), castShadow: false, receiveShadow: false } }));
+		}, undefined, { ortho: { halfHeight: 4 } });
+		const blue = (x: number, y: number) => { const [r, g, b] = p.rgb(0.5 + x / 8, 0.5 + y / 8); return b > 200 && r < 40 && g < 40; };
+		const edges = [blue(-2.4, 0), blue(-1.6, 0), blue(-2.6, 0), blue(1.6, 0), blue(2.4, 0), blue(2.6, 0), blue(1.4, 0)];
+		const shine = [o(-3.5, -3.5), o(3.5, 3.5), o(0, -3), o(-3.5, 3.5)];
+		expect('orthographic camera: no shrinking with distance', edges.join() === 'true,true,false,true,true,false,false', { edges });
+		expect('orthographic camera: one view direction for highlights', Math.max(...shine) - Math.min(...shine) <= 3 && Math.min(...shine) > 60, { shine });
+	}
+
 	await render('PMREM mirror ball on the GPU, from below', dirSphere(false), undefined, { fromBelow: true });
 	bg.push(...ballSamples());
 	await render('PMREM mirror ball on the CPU', dirSphere(true));
@@ -1592,6 +1885,30 @@ async function lightChecks(kind: Backend): Promise<void> {
 	const aniso = { maxAnisotropy: maxAniso, aniso16: at(-4, 0.1), trilinear: at(4, 0.1) };
 	expect('anisotropic filtering keeps a texture sharp at a glancing angle', maxAniso >= 2 && aniso.aniso16 > 150 && aniso.trilinear < 60, aniso);
 
+	// Vertex colors (unlit white shows as `none[0]`, a half as `none[1]`): green vertices; red ones morphed halfway to blue (a color-only morph target, on the CPU); a
+	// material with vertexColors on a mesh with no colors (white, so just its base color); a lit (Lambert) box.
+	await render('vertex colors and color morphs', (s, add, mat, _box, upload) => {
+		const g = createBoxGeometry(1);
+		const n = g.positions.length / 3;
+		const rgba = (r: number, gr: number, b: number, a: number) => new Float32Array(n * 4).map((_, i) => [r, gr, b, a][i % 4]!);
+		const mesh = (name: string, x: number, geometry: ResourceHandle<GeometryData>, m: MaterialData, more: object = {}) =>
+			s.add(new SceneNode({ name, position: [x, 0, 0], scale: [2.6, 0.2, 2.6], attachment: { kind: 'mesh', geometry, material: mat(m), castShadow: false, receiveShadow: false, ...more } as NodeAttachment }));
+		mesh('Green', -5, upload('VcGreen', { ...g, colors: rgba(0, 1, 0, 1) }), { ...unlitMaterial({ baseColor: [1, 1, 1, 1] }), vertexColors: true });
+		mesh('Morphed', -1.7, upload('VcMorph', { ...g, colors: rgba(1, 0, 0, 1), morphTargets: [{ colors: rgba(-1, 0, 1, 0) }] }), { ...unlitMaterial({ baseColor: [1, 1, 1, 1] }), vertexColors: true }, { morphWeights: new Float32Array([0.5]) });
+		mesh('NoColors', 1.7, upload('VcNone', g), { ...unlitMaterial({ baseColor: [1, 0.5, 0, 1] }), vertexColors: true });
+		mesh('LitGreen', 5, upload('VcLit', { ...g, colors: rgba(0, 1, 0, 1) }), { ...lambertMaterial({ baseColor: [1, 1, 1, 1] }), vertexColors: true });
+		add('VcBulb', { kind: 'point-light', color: [1, 1, 1], intensity: 40, range: 12 }, [5, 1.5, 0]);
+	});
+	const vc = { green: rgbAt(-5, 0), morphed: rgbAt(-1.7, 0), none: rgbAt(1.7, 0), lit: rgbAt(5, 0) };
+	expect(
+		'vertex colors multiply the base color; color morph targets blend them; no colors read as white',
+		vc.none[0] > 200 && vc.none[1] > 0.6 * vc.none[0] && vc.none[1] < 0.95 * vc.none[0] && vc.none[2] < 10 &&
+			Math.abs(vc.green[1] - vc.none[0]) < 4 && vc.green[0] < 10 && vc.green[2] < 10 &&
+			Math.abs(vc.morphed[0] - vc.none[1]) < 4 && Math.abs(vc.morphed[2] - vc.none[1]) < 4 && vc.morphed[1] < 10 &&
+			vc.lit[1] > 20 && vc.lit[0] < 0.2 * vc.lit[1] && vc.lit[2] < 0.2 * vc.lit[1],
+		vc,
+	);
+
 	// scene.background. A color is the clear color, gamma-encoded like the shaders' output: linear 0.5 → 186.
 	await render('background color', (s, _add, mat, box) => {
 		s.background = [0, 0.5, 0];
@@ -1810,11 +2127,33 @@ async function lightChecks(kind: Backend): Promise<void> {
 	}
 	// A device with none is fine (the loader then asks the transcoder for RGBA), so this is only recorded.
 	expect('compressed formats tested on this device', true, { tested, available: [...deviceFormats] });
+
+	// depthTest: false draws through the white slab above it; a plain mesh there stays hidden. A skeleton helper's
+	// bones (on top by default) show through it too, in their color.
+	await render('depth-test overlay', (s, _add, mat, box) => {
+		const slab = (name: string, position: Vec3, scale: Vec3, m: MaterialData): void => void s.add(new SceneNode({ name, position, scale, attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: false, receiveShadow: false } }));
+		slab('Cover', [0, 3, 0], [14, 0.2, 14], unlitMaterial({ baseColor: [1, 1, 1, 1] }));
+		slab('Overlay', [-3, 0, -3], [2, 0.2, 2], unlitMaterial({ baseColor: [1, 0, 0, 1], depthTest: false }));
+		slab('Hidden', [3, 0, -3], [2, 0.2, 2], unlitMaterial({ baseColor: [0, 1, 0, 1] }));
+	}, undefined, {
+		bake: async (s, renderer) => {
+			const j0 = new SceneNode({ name: 'j0', position: [-3, 0, 3] });
+			j0.add(new SceneNode({ name: 'j1', position: [6, 0, 0] }));
+			s.add(j0);
+			createSkeletonHelper(s, renderer, { joints: [j0, j0.children[0]!] });
+		},
+	});
+	{
+		const [r, g, b] = rgbAt(-3, -3), [hr, hg, hb] = rgbAt(3, -3), [wr, , wb] = rgbAt(0, 0), [br, bg, bb] = rgbAt(-1.2, 3);
+		expect('depthTest: false draws over a nearer mesh', r > 200 && g < 40 && b < 40, { overlay: [r, g, b] });
+		expect('a plain mesh behind it stays hidden', hr > 200 && hg > 200 && hb > 200, { hidden: [hr, hg, hb], cover: [wr, wb] });
+		expect('skeleton helper bones draw on top in their color', br < wr - 30 && bg < bb && bb >= wb - 5, { bone: [br, bg, bb], cover: [wr, wb] });
+	}
 }
 
 async function main(): Promise<void> {
 	useVSMShadows();
-	useExtraMaps();
+	await useExtraMaps();
 	try {
 		const adapter = await navigator.gpu?.requestAdapter();
 		if (!adapter) throw new Error('no WebGPU adapter (is WebGPU enabled in this browser?)');

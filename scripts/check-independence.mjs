@@ -37,7 +37,8 @@ for (const dir of ['src', 'examples', 'tests', 'packages']) {
 // Built artifacts must not contain Three.js code (its bundles always carry REVISION / THREE.* markers).
 const dist = path.join(root, 'dist');
 if (existsSync(dist)) {
-	for (const file of ['minimal-pbr-cube.min.js', 'ather3d.test.mjs', 'companions.test.mjs', 'agent-codemode-grid.mjs']) {
+	const cubeChunks = existsSync(path.join(dist, 'cube')) ? readdirSync(path.join(dist, 'cube')).filter((f) => f.endsWith('.js')).map((f) => `cube/${f}`) : [];
+	for (const file of [...cubeChunks, 'ather3d.test.mjs', 'companions.test.mjs', 'agent-codemode-grid.mjs']) {
 		const p = path.join(dist, file);
 		if (existsSync(p) && /\bTHREE\.|__THREE__|REVISION\s*=\s*['"]\d+/.test(readFileSync(p, 'utf8'))) errors.push(`dist/${file} contains bundled Three.js code`);
 	}

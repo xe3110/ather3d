@@ -143,12 +143,23 @@ test('bridge + codemode: every light kind round-trips, validates, and exports as
 	assert.deepEqual(bulb, { kind: 'point-light', color: [1, 0.8, 0.6], intensity: 20, range: 15 });
 	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'spot-light', penumbra: 2 } } }]), /penumbra must be in \[0, 1\]/);
 	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'point-light', intensity: -1 } } }]), /intensity must be a finite number ≥ 0/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'light-probe', sh: [1, 2, 3] } } }]), /sh must be an array of 27 finite numbers/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe' } } }]), /reflection-probe\.size is required/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe', size: [4, 0, 4] } } }]), /size must be positive/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe', size: [4, 4, 4], live: 1 as unknown as boolean } } }]), /live must be a boolean/);
 
 	const run = await executeCodeMode({
 		endpoint,
 		typecheck: true,
 		code: `const spot = scene.create({ name: 'Spot', position: [0, 6, 0], light: { kind: 'spot', intensity: 40, castShadow: true, angle: 0.5, penumbra: 0.3, target: [0, 0, 0] } });
 scene.create({ name: 'Sky', light: { kind: 'hemisphere', color: [0.6, 0.7, 1], groundColor: [0.3, 0.2, 0.1], intensity: 0.4 } });
+const probe = scene.create({ name: 'Probe', light: { kind: 'probe', color: [0.25, 0.5, 1], intensity: 0.5 } });
+const room = scene.create({ name: 'Room', position: [3, 1, 0], light: { kind: 'probe', color: [1, 0.5, 0], radius: 4 } });
+if (scene.get(room.id)!.light!.radius !== 4) throw new Error('probe radius ' + scene.get(room.id)!.light!.radius);
+const hall = scene.create({ name: 'Hall', position: [0, 2, 0], light: { kind: 'reflection', size: [10, 4, 6], blend: 0.5, live: true } });
+scene.update(hall, { light: { intensity: 2 } });
+if (scene.get(hall.id)!.light!.size!.join() !== '10,4,6' || scene.get(hall.id)!.light!.blend !== 0.5 || scene.get(hall.id)!.light!.live !== true) throw new Error('reflection probe ' + JSON.stringify(scene.get(hall.id)!.light));
+if (scene.get(probe.id)!.light!.color.join() !== '0.25,0.5,1') throw new Error('probe color ' + scene.get(probe.id)!.light!.color);
 scene.update(spot, { light: { intensity: 50 } });
 return scene.get(spot.id)!.light;`,
 	});
@@ -156,10 +167,20 @@ return scene.get(spot.id)!.light;`,
 	assert.deepEqual(run.result, { kind: 'spot', color: [1, 1, 1], intensity: 50, castShadow: true, target: [0, 0, 0], angle: 0.5, penumbra: 0.3 }, 'update keeps the other spot fields');
 	const sky = [...scene.root.children].find((n) => n.name === 'Sky')!.attachment;
 	assert.deepEqual(sky, { kind: 'hemisphere-light', skyColor: [0.6, 0.7, 1], groundColor: [0.3, 0.2, 0.1], intensity: 0.4 });
+	const probe = [...scene.root.children].find((n) => n.name === 'Probe')!.attachment;
+	assert.ok(probe?.kind === 'light-probe' && probe.intensity === 0.5);
+	const k = 2 * Math.sqrt(Math.PI);
+	assert.deepEqual(Array.from(probe.sh), [0.25 * k, 0.5 * k, k, ...new Array(24).fill(0)], 'a probe given a color lights evenly in it');
+	const room = [...scene.root.children].find((n) => n.name === 'Room')!.attachment;
+	assert.ok(room?.kind === 'light-probe' && room.radius === 4 && room.intensity === 1, 'a local probe keeps its radius');
+	const hall = [...scene.root.children].find((n) => n.name === 'Hall')!.attachment;
+	assert.deepEqual(hall, { kind: 'reflection-probe', size: [10, 4, 6], intensity: 2, blend: 0.5, live: true }, 'a reflection probe keeps its box, and stays live, when updated');
 
 	const code = session.exportDiff().after;
 	assert.match(code, /attachment: \{ kind: 'spot-light', color: \[1, 1, 1\], intensity: 50, castShadow: true, target: \[0, 0, 0\], angle: 0\.5, penumbra: 0\.3 \}/);
 	assert.match(code, /attachment: \{ kind: 'point-light', color: \[1, 0\.8, 0\.6\], intensity: 20, range: 15 \}/);
+	assert.match(code, /attachment: \{ kind: 'light-probe', sh: \[0\.886\d*, [^\]]*\], intensity: 0\.5 \}/);
+	assert.match(code, /attachment: \{ kind: 'reflection-probe', size: \[10, 4, 6\], intensity: 2, blend: 0\.5, live: true \}/);
 	const dir = path.join(ROOT, 'dist/codegen-lights');
 	mkdirSync(dir, { recursive: true });
 	const provided = /App-provided resources \(not re-created here\): (.*)/.exec(code)?.[1]?.split(', ').map((x) => x.split(' ')[0]!) ?? [];

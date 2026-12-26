@@ -2,6 +2,8 @@
 
 > Consolidated engineering evidence for both tracks: **Track 1 (5 Upstream Three.js PRs on `fix/audit-top-5`)** and **Track 2 (`ather3d` v0.2.0 clean-slate TypeScript engine)**.  
 > Environment: macOS, Node `v26.12.0`, npm `11.20.0`, git `2.52.0`.
+>
+> **Dated report.** This records the engine as it was at `v0.2.0`; only the bundle sizes and the head-to-head benchmark figures are kept up to date (last measured 2026-12-26). Much of what it lists as missing or planned has shipped since: skins, animations, morph targets, glTF extensions, and the KTX2 and meshopt decoders. For what ather3d supports today, see the [README](README.md) and its "Not supported yet" list.
 
 ---
 
@@ -52,7 +54,7 @@
 | Companion packages: MCP server, CodeMode sandbox, devtools bridge | `npm run test:companions` (also inside `npm test`) | **Exit 0 — 13 / 13 passed** (see `DEVTOOLS_MCP_CODEMODE.md` §7) |
 | Zero leakage of companions into core / production bundles | `npm run check:isolation` (also inside `npm test`) | **Exit 0 — `DEV=false` app bundle contains no bridge code** |
 | Bundle size & head-to-head bench (audit tooling; needs local `upstream/three.js`) | `npm run audit:bench-vs-three` | **Exit 0** |
-| Browser demo build | `npm run build:demo` | **Exit 0** — `dist/browser-demo.js`, 131.6 KB minified (it shows every shading model, so none of them tree-shake out) |
+| Browser demo build | `npm run build:demo` | **Exit 0** — `dist/browser-demo.js`, 176.6 KB minified (it shows every shading model, so none of them tree-shake out) |
 | Live browser smoke check | Headless Chrome 159 loading `examples/browser-demo.html` over loopback HTTP, with and without `?backend=webgl2` | **Pass on both backends** — textured cube, PBR sphere, instanced floor and shadows render; the frames animate; no page errors and no WebGPU or WebGL errors in the console |
 
 ### Test Coverage (`tests/ather3d.test.ts`)
@@ -77,22 +79,22 @@
 19. `HeadlessMockBackend.writeBuffer` rejects out-of-bounds writes and never modifies the caller's `initialData`.
 
 ### Head-to-Head Results vs. Three.js `r188`
-`ather3d` figures were re-measured with `npm run audit:bench-vs-three` after the browser backends, textures and glTF loading landed (`npm run audit:setup` fetches Three.js r188 and `three-mesh-bvh` into the gitignored `upstream/` folder). The Three.js bundle sizes come from the original benchmark run. Timing rows are medians, given as typical values with the range seen over 10 runs. BVH query times are averaged over 1,001 fixed rays (the axis ray plus 1,000 seeded random rays), because a single sub-microsecond query is close to the timer's own overhead. Earlier versions of this table timed one repeated axis ray, which made ather3d look slower than it is (`0.007 ms` instead of about `0.001 ms`).
+All figures were re-measured on 2026-12-26: `ather3d`'s with `npm run audit:bench-vs-three`, and Three.js's bundle sizes with `benchmarks/bundle_audit.mjs` on the sources of the `r188` tag (`npm run audit:setup` fetches Three.js r188 and `three-mesh-bvh` into the gitignored `upstream/` folder). Timing rows are medians, given as typical values with the range seen over 4 runs. BVH query times are averaged over 1,001 fixed rays (the axis ray plus 1,000 seeded random rays), because a single sub-microsecond query is close to the timer's own overhead. Earlier versions of this table timed one repeated axis ray, which made ather3d look slower than it is (`0.007 ms` instead of about `0.001 ms`).
 
-| Benchmark | Three.js `r188` | `ather3d` `0.2.0` | Factor |
+| Benchmark | Three.js `r188` | `ather3d` | Factor |
 | --- | ---: | ---: | --- |
-| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`68.55 KB`** | **7.6× / 11.7× smaller** |
-| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`22.23 KB`** | **5.7× / 9.7× smaller** |
-| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`19.86 KB`** | **5.2× / 8.7× smaller** |
-| 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.2–1.4) | **`~1.0 µs`** (0.8–1.0) | **1.1–1.7× faster**, 0 nearest-hit mismatches |
-| BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~61 ms` (60–66) | **`~46 ms`** (45–48) | **~1.3× faster** |
-| 100k-tri Raycast vs. core `Raycaster` (brute force, no BVH) | `~4.9 ms` | **`~1.0 µs`** | **~3,800–5,900× faster** |
-| 10,001-node Matrix Update (10 dirty leaves) | `~0.3 ms` (`10,001` visited) | **`~0.004 ms`** (`12` visited) | **60–90× faster** |
+| Shadowed PBR Cube — Minified | `522.53 KB` (WebGL) / `800.54 KB` (WebGPU) | **`72.85 KB`** | **7.2× / 11.0× smaller** |
+| Shadowed PBR Cube — Gzip (lvl 9) | `125.61 KB` (WebGL) / `215.06 KB` (WebGPU) | **`23.92 KB`** | **5.3× / 9.0× smaller** |
+| Shadowed PBR Cube — Brotli | `102.50 KB` (WebGL) / `173.65 KB` (WebGPU) | **`21.39 KB`** | **4.8× / 8.1× smaller** |
+| 100k-tri Raycast vs. `three-mesh-bvh` (both SAH BVHs; per ray, 1,001 rays) | `~1.3 µs` (1.1–1.6) | **`~0.9 µs`** (0.8–1.0) | **1.2–2.1× faster**, 0 nearest-hit mismatches |
+| BVH Build (`99,904` tris) vs. `three-mesh-bvh` (SAH) | `~58 ms` (57–61) | **`~44 ms`** (43–44) | **~1.3× faster** |
+| 100k-tri Raycast vs. core `Raycaster` (brute force, no BVH) | `~4.8 ms` | **`~0.9 µs`** | **~4,700–6,500× faster** |
+| 10,001-node Matrix Update (10 dirty leaves) | `~0.3 ms` (`10,001` visited) | **`~0.004 ms`** (`12` visited) | **60–75× faster** |
 
 ---
 
 ## 3. Known Limitations & Next Steps
 - `ather3d` `0.2.0` renders in the browser on WebGPU and WebGL 2 (checked in headless Chrome). The GPU unit tests use mock devices, so real driver behavior is covered only by the browser smoke check.
 - Not yet exercised in a real browser: orbit controls (drag and scroll) and actual GPU device or context loss. Both are covered only by mock tests.
-- Still planned for `v0.5`: clustered Forward+ lighting, render-graph target aliasing, progressive glTF streaming, and KTX2 / Meshopt decoders. The glTF loader doesn't yet handle skins, animations, morph targets or extensions.
+- Still planned for `v0.5`: clustered Forward+ lighting, render-graph target aliasing, progressive glTF streaming, and KTX2 / Meshopt decoders. The glTF loader doesn't yet handle skins, animations, morph targets or extensions. *(As of `0.2.0`. Since then, the KTX2 and meshopt decoders, skins, animations, morph targets and glTF extensions have shipped; clustered lighting is still planned.)*
 - On the upstream track, `Object3D.tests.js` was only verified via our Node QUnit shim (`benchmarks/run_qunit.mjs`), not headless Chromium (`puppeteer`), because `--ignore-scripts` skipped the 300 MB browser binary download during setup. Running `npm run test-unit` in a Chromium-enabled CI runner is recommended before submitting the PRs upstream.

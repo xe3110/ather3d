@@ -14,7 +14,7 @@ import {
 	toonMaterial,
 	unlitMaterial,
 } from '../src/core/index.ts';
-import type { MaterialData, TextureData, TextureTransform } from '../src/core/index.ts';
+import type { GeometryData, MaterialData, TextureData, TextureTransform } from '../src/core/index.ts';
 import {
 	HeadlessMockBackend,
 	WebGL2Backend,
@@ -69,10 +69,16 @@ import {
 import { MeshBVH, Raycaster, type RaycastHit } from '../src/spatial/index.ts';
 import {
 	Renderer,
+	bakeReflectionProbes,
+	updateReflectionProbes,
 	createBoxGeometry,
 	createCheckerTexture,
 	createSphereGeometry,
+	decodeEXR,
+	useEXRHTJ2K,
+	useEXRZstd,
 	decodeRGBE,
+	lightProbeFromEnvironment,
 	prefilterEnvironment,
 	registerMaterial,
 	registerMeshDeformer,
@@ -84,14 +90,40 @@ import {
 } from '../src/renderer/index.ts';
 import { OrbitController } from '../src/controls/index.ts';
 import { deformedBounds } from '../src/animation/gpu-deform.ts';
-import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, quatFromAxisAngle, type Vec3 } from '../src/math/index.ts';
+import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, orthoZeroToOne, quatFromAxisAngle, type Vec3 } from '../src/math/index.ts';
 import {
 	AnimationMixer,
+	bezierInterpolant,
+	booleanProperty,
+	textProperty,
+	textTrack,
+	valuesPerKey,
+	type Interpolant,
+	clipFromJSON,
+	clipToJSON,
 	computeSkinMatrices,
+	createMorphSequenceClip,
+	createMorphSequenceClips,
+	clipJSONFromLegacy,
+	morphColors,
+	scaleClip,
+	scaleTrack,
+	shiftClip,
+	shiftTrack,
+	createSkeletonHelper,
 	deformGeometry,
 	evaluateTrack,
+	findClip,
+	groupClip,
+	optimizeClip,
+	resetDuration,
+	trimClip,
+	validateClip,
 	jointInfluences,
 	makeClipAdditive,
+	retargetClip,
+	smoothTrack,
+	subclip,
 	scalarProperty,
 	useMeshDeformation,
 	vectorProperty,
@@ -105,9 +137,12 @@ import { decodeMeshopt } from '../src/gltf/meshopt.ts';
 import { readKTX2 } from '../src/gltf/ktx2.ts';
 import { khrMeshoptBin, khrMeshoptExpected, khrMeshoptGLTF, meshoptBin, meshoptExpected, meshoptGLTF } from './fixtures/meshopt.ts';
 import { etc1sKTX2, opaqueKTX2, uastcKTX2 } from './fixtures/ktx2.ts';
-import { importThreeGeometry, importThreeLight, importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady } from '../src/interop-three/index.ts';
+import { B44, B44A, DWAA, DWAB, NONE, PIZ, PXR24, RLE, ZIP, ZIPS, ZSTD, halfBits, writeEXR, type WPart } from './exr-writer.ts';
+import { ht256EXR, ht32EXR, htYCEXR, lj2kEXR, lj2kFloatEXR, lj2kLegacyEXR } from './fixtures/exr.ts';
+import { importThreeAnimations, importThreeGeometry, importThreeLight, importThreeMaterial, importThreeScene, importThreeTexture, threeFovRad, whenThreeImagesReady } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
-import type { ThreeGeometryLike, ThreeMaterialLike, ThreeObject3DLike } from '../src/interop-three/index.ts';
+import type { ThreeAnimationClipLike, ThreeGeometryLike, ThreeKeyframeTrackLike, ThreeMaterialLike, ThreeObject3DLike, ThreeTextureLike } from '../src/interop-three/index.ts';
+import type { GPUPipelineRef } from '../src/hal/index.ts';
 
 // Plain-object fixtures that match the *shape* of a Three.js scene. The interop
 // layer is structural, so the test suite needs no copy of Three.js at all.
@@ -185,8 +220,8 @@ test('MaterialGraph compiles identical PBR + shadow AST to WGSL and GLSL 300 es'
 	assert.match(glsl.fragment, /uniform vec4 u_baseColor/);
 });
 
-test('Bump, displacement, light and environment maps are ignored, with one warning, until useExtraMaps()', async () => {
-	// Must run before any test that imports from Three.js: importThreeMaterial() and importThreeScene() turn them on.
+test('Bump, displacement, light and environment map code loads on demand, the first time a material uses one, with no call and no warning', async () => {
+	// Must run before any other test that uses these maps: once loaded, the code stays loaded.
 	const backend = new HeadlessMockBackend();
 	const shaders: ShaderDescriptor[] = [];
 	const createShader = backend.createShader.bind(backend);
@@ -211,32 +246,34 @@ test('Bump, displacement, light and environment maps are ignored, with one warni
 	const warnings: string[] = [];
 	console.warn = (m: string) => warnings.push(m);
 	try {
+		// The first frame starts the load; frames drawn before it arrives leave the maps out.
 		renderer.render(scene, cam, 1);
 		renderer.render(scene, cam, 1);
-		assert.equal(warnings.length, 1, 'warned once');
-		assert.match(warnings[0]!, /useExtraMaps\(\)/);
 		const before = shaders.map((d) => d.wgsl + d.glslVertex + d.glslFragment).join('\n');
 		for (const gone of ['perturbBump', 'displacementTex', 'lightMapTex', 'envMapTex', 'sampleEnv'])
-			assert.ok(!before.includes(gone), `${gone} is left out until useExtraMaps()`);
+			assert.ok(!before.includes(gone), `${gone} is left out until its code has loaded`);
 		assert.match(before, /alphaTex[\s\S]*roughnessTex/, 'alpha and roughness maps need no registration');
 		// The compiler alone ignores them too.
 		const g = createStandardPBRMaterial({ textures: [{ slot: 'bump' }, { slot: 'envMap' }, { slot: 'displacement' }] });
 		assert.ok(!/perturbBump|sampleEnv|envMapTex|displacementTex/.test(compileToWGSL(g) + compileToGLSL300(g).vertex + compileToGLSL300(g).fragment));
-		assert.equal(warnings.length, 1, 'still warned once');
+		// Sky and cube backgrounds sample like environment maps, so their shaders wait for the same code; screen ones don't.
+		assert.throws(() => createBackgroundShaders('sky'), /await useExtraMaps\(\) first/);
+		assert.match(createBackgroundShaders('screen').wgsl, /uvXform/);
 
-		importThreeMaterial({ type: 'MeshStandardMaterial' }); // the Three.js importer turns them on
+		// No call: the load the first frame started arrives, and the next frame draws the maps.
+		await new Promise((r) => setTimeout(r, 0));
 		shaders.length = 0;
 		renderer.render(scene, cam, 1);
 		const after = shaders.map((d) => d.wgsl + d.glslVertex + d.glslFragment).join('\n');
 		for (const back of ['perturbBump', 'displacementTex', 'lightMapTex', 'envMapTex', 'fn sampleEnv', 'vec3 sampleEnv', 'fn envBRDF'])
-			assert.ok(after.includes(back), `${back} compiles after useExtraMaps()`);
+			assert.ok(after.includes(back), `${back} compiles once its code has loaded`);
 		assert.equal(shaders.length, 2, 'both materials get new pipelines (the lambert one samples scene.environment)');
 		assert.match(shaders[1]!.wgsl, /envDiffuse\(N\) \* ao \* mat\.u_envMapIntensity/);
-		assert.equal(warnings.length, 1, 'no further warnings');
-		useExtraMaps(); // calling it again changes nothing
+		assert.equal(warnings.length, 0, 'no warnings');
+		await useExtraMaps(); // resolves at once now, and changes nothing
 		shaders.length = 0;
 		renderer.render(scene, cam, 1);
-		assert.equal(shaders.length, 0, 'no new pipelines after a second useExtraMaps()');
+		assert.equal(shaders.length, 0, 'no new pipelines after useExtraMaps()');
 	} finally {
 		console.warn = warn;
 	}
@@ -1531,7 +1568,7 @@ test('Lit shaders loop over lights and sample shadows in the fragment shader on 
 	const noShadow = compileToWGSL(createLambertMaterial({ receiveShadows: false }));
 	assert.ok(!/fn shadowFactor|shadowMap/.test(noShadow), 'no shadow code when shadows are off');
 	assert.match(compileToWGSL(createStandardPBRMaterial()), new RegExp(`lights: array<vec4f, ${MAX_LIGHTS * 4}>`));
-	assert.equal(FRAME_LAYOUT.size * 4, 1520, 'frame uniform block is 1520 bytes');
+	assert.equal(FRAME_LAYOUT.size * 4, 1664, 'frame uniform block is 1664 bytes');
 });
 
 test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube faces + extra casters with per-pass WebGPU frame slots', async () => {
@@ -1547,7 +1584,7 @@ test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube f
 		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
 		createBindGroup: ({ entries }) => {
 			const e0 = entries[0]?.resource as { offset?: number; size?: number } | undefined;
-			if (e0 && e0.size === 1520 && e0.offset !== undefined) frameOffsets.push(e0.offset);
+			if (e0 && e0.size === 1664 && e0.offset !== undefined) frameOffsets.push(e0.offset);
 			return {};
 		},
 		createCommandEncoder: () => ({
@@ -3678,7 +3715,7 @@ test('VSM shadows: fall back to pcf-soft until enabled, then render moments, blu
 });
 
 test('Three.js map types: alpha, lightMap, bump, displacement, separate roughness/metalness, Phong specular, and envMap compile and pack across WGSL and GLSL 300 es', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -3767,7 +3804,7 @@ test('Three.js map types: alpha, lightMap, bump, displacement, separate roughnes
 });
 
 test('SceneGraph.environment IBL fallback, ref-counted replacement/disposal, and WebGPU rgba16float Float32Array HDR mipmap generation', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const backend = new HeadlessMockBackend();
 	const renderer = new Renderer({ backend });
 	await renderer.init();
@@ -4018,7 +4055,7 @@ test('importThreeTexture, importThreeMaterial, and importThreeScene port all Thr
 });
 
 test('Shadow casters: alpha-tested and displaced meshes get their own shadow pipeline; others share the depth pipeline', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -4093,7 +4130,7 @@ test('Double-sided meshes draw both faces into the shadow map, in the shared dep
 });
 
 test('Object-space normal maps and Three.js env blending reach the shaders; Unlit and Lambert bind a specular map only to weight it', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -4251,7 +4288,7 @@ test('scene.background: a color clears the view; textures draw first through a b
 });
 
 test('Double-sided back faces flip their normal and maps; mirrored meshes reverse their winding and share the shader', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const two = { ...createPhysicalMaterial({ textures: [{ slot: 'normal' }, { slot: 'bump' }, { slot: 'clearcoatNormal' }] }), doubleSided: true };
 	const w = compileToWGSL(two);
 	assert.match(w, /fn fs_main\(in: VSOut, @builtin\(front_facing\) ff: bool\) -> @location\(0\) vec4f \{\n  let fd = select\(-1\.0, 1\.0, ff\);/);
@@ -4512,11 +4549,11 @@ test('Toon gradientTexture, TEXCOORD_2 and TEXCOORD_3, and the Three.js gradient
 });
 
 test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps, camera basis in the frame block, and the MeshMatcapMaterial import', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	const g = createMatcapMaterial({ textures: [{ slot: 'matcap' }, { slot: 'normal' }, { slot: 'bump' }, { slot: 'occlusion' }, { slot: 'lightMap' }, { slot: 'envMap' }] });
 	const w = compileToWGSL(g);
 	const gl = compileToGLSL300(g);
-	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n\}/, 'the camera basis closes the frame struct');
+	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n  probe: array<vec4f, 9>,\n\}/, 'the camera basis, then the light probe, close the frame struct');
 	assert.match(w, /@group\(1\) @binding\(51\) var matcapTex: texture_2d<f32>;/);
 	assert.match(w, /let camB = cross\(camR, camU\);/);
 	assert.match(w, /let mx = normalize\(vec3f\(Vc\.z, 0\.0, -Vc\.x\)\);\n  let my = cross\(Vc, mx\);/);
@@ -4536,7 +4573,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 	assert.match(compileToGLSL300(createMatcapMaterial()).fragment, /vec3 mcColor = vec3\(mix\(0\.2, 0\.8, mcUV\.y\)\);/);
 	assert.ok(!compileToWGSL(createUnlitMaterial({ textures: [{ slot: 'normal' }, { slot: 'matcap' }] })).includes('perturbNormal'), 'unlit still skips normal maps');
 
-	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.size], [372, 376, 380]);
+	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.probe, FRAME_LAYOUT.size], [372, 376, 380, 416]);
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -4571,7 +4608,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 });
 
 test('Cube environments: prefilterEnvironment (GGX levels, SH9 irradiance, CPU and GPU paths), cube upload, cube env shaders, and decodeRGBE', async () => {
-	useExtraMaps();
+	await useExtraMaps();
 	// Equirect with an exact answer: radiance 1 above the horizon, 0 below.
 	const sky = (w: number, f: (y: number, x: number) => [number, number, number]): TextureData => {
 		const h = w / 2, d = new Float32Array(w * h * 4);
@@ -4776,7 +4813,36 @@ test('Cube environments: prefilterEnvironment (GGX levels, SH9 irradiance, CPU a
 	assert.deepEqual([...hdr.data.subarray(32, 36)], [192 / 64, 0, 16 / 64, 1], 'e = 130: m / 64');
 	assert.deepEqual([...hdr.data.subarray(52, 56)], [3, 2 / 64, 0.25, 1], "x = 5 takes the literal run's second value");
 	assert.throws(() => decodeRGBE(new TextEncoder().encode('P6\n')), /not a Radiance/);
-	assert.throws(() => decodeRGBE(new TextEncoder().encode('#?RADIANCE\n\n+Y 2 +X 8\n')), /orientation/);
+	assert.throws(() => decodeRGBE(new TextEncoder().encode('#?RADIANCE\n\n+Y 2 Z 8\n')), /resolution line/);
+	assert.throws(() => decodeRGBE(new Uint8Array([...head, ...flatRow.slice(0, 20)])), /ends early/);
+
+	// Every orientation of a 3 × 2 image whose pixel (x, y from the top-left) has mantissas (x, y, 7) at e = 136 (×1).
+	const pixel = (x: number, y: number): number[] => [x, y, 7, 136];
+	const layouts: Array<[string, (i: number, j: number) => [number, number], number, number]> = [
+		['-Y 2 +X 3', (i, j) => [j, i], 2, 3],
+		['-Y 2 -X 3', (i, j) => [2 - j, i], 2, 3],
+		['+Y 2 +X 3', (i, j) => [j, 1 - i], 2, 3],
+		['+Y 2 -X 3', (i, j) => [2 - j, 1 - i], 2, 3],
+		['+X 3 -Y 2', (i, j) => [i, j], 3, 2],
+		['+X 3 +Y 2', (i, j) => [i, 1 - j], 3, 2],
+		['-X 3 -Y 2', (i, j) => [2 - i, j], 3, 2],
+		['-X 3 +Y 2', (i, j) => [2 - i, 1 - j], 3, 2],
+	];
+	for (const [res, at, n1, n2] of layouts) {
+		const body = Array.from({ length: n1 * n2 }, (_, k) => pixel(...at(Math.floor(k / n2), k % n2))).flat();
+		const img = decodeRGBE(new Uint8Array([...new TextEncoder().encode(`#?RADIANCE\n\n${res}\n`), ...body]));
+		assert.deepEqual([img.width, img.height], [3, 2], res);
+		const got = Array.from({ length: 6 }, (_, k) => [img.data[k * 4]!, img.data[k * 4 + 1]!]);
+		assert.deepEqual(got, [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]], `${res}: row 0 at the top, x to the right`);
+	}
+	// Old-style runs: (1, 1, 1, n) repeats the pixel before n times; a run right after a run counts in 256s.
+	const oldRuns = decodeRGBE(new Uint8Array([...new TextEncoder().encode('#?RADIANCE\n\n-Y 1 +X 301\n'), 5, 6, 7, 136, 1, 1, 1, 43, 1, 1, 1, 1, 9, 9, 9, 136]));
+	assert.equal(oldRuns.width, 301);
+	assert.deepEqual([oldRuns.data[0], oldRuns.data[299 * 4 + 2], oldRuns.data[300 * 4]], [5, 7, 9], '1 + 43 + 256 copies, then the last pixel');
+	assert.throws(() => decodeRGBE(new Uint8Array([...new TextEncoder().encode('#?RADIANCE\n\n-Y 1 +X 4\n'), 5, 6, 7, 136, 1, 1, 1, 9])), /overflows/);
+	// XYZE: D65 white (X 0.9505, Y 1, Z 1.089) is sRGB white.
+	const white = decodeRGBE(new Uint8Array([...new TextEncoder().encode('#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n'), 122, 128, 139, 129]));
+	assert.ok([0, 1, 2].every((c) => Math.abs(white.data[c]! - 1) < 0.02), `XYZE turns into linear sRGB: ${[...white.data.subarray(0, 3)]}`);
 });
 
 test('Three.js importer reads image-backed textures through a 2D canvas, and whenThreeImagesReady waits for them', async () => {
@@ -4863,4 +4929,2043 @@ test('Three.js importer reads image-backed textures through a 2D canvas, and whe
 		g.OffscreenCanvas = saved;
 		console.warn = warn;
 	}
+});
+
+test('Light probes add spherical-harmonic diffuse light to lit models, from coefficients, an environment image or a Three.js LightProbe', async () => {
+	await useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	const shaders: ShaderDescriptor[] = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	for (const [name, m] of [['Lambert', lambertMaterial({})], ['Phong', phongMaterial({})], ['Unlit', unlitMaterial({})]] as const) {
+		scene.add(new SceneNode({ name, attachment: { kind: 'mesh', geometry: box, material: registerMaterial(scene, name, m), castShadow: false, receiveShadow: false } }));
+	}
+	const src = (): string => shaders.map((d) => d.wgsl + d.glslFragment).join('\n');
+	const fu = (): Float32Array => backend.lastFrameUniforms!;
+	const probeAt = (x: number, y: number, z: number): number[] => {
+		const t = [1, y, z, x, x * y, y * z, 3 * z * z - 1, x * z, x * x - y * y];
+		return [0, 1, 2].map((c) => t.reduce((sum, tj, j) => sum + fu()[FRAME_LAYOUT.probe + j * 4 + c]! * tj, 0));
+	};
+	const near = (a: ArrayLike<number>, b: ArrayLike<number>, eps = 2e-3): boolean => Array.from(b).every((v, i) => Math.abs(a[i]! - v) <= eps);
+
+	renderer.render(scene, cam, 1);
+	assert.ok(!/probe\[/.test(src()), 'no probe code without a probe');
+	assert.ok(near(fu().subarray(FRAME_LAYOUT.ambientColor, FRAME_LAYOUT.ambientColor + 3), [0.14, 0.14, 0.14]), 'the fallback ambient light is on');
+	const plainShaders = shaders.length;
+
+	// An evenly colored environment makes a probe that lights like ambient light of that color.
+	const color = [0.5, 0.25, 1];
+	const flat: TextureData = { width: 16, height: 8, format: 'rgba16float', data: new Float32Array(16 * 8 * 4).map((_, i) => (i % 4 === 3 ? 1 : color[i % 4]!)) };
+	const sh = lightProbeFromEnvironment(flat);
+	assert.equal(sh.length, 27);
+	assert.ok(near(sh.subarray(0, 3), color.map((c) => c * 2 * Math.sqrt(Math.PI))), `L00 ${[...sh.subarray(0, 3)]}`);
+	assert.ok(near(sh.subarray(3), new Array(24).fill(0)), 'an even environment has no higher terms');
+	const even = new SceneNode({ name: 'Even', attachment: { kind: 'light-probe', sh, intensity: 2 } });
+	scene.add(even);
+	shaders.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.ok(near(probeAt(0, 1, 0), color.map((c) => c * 2)) && near(probeAt(-1, 0, 0), color.map((c) => c * 2)), `uniform probe ${probeAt(0, 1, 0)}`);
+	assert.ok(near(fu().subarray(FRAME_LAYOUT.ambientColor, FRAME_LAYOUT.ambientColor + 3), [0, 0, 0]), 'a probe turns the fallback ambient light off');
+	assert.equal(shaders.length, 2, 'the two lit materials get probe pipelines; unlit keeps its own');
+	for (const d of shaders) {
+		assert.match(d.wgsl, /let indirect = \(ambientAt\(N\) \+ max\(frame\.probe\[0\]\.xyz \+ frame\.probe\[1\]\.xyz \* N\.y[^;]*frame\.probe\[8\]\.xyz \* \(N\.x \* N\.x - N\.y \* N\.y\), vec3f\(0\.0\)\)\) \* ao;/);
+		assert.match(d.glslFragment, /uniform vec4 u_probe\[9\];[\s\S]*vec3 indirect = \(ambientAt\(N\) \+ max\(u_probe\[0\]\.xyz/);
+	}
+
+	// Red sky above, blue ground below: 9 terms give exactly 1 of each facing it, and none facing away.
+	const w = 32, h = 16;
+	const split: TextureData = { width: w, height: h, format: 'rgba16float', data: new Float32Array(w * h * 4).map((_, i) => ((i >> 2) < (w * h) / 2 ? [1, 0, 0, 1] : [0, 0, 1, 1])[i % 4]!) };
+	even.visible = false;
+	scene.add(new SceneNode({ name: 'Split', attachment: { kind: 'light-probe', sh: lightProbeFromEnvironment(split), intensity: 1 } }));
+	shaders.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.equal(shaders.length, 0, 'probe pipelines are shared by every probe');
+	assert.ok(near(probeAt(0, 1, 0), [1, 0, 0], 0.02) && near(probeAt(0, -1, 0), [0, 0, 1], 0.02), `up ${probeAt(0, 1, 0)}, down ${probeAt(0, -1, 0)}`);
+	assert.ok(near(probeAt(1, 0, 0), [0.5, 0, 0.5], 0.02), `sideways ${probeAt(1, 0, 0)}`);
+
+	// Each coefficient scales its term as Three.js's shGetIrradianceAt does, without its Lambert 1 / π (as ather3d's ambient light).
+	for (const n of scene.root.children) if (n.attachment?.kind === 'light-probe') n.visible = false;
+	scene.add(new SceneNode({ name: 'Ones', attachment: { kind: 'light-probe', sh: new Float32Array(27).fill(1), intensity: 1 } }));
+	renderer.render(scene, cam, 1);
+	const three = [0.886227, 2 * 0.511664, 2 * 0.511664, 2 * 0.511664, 2 * 0.429043, 2 * 0.429043, 0.247708, 2 * 0.429043, 0.429043];
+	for (let j = 0; j < 9; j++) {
+		assert.ok(near(fu().subarray(FRAME_LAYOUT.probe + j * 4, FRAME_LAYOUT.probe + j * 4 + 3), new Array(3).fill(three[j]! / Math.PI), 1e-5), `term ${j}: ${fu()[FRAME_LAYOUT.probe + j * 4]}`);
+	}
+
+	// Hidden probes light nothing, and the scene goes back to the pipelines it had.
+	for (const n of scene.root.children) if (n.attachment?.kind === 'light-probe') n.visible = false;
+	shaders.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.equal(shaders.length, 0, `no new shaders (the ${plainShaders} from before are reused)`);
+	assert.ok(near(fu().subarray(FRAME_LAYOUT.probe, FRAME_LAYOUT.probe + 36), new Array(36).fill(0)));
+
+	// A Three.js LightProbe copies its coefficients as they are.
+	const coefficients = Array.from({ length: 9 }, (_, j) => ({ x: j, y: j + 0.5, z: -j }));
+	const imported = importThreeLight({ type: 'LightProbe', intensity: 0.75, sh: { coefficients }, position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, children: [] });
+	assert.equal(imported?.kind, 'light-probe');
+	assert.deepEqual(imported?.kind === 'light-probe' && Array.from(imported.sh), coefficients.flatMap((c) => [c.x, c.y, c.z]));
+	assert.equal(imported?.intensity, 0.75);
+});
+
+test('Reflection probes: bakeReflectionProbes captures each one, and draws that look an environment up blend every probe that reaches them', async () => {
+	const backend = new HeadlessMockBackend();
+	const shaders: ShaderDescriptor[] = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	const pipes: Array<Parameters<typeof backend.createPipeline>[0]> = [];
+	const createPipeline = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipes.push(d), createPipeline(d));
+	const lists = new Map<string, Float32Array | null>();
+	const setObject = backend.setObjectUniforms.bind(backend);
+	backend.setObjectUniforms = (m, n, probe) => {
+		lists.set(`${m[12]},${m[13]}`, probe ? new Float32Array(probe) : null);
+		setObject(m, n, probe);
+	};
+	// Where each filter pass into the atlas draws: [x, y] of its cell, in texels.
+	const cells: number[][] = [];
+	const beginPass = backend.beginPass.bind(backend);
+	backend.beginPass = (d) => (d.colorTexture?.descriptor.label === 'ather3d:reflectionProbes' && cells.push([d.viewport![0], d.viewport![1]]), beginPass(d));
+	let captures: Parameters<typeof backend.setLightProbes>[1];
+	const setLightProbes = backend.setLightProbes.bind(backend);
+	backend.setLightProbes = (data, refl) => ((captures = refl), setLightProbes(data, refl));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 40], attachment: { kind: 'camera', fovRad: 1.5, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.5));
+	const metal = registerMaterial(scene, 'Metal', pbrMaterial({ metallic: 1, roughness: 0.2 }));
+	const matte = registerMaterial(scene, 'Matte', lambertMaterial({}));
+	const at = (x: number, y: number, material = metal): void => {
+		scene.add(new SceneNode({ name: `M${x},${y}`, position: [x, y, 0], attachment: { kind: 'mesh', geometry: box, material, castShadow: false, receiveShadow: false } }));
+	};
+	const west = new SceneNode({ name: 'West', position: [-6, 0, 0], attachment: { kind: 'reflection-probe', size: [4, 4, 4], blend: 1 } });
+	const east = new SceneNode({ name: 'East', position: [6, 0, 0], attachment: { kind: 'reflection-probe', size: [4, 4, 4], blend: 0.5, intensity: 2 } });
+	scene.add(west);
+	scene.add(east);
+	for (const [x, y] of [[-6, 0], [6, 0], [0, 0], [-3.25, 0]] as const) at(x, y);
+	at(-6, 1, matte);
+
+	renderer.render(scene, cam, 1);
+	assert.ok(shaders.every((d) => !d.wgsl.includes('reflTex')) && [...lists.values()].every((l) => l === null), 'before a bake, probes do nothing');
+	await assert.rejects(() => bakeReflectionProbes(scene, renderer, { size: 48 }), /power of two from 32 to 512/);
+
+	const passes = backend.recordedPasses.length;
+	shaders.length = pipes.length = 0;
+	assert.equal(await bakeReflectionProbes(scene, renderer, { size: 32 }), 2);
+	const baked = backend.recordedPasses.slice(passes);
+	assert.equal(baked.filter((p) => p.label === 'ReflectionCapture').length, 12, 'six faces a probe');
+	// Per probe: 6 faces × 6 mip levels of the capture, then 6 faces × 2 roughness levels (32 and 16) into its atlas layer.
+	assert.equal(baked.filter((p) => p.label === 'ather3d:reflectionFilter').length, 2 * (36 + 12));
+	const capture = shaders.find((d) => d.label.startsWith('pbr:') && d.label.includes('hdr'))!;
+	assert.match(capture.wgsl, /return vec4f\(hdr, 1\.0\);/, 'captures write linear HDR, alpha 1');
+	assert.ok(!capture.wgsl.includes('acesToneMap(hdr)') && capture.wgsl.includes('reflTex'), 'not tone-mapped, and with the other probes reflected');
+	const capturePipes = pipes.filter((d) => d.colorTarget === 'rgba16float' && !d.shadowPass);
+	assert.ok(capturePipes.length > 0 && capturePipes.every((d) => d.frontFace === 'cw'), 'WebGPU-style capture faces mirror the view, so they wind the other way');
+
+	shaders.length = pipes.length = 0;
+	lists.clear();
+	renderer.render(scene, cam, 1);
+	const pbr = shaders.find((d) => d.wgsl.includes('fn reflAt('))!;
+	assert.ok(pbr && pbr.label.startsWith('pbr:'), 'metallic-roughness materials blend the probes');
+	assert.match(pbr.wgsl, /normalMatrix: mat4x4f,\n  probe: vec4f,\n\}/);
+	assert.match(pbr.wgsl, /fn sampleEnvBase\(dir: vec3f[\s\S]*@group\(2\) @binding\(2\) var reflTex: texture_2d_array<f32>;[\s\S]*fn sampleEnv\(dir: vec3f, rough: f32\) -> vec3f \{\n  let base = sampleEnvBase\(dir, rough\);/);
+	assert.match(pbr.wgsl, /reflP = in\.worldPos;/);
+	assert.match(pbr.glslFragment, /uniform mediump sampler2DArray u_reflTex;[\s\S]*vec3 sampleEnv\(vec3 dir, float rough\)/);
+	assert.ok(shaders.filter((d) => d.label.startsWith('lambert:')).every((d) => !d.wgsl.includes('reflTex')), 'Lambert never looks an environment up');
+	assert.ok(pipes.some((d) => d.reflectionProbes) && pipes.filter((d) => d.reflectionProbes).every((d) => !d.colorTarget));
+	assert.ok(captures && captures.descriptor.layers === 1 && captures.descriptor.width === 2 * 3 * 34 && captures.descriptor.height === 3 * 32 + 8, 'both captures side by side in one layer: level 0 on top, level 1 under it');
+	assert.equal(lists.get('-6,1'), null, 'the Lambert draw lists nothing');
+	// The shaders find each roughness level's cells where the bake drew them: evaluate their offset expressions.
+	const levelAt = (src: string, re: RegExp): ((cy: number, lv: number) => number[]) => {
+		const expr = re.exec(src)?.[1];
+		assert.ok(expr, `level offset in ${re}`);
+		return new Function('cy', 'lv', 'exp2', `return [${expr!.replaceAll('c.y', 'cy')}];`) as never;
+	};
+	const exp2 = (x: number): number => 2 ** x;
+	const readers = [levelAt(pbr.wgsl, /let at = select\(vec2f\(0\.0\), vec2f\((.*)\), lv > 0\.5\);/), levelAt(pbr.glslFragment, /vec2 at = lv > 0\.5 \? vec2\((.*)\) : vec2\(0\.0\);/)];
+	const cellsRead = (size: number, offsets: number[]): void => {
+		for (const at of readers) {
+			const atLevel = (lv: number): number[] => (lv > 0.5 ? (at as (cy: number, lv: number, e: typeof exp2) => number[])(size, lv, exp2) : [0, 0]);
+			// Per probe, per level (size, size / 2, ... 16), per face: 3 columns, 2 rows of cells of the level's size + 2.
+			const levels = Array.from({ length: Math.log2(size) - 3 }, (_, i) => i);
+			const expected = offsets.flatMap((ox) => levels.flatMap((lv) => [0, 1, 2, 3, 4, 5].map((f) => [ox + atLevel(lv)[0]! + (f % 3) * ((size >> lv) + 2), atLevel(lv)[1]! + Math.floor(f / 3) * ((size >> lv) + 2)])));
+			assert.deepEqual(cells, expected, `the shader reads each level and face from the cell the bake drew it in (size ${size})`);
+		}
+	};
+	cellsRead(32, [0, 102]);
+
+	const t = backend.lastLightProbes!;
+	const listed = (x: number): number[][] => {
+		const r = lists.get(`${x},0`)!;
+		assert.ok(r, `the draw at ${x} carries probe lists`);
+		assert.equal(r[1], 0, 'no local light probes');
+		return Array.from({ length: r[3]! }, (_, i) => Array.from(t.subarray(t[4 * (r[2]! + i)]! * 4, t[4 * (r[2]! + i)]! * 4 + 24)));
+	};
+	const axes = (ox: number, oy: number): number[] => [1, 0, 0, ox, 0, 1, 0, oy, 0, 0, 1, 0];
+	assert.deepEqual(listed(-6), [[-6, 0, 0, 0, 2, 2, 2, 1, 1, 32, 2, 0, ...axes(0, 0)]], 'center and layer, half size and blend, intensity, face size, levels and encoding, axes and place in the layer');
+	assert.deepEqual(listed(6), [[6, 0, 0, 0, 2, 2, 2, 0.5, 2, 32, 2, 0, ...axes(102, 0)]]);
+	assert.deepEqual(listed(0), [], 'a mesh no probe reaches lists none: it reflects the environment');
+	assert.deepEqual(listed(-3.25).map((r) => r[0]), [-6], 'the blend zone past a box reaches nearby meshes');
+	assert.ok(pbr.wgsl.includes('envMapTex'), 'without scene.environment, lit materials get a black one, to look the probes up');
+	assert.ok(backend.lastFrameUniforms![FRAME_LAYOUT.ambientColor]! > 0, 'that black environment does not turn the fallback ambient light off');
+
+	west.visible = false;
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(listed(-6), [], 'a hidden probe reflects nothing');
+	east.visible = false;
+	assert.equal(await bakeReflectionProbes(scene, renderer), 0);
+	east.visible = true;
+	lists.clear();
+	const before = backend.recordedPasses.length;
+	renderer.render(scene, cam, 1);
+	assert.ok([...lists.values()].every((l) => l === null), 'a probe the last bake left out does nothing at first');
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(backend.recordedPasses.slice(before).filter((p) => p.label === 'ReflectionCapture').length, 6, 'it is captured by itself after the frame that drew it');
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(listed(6).map((r) => r[0]), [6], 'and reflected from the next frame on');
+	cells.length = 0;
+	assert.equal(await bakeReflectionProbes(scene, renderer), 1);
+	cellsRead(128, [0]);
+});
+
+test('Reflection probes: turned boxes, packing into layers, updates, live probes, device loss and 8-bit captures', async () => {
+	const backend = new HeadlessMockBackend();
+	// Per filter pass, the encoding flag its frame uniforms carry.
+	const frames: number[] = [];
+	let encoded = 0;
+	const setFrame = backend.setFrameUniforms.bind(backend);
+	backend.setFrameUniforms = (u, ...rest) => ((encoded = u[FRAME_LAYOUT.cameraRight + 2]!), setFrame(u, ...rest));
+	const beginPass = backend.beginPass.bind(backend);
+	backend.beginPass = (d) => (d.label === 'ather3d:reflectionFilter' && frames.push(encoded), beginPass(d));
+	const textures: Array<Parameters<typeof backend.createTexture>[0]> = [];
+	const createTexture = backend.createTexture.bind(backend);
+	backend.createTexture = (d) => (textures.push(d), createTexture(d));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 40], attachment: { kind: 'camera', fovRad: 1.5, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.5));
+	const metal = registerMaterial(scene, 'Metal', pbrMaterial({ metallic: 1, roughness: 0.2 }));
+	scene.add(new SceneNode({ name: 'M', position: [0, 0, 0], attachment: { kind: 'mesh', geometry: box, material: metal, castShadow: false, receiveShadow: false } }));
+	// A box 8 × 2 × 2, turned 90° about Y and scaled by 2 along its X: in the world it is 2 wide (X), 16 deep (Z).
+	const turned = new SceneNode({ name: 'Turned', position: [0, 0, 5], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], Math.PI / 2), scale: [2, 1, 1], attachment: { kind: 'reflection-probe', size: [8, 2, 2], blend: 0.5 } });
+	const live = new SceneNode({ name: 'Live', position: [30, 0, 0], attachment: { kind: 'reflection-probe', size: [2, 2, 2], live: true } });
+	scene.add(turned);
+	scene.add(live);
+	const passes = (): number => backend.recordedPasses.filter((p) => p.label === 'ReflectionCapture').length;
+	const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+	assert.equal(await bakeReflectionProbes(scene, renderer, { size: 32, bounces: 2 }), 2);
+	assert.equal(passes(), 2 * 2 * 6, 'two bounces: every probe captured twice');
+	assert.ok(textures.filter((d) => d.label === 'ather3d:reflectionCapture').length === 1, 'a live probe keeps its capture textures');
+	renderer.render(scene, cam, 1);
+	const t = backend.lastLightProbes!;
+	const first = t[4 * (backend.lastObjectProbe![2]!)]! * 4;
+	const r = Array.from(t.subarray(first, first + 24)).map((v) => Math.round(v * 1e4) / 1e4);
+	assert.deepEqual(r.slice(0, 8), [0, 0, 5, 0, 8, 1, 1, 0.5], 'half size scaled by the node; blend in world units');
+	assert.deepEqual([r.slice(12, 15), r.slice(16, 19), r.slice(20, 23)], [[0, 0, -1], [0, 1, 0], [1, 0, 0]], "the box's unit axes, turned with the node");
+	assert.equal(backend.lastObjectProbe![3], 1, 'the turned box (16 deep in Z) reaches the mesh at z 0; the live probe does not');
+
+	const before = passes();
+	await settle();
+	assert.equal(passes(), before + 6, 'a live probe drawn is captured again after the frame, alone');
+	await settle();
+	assert.equal(passes(), before + 6, 'and only after frames that draw it');
+	assert.equal(updateReflectionProbes(scene), 2);
+	assert.equal(passes(), before + 18, 'updateReflectionProbes captures every baked probe again, at once');
+	assert.equal(updateReflectionProbes(scene, [turned]), 1);
+	assert.throws(() => updateReflectionProbes(scene, [cam]), /"Cam" is not a reflection probe/);
+
+	backend.simulateDeviceLoss();
+	await backend.recoverFromDeviceLoss();
+	const lost = passes();
+	live.visible = false;
+	renderer.render(scene, cam, 1);
+	await settle();
+	assert.equal(passes(), lost + 12, 'after a device loss, the next frame captures every baked probe again by itself (hidden ones too)');
+	renderer.render(scene, cam, 1);
+	await settle();
+	assert.equal(passes(), lost + 12, 'once');
+
+	(backend as { floatRenderTargets: boolean }).floatRenderTargets = false;
+	frames.length = textures.length = 0;
+	assert.equal(await bakeReflectionProbes(scene, renderer, { size: 32 }), 1);
+	assert.ok(textures.filter((d) => d.label?.startsWith('ather3d:reflection') && d.format !== 'depth32float').every((d) => d.format === 'rgba8unorm'), 'without float render targets, 8-bit captures');
+	assert.ok(frames.length > 0 && frames.every((e) => e === 1), 'the filter passes decode and encode them');
+	renderer.render(scene, cam, 1);
+	assert.equal(backend.lastLightProbes![4 * (backend.lastLightProbes![4 * backend.lastObjectProbe![2]!]!) + 11], 1, 'the record says the shader decodes them');
+	await assert.rejects(() => bakeReflectionProbes(scene, renderer, { format: 'rgba16float' }), /needs float render targets/);
+
+	(backend as { maxTextureSize: number }).maxTextureSize = 2 * 102;
+	(backend as { maxTextureLayers: number }).maxTextureLayers = 3;
+	for (let i = 0; i < 4; i++) scene.add(new SceneNode({ name: `P${i}`, position: [i * 5, 20, 0], attachment: { kind: 'reflection-probe', size: [1, 1, 1] } }));
+	textures.length = 0;
+	assert.equal(await bakeReflectionProbes(scene, renderer, { size: 32 }), 5);
+	const atlas = textures.find((d) => d.label === 'ather3d:reflectionProbes')!;
+	assert.deepEqual([atlas.width, atlas.height, atlas.layers], [204, 104, 3], 'two captures to a layer as wide as the GPU allows, then more layers');
+	live.visible = true;
+	scene.add(new SceneNode({ name: 'P4', attachment: { kind: 'reflection-probe', size: [1, 1, 1] } }));
+	await assert.rejects(() => bakeReflectionProbes(scene, renderer, { size: 32 }), /this GPU fits 6 probes of size 32 \(got 7\)/);
+});
+
+test('Reflection probes: probes added after the bake are captured by themselves, the atlas grows, removed ones give up their place', async () => {
+	const backend = new HeadlessMockBackend();
+	const atlases: Array<Parameters<typeof backend.createTexture>[0]> = [];
+	const createTexture = backend.createTexture.bind(backend);
+	backend.createTexture = (d) => (d.label === 'ather3d:reflectionProbes' && atlases.push(d), createTexture(d));
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 40], attachment: { kind: 'camera', fovRad: 1.5, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.5));
+	const metal = registerMaterial(scene, 'Metal', pbrMaterial({ metallic: 1, roughness: 0.2 }));
+	scene.add(new SceneNode({ name: 'M', attachment: { kind: 'mesh', geometry: box, material: metal, castShadow: false, receiveShadow: false } }));
+	const probe = (name: string, x: number): SceneNode => {
+		const n = new SceneNode({ name, position: [x, 0, 0], attachment: { kind: 'reflection-probe', size: [2, 2, 2] } });
+		scene.add(n);
+		return n;
+	};
+	const captured = (): string[] => backend.recordedPasses.filter((p) => p.label === 'ReflectionCapture').map(() => '');
+	const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+	const frame = async (): Promise<number> => {
+		const before = captured().length;
+		renderer.render(scene, cam, 1);
+		await settle();
+		return (captured().length - before) / 6;
+	};
+
+	assert.equal(await bakeReflectionProbes(scene, renderer, { size: 32 }), 0, 'a bake with no probes yet');
+	assert.equal(atlases.length, 0, 'makes no atlas');
+	const a = probe('A', 0);
+	assert.equal(await frame(), 1, 'a probe added later is captured after the first frame that draws it');
+	assert.deepEqual([atlases.length, atlases[0]!.width], [1, 2 * 102], 'in an atlas with room for twice the probes');
+	probe('B', 0.5);
+	assert.equal(await frame(), 1, 'the next one takes the free place: only it is captured');
+	assert.equal(atlases.length, 1);
+	const c = probe('C', -0.5);
+	assert.equal(await frame(), 3, 'past the room, the atlas grows and every probe moves, so is captured again');
+	assert.deepEqual([atlases.length, atlases[1]!.width], [2, 6 * 102]);
+	assert.equal(await frame(), 0, 'then nothing until something changes');
+	a.parent!.remove(a);
+	c.visible = false;
+	probe('D', 1);
+	probe('E', 1.5);
+	probe('F', 2);
+	assert.equal(await frame(), 3, 'three more fit without growing');
+	assert.equal(atlases.length, 2);
+	assert.equal(updateReflectionProbes(scene, [probe('G', 3)]), 1, "updateReflectionProbes places a new probe too: in the place A, removed from the scene, gave up (hidden C keeps its)");
+	assert.equal(atlases.length, 2);
+	assert.equal(updateReflectionProbes(scene, [probe('H', 4)]), 7, 'growing again captures every probe placed, hidden ones too');
+	assert.deepEqual([atlases.length, atlases[2]!.width], [3, 14 * 102]);
+});
+
+test('Local light probes (radius): each draw lists every probe that reaches its bounds, in a table the shader blends per pixel', async () => {
+	await useExtraMaps();
+	const backend = new HeadlessMockBackend();
+	const shaders: ShaderDescriptor[] = [];
+	const createShader = backend.createShader.bind(backend);
+	backend.createShader = (d) => (shaders.push(d), createShader(d));
+	const pipes: Array<Parameters<typeof backend.createPipeline>[0]> = [];
+	const createPipeline = backend.createPipeline.bind(backend);
+	backend.createPipeline = (d) => (pipes.push(d), createPipeline(d));
+	const blends = new Map<string, Float32Array | null>();
+	const setObject = backend.setObjectUniforms.bind(backend);
+	backend.setObjectUniforms = (m, n, probe) => {
+		blends.set(`${m[12]},${m[14]}`, probe ? new Float32Array(probe) : null);
+		setObject(m, n, probe);
+	};
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 40], attachment: { kind: 'camera', fovRad: 1.5, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.5));
+	const lit = registerMaterial(scene, 'Lit', lambertMaterial({}));
+	const flat = registerMaterial(scene, 'Flat', unlitMaterial({}));
+	const k = 2 * Math.sqrt(Math.PI);
+	const even = (c: number[]): Float32Array => Float32Array.from({ length: 27 }, (_, i) => (i < 3 ? c[i]! * k : 0));
+	scene.add(new SceneNode({ name: 'Sky', attachment: { kind: 'light-probe', sh: even([1, 1, 1]), intensity: 1 } }));
+	scene.add(new SceneNode({ name: 'Red', position: [-6, 0, 0], attachment: { kind: 'light-probe', sh: even([1, 0, 0]), intensity: 1, radius: 4 } }));
+	scene.add(new SceneNode({ name: 'Blue', position: [6, 0, 0], attachment: { kind: 'light-probe', sh: even([0, 0, 1]), intensity: 2, radius: 4 } }));
+	scene.add(new SceneNode({ name: 'Green', position: [0, 0, 10], attachment: { kind: 'light-probe', sh: even([0, 1, 0]), intensity: 1, radius: 8 } }));
+	scene.add(new SceneNode({ name: 'Red2', position: [2, 0, 10], attachment: { kind: 'light-probe', sh: even([1, 0, 0]), intensity: 1, radius: 8 } }));
+	const at = (x: number, z: number, material = lit): void => {
+		scene.add(new SceneNode({ name: `M${x},${z}`, position: [x, 0, z], attachment: { kind: 'mesh', geometry: box, material, castShadow: false, receiveShadow: false } }));
+	};
+	for (const [x, z] of [[-6, 0], [5, 0], [0, 0], [-2.5, 0], [1, 10]] as const) at(x, z);
+	at(-6, -1, flat);
+	renderer.render(scene, cam, 1);
+
+	const near = (a: ArrayLike<number>, b: ArrayLike<number>, eps = 1e-4): boolean => Array.from(b).every((v, i) => Math.abs(a[i]! - v) <= eps);
+	/** The probes a draw carries: per slot its position, radius and first factor (the even probes' color times intensity). */
+	const carried = (x: number, z: number): Array<{ at: number[]; radius: number; rgb: number[] }> => {
+		const range = blends.get(`${x},${z}`)!;
+		const t = backend.lastLightProbes!;
+		assert.ok(range && range.length === 4, `mesh at ${x},${z} carries a probe list`);
+		assert.equal(t.length % 4096, 0, 'the table is whole rows of 1024 texels');
+		const out: Array<{ at: number[]; radius: number; rgb: number[] }> = [];
+		for (let k = range[0]!; k < range[0]! + range[1]!; k++) {
+			const o = t[4 * k]! * 4;
+			assert.ok(near(t.subarray(o + 7, o + 31), new Array(24).fill(0)), 'even probes have no higher terms');
+			const r = (v: number): number => Math.round(v * 1e4) / 1e4 + 0;
+			out.push({ at: [...t.subarray(o, o + 3)].map(r), radius: r(t[o + 3]!), rgb: [...t.subarray(o + 4, o + 7)].map(r) });
+		}
+		return out;
+	};
+	assert.deepEqual(carried(-6, 0), [{ at: [-6, 0, 0], radius: 4, rgb: [1, 0, 0] }], 'a mesh at a probe carries only it');
+	assert.deepEqual(carried(5, 0), [{ at: [6, 0, 0], radius: 4, rgb: [0, 0, 2] }], 'with its intensity');
+	assert.deepEqual(carried(0, 0), [], 'a mesh no local probe reaches carries none: the scene-wide probe lights it alone');
+	assert.deepEqual(carried(-2.5, 0).map((p) => p.at), [[-6, 0, 0]], 'a probe reaching only part of the mesh is carried');
+	assert.deepEqual(carried(1, 10).map((p) => p.rgb), [[0, 1, 0], [1, 0, 0]], 'overlapping probes are both carried');
+	assert.equal(blends.get('-6,-1'), null, 'unlit meshes carry no probes');
+	assert.ok(near(backend.lastFrameUniforms!.subarray(FRAME_LAYOUT.probe, FRAME_LAYOUT.probe + 3), [1, 1, 1]), 'the frame block holds only the scene-wide probe');
+	const lambert = shaders.find((d) => d.wgsl.includes('obj.probe'))!;
+	assert.match(lambert.wgsl, /normalMatrix: mat4x4f,\n  probe: vec4f,\n\}/);
+	assert.match(lambert.wgsl, /@group\(2\) @binding\(1\) var probeTex: texture_2d<f32>;[\s\S]*textureLoad\(probeTex, vec2i\(k % 1024, k \/ 1024\), 0\)/);
+	assert.match(lambert.wgsl, /fn probeLight\(N: vec3f, P: vec3f\) -> vec3f \{[\s\S]*distance\(P, s\.xyz\) \/ s\.w[\s\S]*return \(frame\.probe\[0\]\.xyz[^;]*\) \* \(1\.0 - min\(total, 1\.0\)\) \+ near \/ max\(total, 1\.0\);/);
+	assert.match(lambert.wgsl, /let indirect = \(ambientAt\(N\) \+ max\(probeLight\(N, in\.worldPos\), vec3f\(0\.0\)\)\) \* ao;/);
+	assert.match(lambert.glslFragment, /uniform vec4 u_objProbe;\nuniform highp sampler2D u_probeTex;[\s\S]*texelFetch\(u_probeTex, ivec2\(k % 1024, k \/ 1024\), 0\)[\s\S]*vec3 probeLight\(vec3 N, vec3 P\)[\s\S]*probeLight\(N, v_worldPos\)/);
+
+	// There's no limit: a mesh that 40 probes reach lists all 40, and the table grows past one row.
+	for (let d = 1; d <= 40; d++) scene.add(new SceneNode({ name: `Near${d}`, position: [20 + d / 4, 0, 0], attachment: { kind: 'light-probe', sh: even([d, 0, 0]), intensity: 1, radius: 30 } }));
+	for (let i = 0; i < 300; i++) at(20 + (i % 20) / 10, 0.01 * i);
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(carried(20, 0).map((p) => p.rgb[0]!).sort((a, b) => a - b), Array.from({ length: 40 }, (_, d) => d + 1));
+	assert.ok(pipes.some((d) => d.localProbes) && pipes.every((d) => !d.localProbes || !d.shadowPass), 'the pipeline asks the backend to bind the table');
+	assert.ok(backend.lastLightProbes!.length > 4096, 'over 1024 texels take more rows');
+
+	// Without local probes, no draw carries a blend and the shaders don't read one.
+	for (const n of scene.root.children) if (n.attachment?.kind === 'light-probe' && n.attachment.radius) n.visible = false;
+	blends.clear();
+	shaders.length = 0;
+	backend.lastLightProbes = null;
+	renderer.render(scene, cam, 1);
+	assert.ok([...blends.values()].every((b) => b === null));
+	assert.equal(backend.lastLightProbes, null, 'no table is uploaded without local probes');
+	assert.ok(shaders.every((d) => !d.wgsl.includes('obj.probe')));
+});
+
+// ---- decodeEXR ----
+
+/** The float a half-float rounding of `v` gives. */
+function asHalf(v: number): number {
+	const b = halfBits(v), e = (b >> 10) & 31, m = b & 1023, s = b & 0x8000 ? -1 : 1;
+	return e === 0 ? s * m * 2 ** -24 : e === 31 ? (m ? NaN : s * Infinity) : s * (1 + m / 1024) * 2 ** (e - 15);
+}
+const RGBA = [{ name: 'A' }, { name: 'B' }, { name: 'G' }, { name: 'R' }] as const;
+/** A, B, G, R values a smooth image has (B44 keeps them exactly; PXR24's floats too: their low 8 bits are 0). */
+const smooth = (c: number, x: number, y: number): number => (c === 0 ? 1 - x / 256 : c === 1 ? 0.25 + x / 64 + y / 128 : c === 2 ? 2 + (x + y) / 32 : 0.5 + x / 256 - y / 512);
+/** Asserts a decoded image's RGBA at every pixel, from `want(x, y)` (data-window coordinates). */
+function assertPixels(t: TextureData, want: (x: number, y: number) => readonly number[], label: string, tol = 0): void {
+	const d = t.data as Float32Array;
+	for (let y = 0; y < t.height; y++)
+		for (let x = 0; x < t.width; x++) {
+			const w = want(x, y);
+			for (let k = 0; k < 4; k++) {
+				const got = d[(y * t.width + x) * 4 + k]!;
+				const ok = tol ? Math.abs(got - w[k]!) <= tol * Math.max(Math.abs(w[k]!), 1e-3) : Object.is(got, w[k]!);
+				if (!ok) assert.fail(`${label}: pixel ${x}, ${y} channel ${k}: ${got}, wanted ${w[k]}`);
+			}
+		}
+}
+
+test('decodeEXR: every compression OpenEXR has, scanline and tiled, half, float and uint channels, line order and data windows', () => {
+	const at = (c: number, x: number, y: number): number => asHalf(smooth(c, x, y));
+	// A data window that starts off the origin (and below it), odd sizes: partial blocks and chunks everywhere.
+	const window = [3, -2, 39, 38] as const;
+	const want = (x: number, y: number): number[] => [at(3, x + 3, y - 2), at(2, x + 3, y - 2), at(1, x + 3, y - 2), at(0, x + 3, y - 2)];
+	const sizes = new Map<string, number>();
+	for (const [name, compression] of Object.entries({ NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44, B44A })) {
+		const file = writeEXR([{ channels: RGBA, compression, data: window, value: smooth }]);
+		sizes.set(name, file.length);
+		const t = decodeEXR(file);
+		assert.deepEqual([t.width, t.height, t.format, t.wrapS, t.wrapT, t.mipmaps, t.cube], [37, 41, 'rgba16float', 'repeat', 'clamp-to-edge', undefined, undefined], name);
+		assert.ok(t.data instanceof Float32Array);
+		assertPixels(t, want, name);
+		// Last line first in the file: the same image.
+		assertPixels(decodeEXR(writeEXR([{ channels: RGBA, compression, data: window, value: smooth, decreasing: true }])), want, `${name}, decreasing`);
+		// Tiled, with partial tiles at the right and bottom.
+		assertPixels(decodeEXR(writeEXR([{ channels: RGBA, compression, data: window, value: smooth, tiles: { w: 16, h: 12 } }])), want, `${name}, tiled`);
+	}
+	// The codecs really compressed (a chunk that doesn't shrink is stored as it is, and read that way too).
+	for (const name of ['RLE', 'ZIPS', 'ZIP', 'PIZ', 'PXR24', 'B44', 'B44A']) assert.ok(sizes.get(name)! < sizes.get('NONE')! * 0.6, `${name}: ${sizes.get(name)} bytes`);
+	assert.ok(sizes.get('B44A')! < sizes.get('B44')!, 'B44A stores the flat alpha blocks in 3 bytes');
+
+	// B44 on negative values (their bits run the other way in its ordered form).
+	const neg = (c: number, x: number, y: number): number => -(c + 1) * (1 + x / 64 + y / 128);
+	for (const compression of [B44, B44A]) {
+		const t = decodeEXR(writeEXR([{ channels: RGBA.slice(1), compression, data: [0, 0, 13, 9], value: neg }]));
+		assertPixels(t, (x, y) => [neg(2, x, y), neg(1, x, y), neg(0, x, y)].map(asHalf).concat(1), `negative B44 (${compression})`);
+	}
+	// B44 on perceptually linear channels: stored as exp(x / 8), read back with 8 log(x).
+	const pl = [{ name: 'B', pLinear: true }, { name: 'G', pLinear: true }, { name: 'R', pLinear: true }];
+	const plv = (c: number, x: number, y: number): number => (c + 1) * 2 + x / 4 - y / 8;
+	for (const compression of [B44, B44A]) {
+		const t = decodeEXR(writeEXR([{ channels: pl, compression, data: [0, 0, 11, 9], value: plv }]));
+		assertPixels(t, (x, y) => [plv(2, x, y), plv(1, x, y), plv(0, x, y), 1], `pLinear B44 (${compression})`, 2e-2);
+	}
+
+	// Float and uint channels: exact for every lossless codec (PXR24's floats keep their top 24 bits, which these fill).
+	const floats = [{ name: 'B', type: 2 }, { name: 'G', type: 2 }, { name: 'R', type: 0 }] as const;
+	const fv = (c: number, x: number, y: number): number => (c === 2 ? x * 1000 + y : Math.fround((c + 1) * 1e6 + x * 4096 - y * 256));
+	for (const compression of [NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44]) {
+		const t = decodeEXR(writeEXR([{ channels: floats, compression, data: [0, 0, 20, 18], value: fv }]));
+		assertPixels(t, (x, y) => [fv(2, x, y), fv(1, x, y), fv(0, x, y), 1], `float and uint, compression ${compression}`);
+	}
+});
+
+test('decodeEXR: DWAA and DWAB (versions 1 and 2, Huffman or deflate AC), their DCT, color sets, RLE and zlib channels', () => {
+	const ZIG = [0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63];
+	// Per component (0 Y', 1 Cb, 2 Cr) and block: a DC and one AC term at natural index k. The DC gives Y' an
+	// eighth of its value, from 0.25 up to about 0.6: where OpenEXR's toLinear curve is pow(v, 2.2).
+	const coef = (m: number, x: number, y: number) => ({ dc: [2 + x / 32 + y / 256, 0.3 - x / 200, -0.2 + y / 300][m]!, k: 1 + ((x / 8 + 2 * (y / 8) + m) % 20), v: [0.5, -0.25, 0.125][m]! });
+	// The AC codes: skip to the term's zig-zag place, the term, the end of the block.
+	const ac = (k: number, v: number): number[] => [...(ZIG[k]! > 1 ? [0xff00 | (ZIG[k]! - 1)] : []), halfBits(v), 0xff00];
+	const component: Record<number, number> = { 1: 2, 2: 1, 3: 0 };
+	const dct = (c: number, x: number, y: number) => {
+		const q = coef(component[c]!, x, y);
+		return { dc: halfBits(q.dc), ac: ac(q.k, q.v) };
+	};
+	// OpenEXR's toLinear curve, on half floats.
+	const lin = (v: number): number => {
+		const a = Math.abs(asHalf(v));
+		return asHalf(Math.sign(v) * (a <= 1 ? a ** 2.2 : Math.exp(2.2 * (a - 1))));
+	};
+	// What OpenEXR gives: a float64 inverse DCT, then Y'CbCr to RGB, then the half rounding and the toLinear curve.
+	const expected = (x: number, y: number): number[] => {
+		const [Y, Cb, Cr] = [0, 1, 2].map((m) => {
+			const q = coef(m, x & ~7, y & ~7);
+			const F = new Array<number>(64).fill(0);
+			F[0] = asHalf(q.dc);
+			F[q.k] = asHalf(q.v);
+			let s = 0;
+			for (let v = 0; v < 8; v++) for (let u = 0; u < 8; u++) s += (((u ? 1 : Math.SQRT1_2) * (v ? 1 : Math.SQRT1_2)) / 4) * F[v * 8 + u]! * Math.cos(((2 * (x & 7) + 1) * u * Math.PI) / 16) * Math.cos(((2 * (y & 7) + 1) * v * Math.PI) / 16);
+			return s;
+		}) as [number, number, number];
+		return [lin(Y + 1.5747 * Cr), lin(Y - 0.1873 * Cb - 0.4682 * Cr), lin(Y + 1.8556 * Cb), asHalf(0.5 + x / 64 - y / 256)];
+	};
+	const alpha = (c: number, x: number, y: number): number => (c === 0 ? 0.5 + x / 64 - y / 256 : 0);
+	for (const compression of [DWAA, DWAB])
+		for (const version of [1, 2] as const)
+			for (const huffman of [false, true]) {
+				const label = `${compression === DWAA ? 'DWAA' : 'DWAB'} v${version}${huffman ? ', Huffman AC' : ''}`;
+				// 300 lines: more than one DWAB chunk, partial 8×8 blocks at the edges.
+				const t = decodeEXR(writeEXR([{ channels: RGBA, compression, data: [0, 0, 43, 299], value: alpha, dwa: { version, huffman, dct } }]));
+				assertPixels(t, expected, label, 2.5e-3);
+				// Alpha went through RLE: exact.
+				for (let i = 3; i < t.data.length; i += 4 * 97) assert.equal(t.data[i], asHalf(alpha(0, ((i - 3) / 4) % 44, Math.floor((i - 3) / 4 / 44))));
+			}
+	// Version 2 rules that store alpha with zlib instead (OpenEXR's UNKNOWN scheme), and a lone lossy Y'.
+	const rules = [['R', 1, 1, 0, false], ['G', 1, 1, 1, false], ['B', 1, 1, 2, false], ['A', 0, 1, -1, false]] as const;
+	const t = decodeEXR(writeEXR([{ channels: RGBA, compression: DWAA, data: [0, 0, 15, 15], value: alpha, dwa: { rules, dct } }]));
+	assertPixels(t, expected, 'DWA alpha with zlib', 2.5e-3);
+	// A DC alone is 1/8 of its value everywhere in the block, then the curve: here past 1, where it's
+	// exp(2.2 (v - 1)) and a half float's step in v moves the result by 0.2 %.
+	// Two RLE channels (A, and m.A: a layer's alpha), then two zlib ones: each channel's data after the one
+	// before's, an RLE channel's in a plane per byte. The second is read back as layer m's alpha.
+	const two = [{ name: 'A' }, { name: 'B' }, { name: 'G' }, { name: 'R' }, { name: 'm.A' }];
+	const mask = (x: number, y: number): number => ((x * 7 + y * 3) % 11) / 4;
+	const masked = (c: number, x: number, y: number): number => (c === 0 ? alpha(0, x, y) : c === 4 ? mask(x, y) : 0);
+	for (const scheme of [2, 0]) {
+		const file = writeEXR([{ channels: two, compression: scheme ? DWAA : DWAB, data: [0, 0, 15, 15], value: masked, dwa: { rules: [...rules.slice(0, 3), ['A', scheme, 1, -1, false]], dct } }]);
+		assertPixels(decodeEXR(file), expected, `DWA with two ${scheme ? 'RLE' : 'zlib'} channels`, 2.5e-3);
+		assertPixels(decodeEXR(file, { layer: 'm' }), (x, y) => [0, 0, 0, mask(x, y)], `DWA with two ${scheme ? 'RLE' : 'zlib'} channels, the second`);
+	}
+	// A color set is stored perceptually even when its channels say pLinear (OpenEXR's CSC decoder ignores the
+	// flag); a lone DCT channel with pLinear set skips the curve.
+	const plSet = [{ name: 'A' }, { name: 'B', pLinear: true }, { name: 'G', pLinear: true }, { name: 'R', pLinear: true }];
+	assertPixels(decodeEXR(writeEXR([{ channels: plSet, compression: DWAA, data: [0, 0, 15, 15], value: alpha, dwa: { dct } }])), expected, 'DWA pLinear color set', 2.5e-3);
+	const plY = decodeEXR(writeEXR([{ channels: [{ name: 'Y', pLinear: true }], compression: DWAA, data: [0, 0, 15, 7], dwa: { dct: (_c, x) => ({ dc: halfBits(9 + x), ac: [0xff00] }) } }]));
+	assertPixels(plY, (x) => { const v = asHalf((9 + (x & ~7)) / 8); return [v, v, v, 1]; }, 'DWA pLinear Y', 1e-3);
+	const gray = decodeEXR(writeEXR([{ channels: [{ name: 'Y' }], compression: DWAB, data: [0, 0, 23, 7], dwa: { dct: (_c, x) => ({ dc: halfBits(9 + x), ac: [0xff00] }) } }]));
+	assertPixels(gray, (x) => { const v = lin((9 + (x & ~7)) / 8); return [v, v, v, 1]; }, 'DWA Y alone', 5e-3);
+	assert.ok(gray.data[4 * 16]! > 7, 'the curve past 1');
+});
+
+test('decodeEXR: mip levels, display windows, multi-part files, layers, luminance-chroma, deep images and cube environments', () => {
+	// Tiled mipmaps, rounding down: each level comes along, at its size.
+	const level = (c: number, x: number, y: number, l: number): number => (c === 0 ? 1 : asHalf(l + x / 16 + y / 64 + c / 4));
+	const mip = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1 }, value: (c, x, y, l) => level(c, x, y, l) }]));
+	assert.deepEqual([mip.width, mip.height, mip.mipmaps?.map((m) => m.length / 4)], [13, 9, [6 * 4, 3 * 2, 1 * 1]]);
+	mip.mipmaps!.forEach((m, k) => {
+		const w = [6, 3, 1][k]!;
+		for (let i = 0; i < m.length / 4; i++) assert.equal(m[i * 4], level(3, i % w, Math.floor(i / w), k + 1), `level ${k + 1}`);
+	});
+	// Ripmaps: the GPU's mip level l is ripmap level l both ways (past an axis's last level, its last: 16 × 4 has 5
+	// levels across, 3 down).
+	const rip = (c: number, lx: number, ly: number): number => (c === 0 ? 1 : asHalf(lx + ly / 8 + c / 32));
+	for (const [w, h, sizes] of [[13, 9, [[6, 4], [3, 2], [1, 1]]], [16, 4, [[8, 2], [4, 1], [2, 1], [1, 1]]]] as const) {
+		const t = decodeEXR(writeEXR([{ channels: RGBA, compression: PIZ, data: [0, 0, w - 1, h - 1], tiles: { w: 4, h: 4, mode: 2 }, value: (c, _x, _y, lx, ly) => rip(c, lx, ly) }]));
+		assert.deepEqual(t.mipmaps?.map((m) => m.length / 4), sizes.map(([a, b]) => a * b), `ripmap ${w} × ${h} mips`);
+		t.mipmaps!.forEach((m, k) => {
+			const want = [rip(3, k + 1, Math.min(k + 1, Math.floor(Math.log2(h)))), rip(2, k + 1, Math.min(k + 1, Math.floor(Math.log2(h)))), rip(1, k + 1, Math.min(k + 1, Math.floor(Math.log2(h)))), 1];
+			for (let i = 0; i < m.length; i++) assert.equal(m[i], want[i % 4], `ripmap ${w} × ${h} mip ${k + 1}`);
+		});
+		assertPixels(t, () => [rip(3, 0, 0), rip(2, 0, 0), rip(1, 0, 0), 1], `ripmap ${w} × ${h} level 0`);
+	}
+	// Any one level, as stored (no mipmaps): a ripmap's [x, y], a mip level n.
+	const ripFile = writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 2 }, value: (c, _x, _y, lx, ly) => rip(c, lx, ly) }]);
+	const r20 = decodeEXR(ripFile, { level: [2, 0] });
+	assert.deepEqual([r20.width, r20.height, r20.mipmaps], [3, 9, undefined]);
+	assertPixels(r20, () => [rip(3, 2, 0), rip(2, 2, 0), rip(1, 2, 0), 1], 'ripmap level [2, 0]');
+	const r03 = decodeEXR(ripFile, { level: [0, 3] });
+	assert.deepEqual([r03.width, r03.height], [13, 1]);
+	assertPixels(r03, () => [rip(3, 0, 3), rip(2, 0, 3), rip(1, 0, 3), 1], 'ripmap level [0, 3]');
+	const m2 = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1 }, value: (c, x, y, l) => level(c, x, y, l) }]), { level: 2 });
+	assert.deepEqual([m2.width, m2.height, m2.mipmaps], [3, 2, undefined]);
+	assertPixels(m2, (x, y) => [level(3, x, y, 2), level(2, x, y, 2), level(1, x, y, 2), 1], 'mip level 2');
+	assert.throws(() => decodeEXR(ripFile, { level: [4, 0] }), /no level \[4,0\] \(it has 4 × 4 ripmap levels, \[x, y\]\)/);
+	assert.throws(() => decodeEXR(ripFile, { level: 1 }), /no level 1 /);
+	assert.throws(() => decodeEXR(writeEXR([{ channels: RGBA, data: [0, 0, 3, 3], value: smooth }]), { level: 1 }), /no level 1 \(it has one level, 0\)/);
+	assert.throws(() => decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1 }, value: () => 0 }]), { level: [1, 0] }), /mip levels 0 to 3/);
+
+	// Mip levels rounded up: as stored when their sizes are the GPU's (a power of two)...
+	const up16 = decodeEXR(writeEXR([{ channels: RGBA, compression: PIZ, data: [0, 0, 15, 7], tiles: { w: 4, h: 4, mode: 1, round: 1 }, value: (c, x, y, l) => level(c, x, y, l) }]));
+	assert.deepEqual(up16.mipmaps?.map((m) => m.length / 4), [8 * 4, 4 * 2, 2 * 1, 1 * 1]);
+	up16.mipmaps!.forEach((m, k) => {
+		const w = 8 >> k;
+		for (let i = 0; i < m.length / 4; i++) assert.equal(m[i * 4], level(3, i % w, Math.floor(i / w), k + 1), `rounded-up level ${k + 1}`);
+	});
+	// ...else resampled to them: 13 × 9 stores 7 × 5, 4 × 3, 2 × 2, 1 × 1; the GPU wants 6 × 4, 3 × 2, 1 × 1.
+	const flat = (c: number, l: number): number => (c === 0 ? 1 : asHalf(l + c / 4));
+	const up13 = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1, round: 1 }, value: (c, _x, _y, l) => flat(c, l) }]));
+	assert.deepEqual(up13.mipmaps?.map((m) => m.length / 4), [6 * 4, 3 * 2, 1 * 1]);
+	up13.mipmaps!.forEach((m, k) => {
+		for (let i = 0; i < m.length; i++) assert.ok(Math.abs(m[i]! - [flat(3, k + 1), flat(2, k + 1), flat(1, k + 1), 1][i % 4]!) < 1e-6, `resampled level ${k + 1}`);
+	});
+	const stored = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1, round: 1 }, value: (c, _x, _y, l) => flat(c, l) }]), { level: 1 });
+	assert.deepEqual([stored.width, stored.height], [7, 5], 'level 1 as stored, rounded up');
+
+	// The display window is the image; past the data window, transparent black.
+	const shown = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [2, 1, 9, 4], display: [0, 0, 11, 5], value: smooth }]));
+	assert.deepEqual([shown.width, shown.height], [12, 6]);
+	assertPixels(shown, (x, y) => (x < 2 || x > 9 || y < 1 || y > 4 ? [0, 0, 0, 0] : [3, 2, 1, 0].map((c) => asHalf(smooth(c, x, y)))), 'display window');
+	const cropped = decodeEXR(writeEXR([{ channels: RGBA, data: [0, 0, 9, 9], display: [5, 6, 7, 7], value: smooth }]));
+	assertPixels(cropped, (x, y) => [3, 2, 1, 0].map((c) => asHalf(smooth(c, x + 5, y + 6))), 'display window inside the data window');
+
+	// Multi-part: the first image part by default (not the deep one before it), or one by index or name.
+	const parts: WPart[] = [
+		{ name: 'depth', channels: [{ name: 'Z', type: 2 }], data: [0, 0, 3, 3], deep: { count: () => 1, value: () => 1 } },
+		{ name: 'beauty', channels: RGBA, compression: PIZ, data: [0, 0, 5, 4], value: smooth },
+		{ name: 'other', channels: RGBA, compression: ZIP, tiles: { w: 4, h: 4 }, data: [0, 0, 5, 4], value: (c) => c / 4 },
+	];
+	const multi = writeEXR(parts);
+	assertPixels(decodeEXR(multi), (x, y) => [3, 2, 1, 0].map((c) => asHalf(smooth(c, x, y))), 'multi-part default');
+	assertPixels(decodeEXR(multi, { part: 'other' }), () => [0.75, 0.5, 0.25, 0], 'multi-part by name');
+	assertPixels(decodeEXR(multi, { part: 2 }), () => [0.75, 0.5, 0.25, 0], 'multi-part by index');
+	assert.throws(() => decodeEXR(multi, { part: 'nope' }), /no part "nope" \(it has 3: "depth", "beauty", "other"\)/);
+	assert.throws(() => decodeEXR(multi, { part: 0 }), /no color channels \(it has: Z\)/);
+
+	// Layers: the channels with no layer by default, or a named one; a file whose color is all in a layer reads it.
+	const layered = [{ name: 'B' }, { name: 'G' }, { name: 'R' }, { name: 'left.B' }, { name: 'left.G' }, { name: 'left.R' }];
+	const byLayer = (c: number): number => [0.1, 0.2, 0.3, 0.4, 0.5, 0.6][c]!;
+	const lf = writeEXR([{ channels: layered, compression: ZIPS, data: [0, 0, 2, 2], value: byLayer }]);
+	assertPixels(decodeEXR(lf), () => [0.3, 0.2, 0.1, 1].map(asHalf), 'no layer');
+	assertPixels(decodeEXR(lf, { layer: 'left' }), () => [0.6, 0.5, 0.4, 1].map(asHalf), 'layer left');
+	assert.throws(() => decodeEXR(lf, { layer: 'right' }), /no layer "right" \(it has: \(none\), left\)/);
+	assertPixels(decodeEXR(writeEXR([{ channels: layered.slice(3), data: [0, 0, 2, 2], value: (c) => byLayer(c + 3) }])), () => [0.6, 0.5, 0.4, 1].map(asHalf), 'only a layer');
+
+	// Luminance-chroma: Y, with RY and BY at half resolution each way (chroma that's linear in x and y, so
+	// bilinear upsampling gives it back), turned to RGB with the chromaticities' luminance weights.
+	const yc = [{ name: 'BY', xs: 2, ys: 2 }, { name: 'RY', xs: 2, ys: 2 }, { name: 'Y' }];
+	const Yv = (x: number, y: number): number => 0.5 + x / 20 + y / 40;
+	const ry = (x: number, y: number): number => 0.2 - x / 50 + y / 100;
+	const by = (x: number, y: number): number => -0.1 + x / 80 - y / 60;
+	const ycValue = (c: number, x: number, y: number): number => (c === 0 ? by(x, y) : c === 1 ? ry(x, y) : Yv(x, y));
+	const rgbOf = (x: number, y: number, w: readonly number[]): number[] => {
+		const r = (ry(x, y) + 1) * Yv(x, y), b = (by(x, y) + 1) * Yv(x, y);
+		return [r, (Yv(x, y) - r * w[0]! - b * w[2]!) / w[1]!, b, 1];
+	};
+	// 9 × 7: the last column and row hold chroma samples, so there's nothing to extrapolate.
+	const rec709 = [0.212639, 0.715169, 0.072192];
+	assertPixels(decodeEXR(writeEXR([{ channels: yc, compression: PIZ, data: [0, 0, 8, 6], value: ycValue }])), (x, y) => rgbOf(x, y, rec709), 'Y, RY, BY (Rec. 709)', 3e-3);
+	// OpenEXR's XYZ "primaries" (red and blue at y = 0): green is Y.
+	const xyz = [1, 0, 0, 1, 0, 0, 1 / 3, 1 / 3];
+	assertPixels(decodeEXR(writeEXR([{ channels: yc, compression: ZIP, data: [0, 0, 8, 6], chroma: xyz, value: ycValue }])), (x, y) => rgbOf(x, y, [0, 1, 0]), 'Y, RY, BY (XYZ)', 3e-3);
+	assertPixels(decodeEXR(writeEXR([{ channels: [{ name: 'Y' }], data: [0, 0, 3, 3], value: (_c, x) => x / 4 }])), (x) => [x / 4, x / 4, x / 4, 1], 'Y alone: gray');
+
+	// Deep: each pixel's samples, sorted by depth and composited front to back (premultiplied color).
+	const deep = decodeEXR(
+		writeEXR([
+			{
+				channels: [{ name: 'A' }, { name: 'B' }, { name: 'G' }, { name: 'R' }, { name: 'Z', type: 2 }],
+				compression: ZIP,
+				data: [0, 0, 5, 20],
+				deep: {
+					// None, one or two samples; the farther one written first.
+					count: (x) => x % 3,
+					value: (c, x, _y, s) => {
+						const front = (x % 3 === 2 ? 1 - s : s) === 0;
+						return c === 4 ? (front ? 1 : 5) : c === 0 ? (front ? 0.5 : 1) : front ? 0.25 * c : 0.125;
+					},
+				},
+			},
+		]),
+	);
+	assertPixels(
+		deep,
+		// Nothing; the front sample alone; the front one over the back one.
+		(x) => (x % 3 === 0 ? [0, 0, 0, 0] : x % 3 === 1 ? [0.75, 0.5, 0.25, 0.5] : [0.75 + 0.0625, 0.5 + 0.0625, 0.25 + 0.0625, 1]),
+		'deep',
+	);
+
+	// A cube environment (OpenEXR's six faces, one under another) becomes a cube texture, each GPU texel taking
+	// the pixel nearest its direction, turned as ather3d turns a lat-long image. Each pixel here stores its
+	// direction as OpenEXR defines it (ImfCubeMap's direction()).
+	const s = 4;
+	const exrDir = (px: number, py: number): number[] => {
+		const f = Math.floor(py / s), ly = py - f * s;
+		const [u, v] = f === 0 ? [s - 1 - ly, px] : f === 1 ? [s - 1 - ly, s - 1 - px] : f === 2 ? [px, s - 1 - ly] : f === 3 ? [px, ly] : f === 4 ? [s - 1 - px, s - 1 - ly] : [px, s - 1 - ly];
+		const [a, b] = [(u / (s - 1)) * 2 - 1, (v / (s - 1)) * 2 - 1];
+		const d = f < 2 ? [f ? -1 : 1, a, b] : f < 4 ? [a, f === 2 ? 1 : -1, b] : [a, b, f === 4 ? 1 : -1];
+		const l = Math.hypot(...d);
+		return d.map((c) => c / l);
+	};
+	const cube = decodeEXR(writeEXR([{ channels: [{ name: 'B', type: 2 }, { name: 'G', type: 2 }, { name: 'R', type: 2 }], compression: ZIP, data: [0, 0, s - 1, 6 * s - 1], envmap: 1, value: (c, x, y) => exrDir(x, y)[2 - c]! }]));
+	assert.deepEqual([cube.width, cube.height, cube.cube, cube.data.length], [s, s, true, s * s * 6 * 4]);
+	const all = Array.from({ length: 6 * s * s }, (_, i) => exrDir(i % s, Math.floor(i / s)));
+	for (let f = 0; f < 6; f++)
+		for (let i = 0; i < s * s; i++) {
+			const cx = (((i % s) + 0.5) / s) * 2 - 1, cy = ((Math.floor(i / s) + 0.5) / s) * 2 - 1;
+			// The GPU's direction of this texel (as pmrem's faceDir), and OpenEXR's for it: (-z, y, x).
+			const g = [[1, -cy, -cx], [-1, -cy, cx], [cx, 1, cy], [cx, -1, -cy], [cx, -cy, 1], [-cx, -cy, -1]][f]!;
+			const want = [-g[2]!, g[1]!, g[0]!];
+			const dot = (d: readonly number[]): number => d[0]! * want[0]! + d[1]! * want[1]! + d[2]! * want[2]!;
+			const nearest = all.reduce((best, d) => (dot(d) > dot(best) ? d : best));
+			const o = (f * s * s + i) * 4;
+			assert.deepEqual([...cube.data.subarray(o, o + 3)].map((v) => Math.fround(v)), nearest.map((v) => Math.fround(v)), `face ${f} texel ${i}`);
+		}
+	// A tiled cube's mip levels (six faces under one another, 4 × 24, 2 × 12, 1 × 6, ...) give the cube's mips.
+	const tiledCube = decodeEXR(writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, s - 1, 6 * s - 1], tiles: { w: 4, h: 4, mode: 1 }, envmap: 1, value: (c, _x, _y, l) => (c ? l + c / 4 : 1) }]));
+	assert.deepEqual([tiledCube.cube, tiledCube.mipmaps?.map((m) => m.length / 4)], [true, [2 * 2 * 6, 1 * 1 * 6]]);
+	tiledCube.mipmaps!.forEach((m, k) => {
+		for (let i = 0; i < m.length; i++) assert.equal(m[i], [k + 1 + 0.75, k + 1 + 0.5, k + 1 + 0.25, 1][i % 4], `cube mip ${k + 1}`);
+	});
+});
+
+test('decodeEXR: damaged, cut-short and unsupported files are refused with a clear error', () => {
+	const file = writeEXR([{ channels: RGBA, compression: ZIP, data: [0, 0, 20, 40], value: smooth }]);
+	assert.throws(() => decodeEXR(new TextEncoder().encode('#?RADIANCE\n')), /decodeEXR: not an OpenEXR file/);
+	const v1 = file.slice();
+	v1[4] = 1;
+	assert.throws(() => decodeEXR(v1), /OpenEXR version 1 is not supported/);
+	// Every cut: an ather3d error (never a RangeError, a hang or a half-decoded image).
+	for (let n = 0; n < file.length; n += 7) assert.throws(() => decodeEXR(file.subarray(0, n)), /^Error: ather3d: decodeEXR: /, `cut at ${n}`);
+	// Damaged bytes, in the header, the chunk table and the data, in files of each compression: decoded or refused.
+	let seed = 7;
+	const rnd = (): number => (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
+	for (const compression of [NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44A, DWAA]) {
+		const f = writeEXR([{ channels: RGBA, compression, data: [0, 0, 20, 40], value: smooth, ...(compression === DWAA ? { dwa: { dct: () => ({ dc: halfBits(2), ac: [0xff00] }) } } : {}) }]);
+		for (let k = 0; k < 40; k++) {
+			const b = f.slice();
+			for (let j = 0; j < 1 + (k % 4); j++) b[Math.floor(rnd() * b.length)] = Math.floor(rnd() * 256);
+			try {
+				decodeEXR(b);
+			} catch (e) {
+				assert.match(String(e), /^Error: ather3d: decodeEXR: /, `compression ${compression}, damage ${k}`);
+			}
+		}
+	}
+	// A deep chunk whose unpacked size isn't its samples' (here, asking for 4 GB): refused before allocating it.
+	const deepFile = writeEXR([{ channels: [{ name: 'A' }, { name: 'Z', type: 2 }], data: [0, 0, 3, 3], deep: { count: () => 1, value: () => 1 } }]);
+	const sizeAt = deepFile.length - (4 * 4 + 4 * 6) - 8;
+	assert.equal(new DataView(deepFile.buffer).getUint32(sizeAt, true), 4 * 6, 'the last chunk\'s unpacked size');
+	new DataView(deepFile.buffer).setUint32(sizeAt + 4, 1, true);
+	assert.throws(() => decodeEXR(deepFile), /deep chunk sizes do not match its sample counts/);
+	// ...and one whose sizes agree but claim more samples than an image may have pixels (2^27): refused before the
+	// data is inflated (a few hundred KB of zlib or Zstandard can claim, and inflate to, gigabytes).
+	const many = writeEXR([{ channels: [{ name: 'A' }], data: [0, 0, 0, 0], deep: { count: () => 1, value: () => 1 } }]);
+	const mv = new DataView(many.buffer), tableAt = many.length - 2 - 4;
+	mv.setInt32(tableAt, 2 ** 27 + 1, true);
+	mv.setUint32(tableAt - 8, (2 ** 27 + 1) * 2 % 2 ** 32, true);
+	mv.setUint32(tableAt - 4, Math.floor(((2 ** 27 + 1) * 2) / 2 ** 32), true);
+	assert.throws(() => decodeEXR(many), /deep image has too many samples \(over 2\^27\)/);
+	// Too large to decode: refused before anything is allocated.
+	const huge = writeEXR([{ channels: RGBA, data: [0, 0, 0, 0] }]);
+	const box = new TextEncoder().encode('dataWindow\0box2i\0');
+	const at = huge.findIndex((_, i) => box.every((c, j) => huge[i + j] === c)) + box.length + 4;
+	new DataView(huge.buffer).setInt32(at + 8, 99999, true);
+	new DataView(huge.buffer).setInt32(at + 12, 99999, true);
+	assert.throws(() => decodeEXR(huge), /image is too large \(100000 × 100000\)/);
+	assert.throws(() => decodeEXR(writeEXR([{ channels: [{ name: 'Z', type: 2 }], data: [0, 0, 1, 1] }])), /no color channels \(it has: Z\)/);
+});
+
+test('decodeEXR: Zstandard and HTJ2K (HTJ2K256, HTJ2K32, LJ2K), once useEXRZstd() and useEXRHTJ2K() add their decoders', () => {
+	const mixed = [{ name: 'A' }, { name: 'B', type: 2 }, { name: 'G' }, { name: 'R', type: 2 }] as const;
+	const zf = writeEXR([{ channels: mixed, compression: ZSTD, data: [0, 0, 20, 40], value: smooth }]);
+	// Before the call: a clear error naming it.
+	assert.throws(() => decodeEXR(zf), /ZSTD compression needs useEXRZstd\(\) first/);
+	assert.throws(() => decodeEXR(fromBase64(ht256EXR)), /HTJ2K256 compression needs useEXRHTJ2K\(\) first/);
+	assert.throws(() => decodeEXR(fromBase64(lj2kEXR)), /LJ2K compression needs useEXRHTJ2K\(\) first/);
+	useEXRZstd();
+	useEXRHTJ2K();
+
+	// ZSTD, in both of its formats (the second with rows stored as differences), on half and float rows (two
+	// segments), luminance-chroma (rows a line doesn't have), tiled mip levels and deep data: as the file stored
+	// uncompressed decodes.
+	const same = (a: TextureData, b: TextureData, label: string): void => {
+		assert.deepEqual([a.width, a.height, a.mipmaps?.length], [b.width, b.height, b.mipmaps?.length], label);
+		[a.data, ...(a.mipmaps ?? [])].forEach((d, i) => assert.deepEqual(d, [b.data, ...(b.mipmaps ?? [])][i], `${label} level ${i}`));
+	};
+	const yc = [{ name: 'BY', xs: 2, ys: 2 }, { name: 'RY', xs: 2, ys: 2 }, { name: 'Y' }];
+	const ycValue = (c: number, x: number, y: number): number => (c === 2 ? 0.5 + x / 20 + y / 40 : (c ? 0.2 : -0.1) + x / 80 - y / 60);
+	const deepPart = { channels: [{ name: 'A' }, { name: 'R' }, { name: 'Z', type: 2 }], data: [0, 0, 5, 20], deep: { count: (x: number, y: number) => (x + y) % 3, value: (c: number, x: number, _y: number, s: number) => (c === 2 ? 1 + s + x : c ? 0.25 : 0.5) } } as const;
+	const cases: Array<[string, Omit<WPart, 'compression' | 'zstd'>]> = [
+		['half and float', { channels: mixed, data: [0, 0, 20, 40], value: smooth }],
+		['half only', { channels: RGBA, data: [0, 0, 20, 4], value: smooth }],
+		['float only', { channels: mixed.filter((c) => 'type' in c), data: [0, 0, 40, 20], value: smooth }],
+		['luminance-chroma', { channels: yc, data: [0, 0, 40, 30], value: ycValue }],
+		['tiled mip levels', { channels: mixed, data: [0, 0, 12, 8], tiles: { w: 4, h: 4, mode: 1 }, value: (c, x, y, l) => smooth(c, x, y) + l }],
+		['deep', deepPart],
+	];
+	for (const [label, part] of cases)
+		for (const zstd of [{ format: 1 }, { format: 2 }, { format: 2, delta: true }] as const) {
+			const file = writeEXR([{ ...part, compression: ZSTD, zstd }]), plain = writeEXR([{ ...part, compression: NONE }]);
+			if (!part.deep) assert.ok(file.length < plain.length, `${label}: the chunks are compressed`);
+			same(decodeEXR(file), decodeEXR(plain), `ZSTD ${label} ${JSON.stringify(zstd)}`);
+		}
+
+	// HTJ2K, as OpenEXR wrote it. Lossless HTJ2K256 and HTJ2K32: exact.
+	const fh = (x: number, y: number, c: number): number => (((x * 5 + y * 3 + c * 7) % 23) - 11) / 8;
+	const ff = (x: number, y: number, c: number): number => Math.fround(fh(x, y, c) * 1000.25 + y * 0.5);
+	const ht256 = decodeEXR(fromBase64(ht256EXR));
+	assert.deepEqual([ht256.width, ht256.height], [21, 13]);
+	assertPixels(ht256, (x, y) => [fh(x, y, 3), fh(x, y, 2), fh(x, y, 1), fh(x, y, 0)], 'HTJ2K256');
+	const ht32 = decodeEXR(fromBase64(ht32EXR));
+	assert.deepEqual([ht32.width, ht32.height], [9, 40]);
+	assertPixels(ht32, (x, y) => [ff(x, y, 2), ff(x, y, 1), ff(x, y, 0), 1], 'HTJ2K32, two chunks');
+	const ycHT = [(x: number, y: number) => fh(x / 2, y / 2, 2) / 64, (x: number, y: number) => fh(x / 2, y / 2, 1) / 64, (x: number, y: number) => fh(x, y, 0) * 0.25 + 0.5];
+	same(decodeEXR(fromBase64(htYCEXR)), decodeEXR(writeEXR([{ channels: yc, data: [0, 0, 15, 11], value: (c, x, y) => ycHT[c]!(x, y) }])), 'HTJ2K32 luminance-chroma');
+	// Lossy LJ2K: close to what was written, and alpha (not a color) exact. Each decodes to the very image
+	// OpenEXR decodes (built to round each step, as on x86): checksums of it.
+	const fs = (x: number, y: number, c: number): number => 0.5 + 0.4 * Math.sin(x * 0.3 + c) * Math.cos(y * 0.2);
+	const checksum = (t: TextureData): string => {
+		let h = 0x811c9dc5;
+		for (const v of new Uint8Array((t.data as Float32Array).buffer)) h = Math.imul(h ^ v, 0x01000193) >>> 0;
+		return h.toString(16);
+	};
+	for (const [b64, scale, sum, label] of [[lj2kEXR, 1, 'fef59300', 'half'], [lj2kFloatEXR, 1e5, '6fd7ff14', 'float'], [lj2kLegacyEXR, 1, 'dd4febb4', 'by OpenEXR 3.5.1']] as const) {
+		const t = decodeEXR(fromBase64(b64));
+		assert.deepEqual([t.width, t.height], [23, 19]);
+		assertPixels(t, (x, y) => [fs(x, y, 3) * scale, fs(x, y, 2), fs(x, y, 1), fs(x, y, 0)], `LJ2K ${label}`, 3e-2);
+		assertPixels(t, (x, y) => { const d = t.data as Float32Array, o = (y * 23 + x) * 4; return [d[o]!, d[o + 1]!, d[o + 2]!, asHalf(fs(x, y, 0))]; }, `LJ2K ${label} alpha`, 1e-3);
+		assert.equal(checksum(t), sum, `LJ2K ${label}: OpenEXR's image`);
+	}
+
+	// Damaged and cut-short chunks: decoded or refused with an ather3d error, never anything else.
+	let seed = 11;
+	const rnd = (): number => (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
+	for (const f of [zf, writeEXR([{ ...deepPart, compression: ZSTD }]), ...[ht256EXR, ht32EXR, lj2kEXR, lj2kLegacyEXR].map(fromBase64)])
+		for (let k = 0; k < 60; k++) {
+			const head = Math.floor(f.length * 0.15);
+			const b = k % 5 === 4 ? f.slice(0, head + Math.floor(rnd() * (f.length - head))) : f.slice();
+			if (b.length === f.length) for (let j = 0; j < 1 + (k % 4); j++) b[head + Math.floor(rnd() * (b.length - head))] = Math.floor(rnd() * 256);
+			try {
+				decodeEXR(b);
+			} catch (e) {
+				assert.match(String(e), /^Error: ather3d: decodeEXR: /, `damage ${k}`);
+			}
+		}
+});
+
+// ---- Clip tools, skeleton helper, depth-test overlay, Three.js skins, morph targets and clips ----
+
+const probe = () => {
+	const box = { v: new Float32Array(4) };
+	return { owner: box, property: 'v', stride: 1, read: (o: Float32Array) => void (o[0] = box.v[0]!), write: (v: Float32Array) => void (box.v[0] = v[0]!) };
+};
+const at = (track: KeyframeTrack, t: number, n = 1) => {
+	const o = new Float32Array(Math.max(n, 4));
+	evaluateTrack(track, t, o);
+	return [...o.subarray(0, n)];
+};
+const slopeAt = (track: KeyframeTrack, t: number, h = 1e-3) => (at(track, t + h)[0]! - at(track, t - h)[0]!) / (2 * h);
+
+test('smoothTrack: Three.js smooth curves, with flat zero-slope ends, natural and wrapping ones, and rotations', () => {
+	const lin: KeyframeTrack = { target: probe(), path: 'property', times: new Float32Array([0, 1, 2]), values: new Float32Array([0, 1, 4]), interpolation: 'LINEAR' };
+	const tangents = (t: KeyframeTrack) => [...t.values].filter((_, i) => i % 3 !== 1);
+	// [in0, out0, in1, out1, in2, out2]: Three.js CubicInterpolant's slopes, worked out by hand.
+	assert.deepEqual(tangents(smoothTrack(lin, 'zero-slope')), [0, 0, 2, 2, 0, 0]);
+	assert.deepEqual(tangents(smoothTrack(lin, 'zero-curvature')), [0, 1, 2, 2, 3, 0]);
+	const flat = smoothTrack(lin);
+	assert.equal(flat.interpolation, 'CUBICSPLINE');
+	assert.ok(Math.abs(slopeAt(flat, 1.9999, 5e-5)) < 0.01 && Math.abs(slopeAt(flat, 0.0001, 5e-5)) < 0.01, 'flat at both ends');
+	assert.deepEqual(at(flat, 1), [1], 'passes through its keys');
+	assert.equal(smoothTrack(flat), flat, 'cubic tracks are left alone');
+	// Wrap: through the loop point at one speed.
+	const loop = smoothTrack({ ...lin, values: new Float32Array([0, 3, 0]) }, 'wrap');
+	assert.ok(Math.abs(slopeAt(loop, 0.0005, 5e-4) - slopeAt(loop, 1.9995, 5e-4)) < 0.05);
+	// Rotations: keys go on one side of the sphere first, so the curve doesn't swing the long way round.
+	const s = Math.SQRT1_2;
+	const rot = smoothTrack({ target: new SceneNode(), path: 'rotation', times: new Float32Array([0, 1, 2]), values: new Float32Array([0, 0, 0, 1, 0, 0, -s, -s, 0, 0, -1, 0]), interpolation: 'LINEAR' });
+	const mid = at(rot, 1.5, 4);
+	assert.ok(mid[2]! > 0.8 && mid[3]! > 0, `stays between 90° and 180° about z: ${mid}`);
+});
+
+test('subclip: cuts between keys, keeps every curve exactly, and starts at 0', () => {
+	const node = new SceneNode();
+	const cubic = smoothTrack({ target: probe(), path: 'property', times: new Float32Array([0, 1, 2, 3]), values: new Float32Array([0, 2, -1, 1]), interpolation: 'LINEAR' }, 'zero-curvature');
+	const s = Math.SQRT1_2;
+	const clip: AnimationClip = {
+		name: 'full',
+		duration: 3,
+		blendMode: 'additive',
+		tracks: [
+			cubic,
+			{ target: node, path: 'translation', times: new Float32Array([0.5, 2.5]), values: new Float32Array([0, 0, 0, 4, 2, 0]), interpolation: 'LINEAR' },
+			{ target: node, path: 'rotation', times: new Float32Array([0, 3]), values: new Float32Array([0, 0, 0, 1, 0, s, 0, s]), interpolation: 'LINEAR' },
+			{ target: node, path: 'scale', times: new Float32Array([1, 2]), values: new Float32Array([1, 1, 1, 2, 2, 2]), interpolation: 'STEP' },
+		],
+	};
+	for (const [a, b] of [[0.3, 2.7], [1, 2], [0, 3], [0.2, 0.4], [2.6, 2.9]] as const) {
+		const cut = subclip(clip, 'cut', a, b);
+		assert.equal(cut.duration, b - a);
+		assert.equal(cut.blendMode, 'additive');
+		for (let k = 0; k < clip.tracks.length; k++) {
+			const n = k === 2 ? 4 : k === 0 ? 1 : 3;
+			assert.equal(cut.tracks[k]!.times[0], 0, 'starts at 0');
+			for (let t = 0.013; t <= b - a; t += 0.05)
+				at(cut.tracks[k]!, t, n).forEach((v, c) => assert.ok(Math.abs(v - at(clip.tracks[k]!, t + a, n)[c]!) < 1e-5, `track ${k} [${a}, ${b}] at ${t}`));
+		}
+	}
+	// Starting before a cubic track's first key: the curve is flat out there, and stays so.
+	// Keys [in, value, out]: 5 into the first key and out of the last, which the curve never uses.
+	const ends: KeyframeTrack = { target: probe(), path: 'property', times: new Float32Array([1, 2]), values: new Float32Array([5, 0, 1, 1, 2, 5]), interpolation: 'CUBICSPLINE' };
+	const early = subclip({ name: 'e', duration: 3, tracks: [ends] }, 'e', 0, 3);
+	for (const t of [0, 0.5, 0.99]) assert.ok(Math.abs(at(early.tracks[0]!, t)[0]!) < 1e-6, `flat before the first key, at ${t}`);
+	for (const t of [2.01, 2.5, 3]) assert.ok(Math.abs(at(early.tracks[0]!, t)[0]! - 2) < 1e-6, `flat after the last key, at ${t}`);
+	assert.throws(() => subclip(clip, 'x', 2, 1), /before start/);
+});
+
+test('retargetClip and groupClip: one clip on copies of a hierarchy (Three.js AnimationObjectGroup)', () => {
+	const rig = (tag: string, extra = false) => {
+		const root = new SceneNode({ name: `root${tag}` });
+		const hip = new SceneNode({ name: 'Hip' });
+		const arm = new SceneNode({ name: 'Arm' });
+		root.add(hip);
+		if (extra) hip.add(new SceneNode({ name: 'Pouch' }));
+		hip.add(arm);
+		return { root, hip, arm };
+	};
+	const src = rig('A'), b = rig('B', true), c = rig('C');
+	c.root.children[0]!.children[0]!.dispose(); // c has no arm
+	const outside = new SceneNode({ name: 'Elsewhere' });
+	const light = { intensity: 1 };
+	const clip: AnimationClip = {
+		name: 'wave',
+		duration: 1,
+		tracks: [
+			{ target: src.hip, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 0, 2, 0]), interpolation: 'LINEAR' },
+			{ target: src.arm, path: 'scale', times: new Float32Array([0, 1]), values: new Float32Array([1, 1, 1, 3, 3, 3]), interpolation: 'LINEAR' },
+			{ target: outside, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 0, 0]), interpolation: 'LINEAR' },
+			{ target: scalarProperty(light, 'intensity'), path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([1, 5]), interpolation: 'LINEAR' },
+		],
+	};
+	const onB = retargetClip(clip, src.root, b.root);
+	assert.equal(onB.tracks.length, 4);
+	assert.equal(onB.tracks[0]!.target, b.hip);
+	assert.equal(onB.tracks[1]!.target, b.arm, 'found by name though its index moved');
+	assert.equal(onB.tracks[2], clip.tracks[2], 'nodes outside the source hierarchy stay');
+	assert.equal(retargetClip(clip, src.root, c.root).tracks.length, 3, 'tracks of missing nodes are left out');
+
+	const group = groupClip(clip, src.root, [b.root, c.root], 'crowd');
+	assert.equal(group.name, 'crowd');
+	assert.equal(group.tracks.filter((t) => t === clip.tracks[3]).length, 1, 'shared tracks once');
+	const mixer = new AnimationMixer();
+	mixer.clipAction(group).play();
+	mixer.setTime(0.5);
+	assert.deepEqual([...b.hip.position], [0, 1, 0]);
+	assert.deepEqual([...c.root.children[0]!.position], [0, 1, 0]);
+	assert.deepEqual([...b.arm.scale], [2, 2, 2]);
+	assert.deepEqual([...src.hip.position], [0, 0, 0], 'the source is not moved');
+	assert.equal(light.intensity, 3);
+	mixer.dispose();
+});
+
+test('AnimationClip.blendMode: makeClipAdditive marks its clips, and their actions play additively', () => {
+	const node = new SceneNode();
+	const clip: AnimationClip = { name: 'nod', duration: 1, tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([1, 0, 0, 2, 0, 0]), interpolation: 'LINEAR' }] };
+	const additive = makeClipAdditive(clip);
+	assert.equal(additive.blendMode, 'additive');
+	const mixer = new AnimationMixer();
+	assert.equal(mixer.clipAction(additive).blendMode, 'additive');
+	assert.equal(mixer.clipAction(clip).blendMode, 'normal');
+	mixer.dispose();
+});
+
+class PipelineLog extends HeadlessMockBackend {
+	readonly descs = new Map<GPUPipelineRef, PipelineDescriptor>();
+	readonly bound: PipelineDescriptor[] = [];
+	override createPipeline(desc: PipelineDescriptor): GPUPipelineRef {
+		const ref = super.createPipeline(desc);
+		this.descs.set(ref, desc);
+		return ref;
+	}
+	override bindPipeline(p: GPUPipelineRef): void {
+		super.bindPipeline(p);
+		this.bound.push(this.descs.get(p)!);
+	}
+}
+
+test('material depthTest: false draws over everything, after every other mesh and farthest first; depthWrite sets depth writes', async () => {
+	const backend = new PipelineLog();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mesh = (name: string, z: number, mat: MaterialData) =>
+		scene.add(new SceneNode({ name, position: [0, 0, z], attachment: { kind: 'mesh', geometry: box, material: registerMaterial(scene, name, mat), castShadow: false, receiveShadow: false } }));
+	mesh('NearOverlay', 5, unlitMaterial({ baseColor: [1, 0, 0, 1], depthTest: false, depthWrite: false }));
+	mesh('FarOverlay', -5, unlitMaterial({ baseColor: [0, 1, 0, 1], depthTest: false, depthWrite: true }));
+	mesh('Glass', 0, pbrMaterial({ baseColor: [1, 1, 1, 0.5], alphaMode: 'blend', depthWrite: true }));
+	mesh('Solid', -2, pbrMaterial({ depthWrite: false }));
+	renderer.render(scene, cam, 1);
+	const main = backend.bound.filter((d) => !d.shadowPass);
+	const labels = main.map((d) => d.label);
+	const overlays = main.filter((d) => d.depthTest === false);
+	assert.equal(overlays.length, 2);
+	assert.deepEqual(main.slice(-2), overlays, `overlays draw last: ${labels}`);
+	assert.ok(main.some((d) => d.depthTest !== false && d.depthWrite === true && d.alphaBlend === true), 'a blended mesh can write depth');
+	assert.ok(main.some((d) => d.depthTest !== false && d.depthWrite === false && !d.alphaBlend), 'an opaque one can skip it');
+	// Farthest first: the green overlay (depthWrite: true) is the farther one.
+	assert.deepEqual(overlays.map((d) => d.depthWrite), [true, false]);
+});
+
+test('createSkeletonHelper: bones from each joint to its child joints, that follow the pose, on top by default', async () => {
+	const backend = new PipelineLog();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const j0 = new SceneNode({ name: 'j0' });
+	const j1 = new SceneNode({ name: 'j1', position: [0, 2, 0] });
+	const j2 = new SceneNode({ name: 'j2', position: [1, 1, 0] });
+	const j3 = new SceneNode({ name: 'j3', position: [0, -1, 0] });
+	const notJoint = new SceneNode({ name: 'prop', position: [5, 0, 0] });
+	j0.add(j1);
+	j1.add(j2);
+	j1.add(j3);
+	j1.add(notJoint);
+	scene.add(j0);
+	const liveBefore = scene.registry.liveCount;
+	const helper = createSkeletonHelper(scene, renderer, { joints: [j0, j1, j2, j3] });
+	assert.equal(helper.bones.length, 3, 'j0→j1, j1→j2, j1→j3; not to a node that is not a joint');
+	const tip = (bone: SceneNode) => {
+		const m = bone.worldMatrix;
+		return [m[4]! + m[12]!, m[5]! + m[13]!, m[6]! + m[14]!];
+	};
+	const close = (a: number[], b: ArrayLike<number>) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]!) < 1e-5, `${a} vs ${[...Array.from(b)]}`));
+	scene.update();
+	close(tip(helper.bones[1]!), [1, 3, 0]);
+	close(tip(helper.bones[2]!), [0, 1, 0], );
+	// A joint moving away from its parent: the bone re-aims at the next update.
+	j2.setPosition(-2, 0, 0);
+	j0.setQuaternion(0, 0, Math.SQRT1_2, Math.SQRT1_2);
+	scene.update();
+	const w = j2.worldMatrix;
+	close(tip(helper.bones[1]!), [w[12]!, w[13]!, w[14]!]);
+	const material = (helper.bones[0]!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(material.depthTest, false);
+	cam: {
+		const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+		scene.add(cam);
+		renderer.render(scene, cam, 1);
+		assert.equal(backend.recordedPasses.at(-1)!.drawCalls, 3);
+		helper.visible = false;
+		renderer.render(scene, cam, 1);
+		assert.equal(backend.recordedPasses.at(-1)!.drawCalls, 0);
+		cam.dispose();
+		break cam;
+	}
+	const skinned = createSkeletonHelper(scene, renderer, j0, { onTop: false, color: [1, 0, 0] });
+	assert.equal(skinned.bones.length, 0, 'a node with no skinned meshes has no bones');
+	skinned.dispose();
+	helper.dispose();
+	assert.equal(j1.children.length, 3, 'the bones are gone');
+	assert.equal(scene.registry.liveCount, liveBefore, 'and so are their geometry and material');
+});
+
+const m4 = (e: number[]) => ({ elements: e });
+const translate = (x: number, y: number, z: number) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
+const threeNode = (name: string, extra: Partial<ThreeObject3DLike> = {}, pos = [0, 0, 0]): ThreeObject3DLike => ({
+	...xform(),
+	position: { x: pos[0]!, y: pos[1]!, z: pos[2]! },
+	name,
+	children: [],
+	...extra,
+});
+
+/** A Three.js-shaped scene: two bones, a skinned and morphed mesh, a light, and the clips given. */
+function skinnedThreeScene(animations: ThreeAnimationClipLike[] = []) {
+	const b1 = threeNode('Forearm', { uuid: 'uuid-forearm' }, [0, 1, 0]);
+	const b0 = threeNode('Upper Arm', { children: [b1] });
+	const positions = new Float32Array([0, 0, 0, 0, 1, 0, 0, 2, 0]);
+	const geometry: ThreeGeometryLike = {
+		attributes: {
+			position: { array: positions, itemSize: 3 },
+			normal: { array: new Float32Array([1, 0, 0, 1, 0, 0, 1, 0, 0]), itemSize: 3 },
+			skinIndex: { array: new Uint8Array([0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0]), itemSize: 4 },
+			skinWeight: { array: new Uint8Array([255, 0, 0, 0, 128, 127, 0, 0, 255, 0, 0, 0]), itemSize: 4, normalized: true },
+		},
+		index: { array: new Uint16Array([0, 1, 2]), itemSize: 1 },
+		// Whole shapes, Three.js's default.
+		morphAttributes: { position: [{ array: new Float32Array([1, 0, 0, 1, 1, 0, 1, 2, 0]), itemSize: 3 }, { array: positions.map((v, i) => v + (i === 7 ? 0.5 : 0)), itemSize: 3 }] },
+	};
+	const material: ThreeMaterialLike = { ...stdLikeMaterial(), emissive: { r: 1, g: 0.5, b: 0 }, emissiveIntensity: 2, depthWrite: false };
+	const mesh = threeNode('Arm Mesh', {
+		geometry,
+		material,
+		skeleton: { bones: [b0, b1], boneInverses: [m4(translate(0, 0, 0)), m4(translate(0, -1, 0))] },
+		// Bound where it stands: at x = 3, twice its size.
+		bindMatrix: m4([2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 3, 0, 0, 1]),
+		morphTargetInfluences: [0.25, 0],
+		morphTargetDictionary: { wide: 0, tall: 1 },
+		scale: { x: 2, y: 2, z: 2 },
+	}, [3, 0, 0]);
+	const lamp = threeNode('Lamp', { type: 'HemisphereLight', intensity: Math.PI, color: { r: 1, g: 1, b: 1 }, groundColor: { r: 0, g: 0, b: 0 } });
+	const root = threeNode('Rig', { children: [b0, mesh, lamp], animations });
+	return { root, b0, b1, mesh, material };
+}
+
+test('importThreeScene: skinned meshes, normalized weights, whole-shape and offset morph targets, depth flags', () => {
+	using scene = new SceneGraph();
+	const { root } = skinnedThreeScene();
+	const imported = importThreeScene(root, scene);
+	const [upper, mesh] = imported.children as [SceneNode, SceneNode];
+	const att = mesh.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>;
+	assert.deepEqual(att.skin!.joints, [upper, upper.children[0]]);
+	// Inverse bind matrix = boneInverse · bindMatrix.
+	assert.deepEqual([...att.skin!.inverseBindMatrices!.subarray(16)], [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 3, -1, 0, 1]);
+	const g = att.geometry.value;
+	assert.ok(g.joints instanceof Uint16Array && g.joints[1] === 1);
+	assert.ok(Math.abs(g.weights![4]! - 128 / 255) < 1e-7 && g.weights instanceof Float32Array);
+	assert.deepEqual([...g.morphTargets![0]!.positions!], [1, 0, 0, 1, 0, 0, 1, 0, 0], 'whole shapes become offsets');
+	assert.deepEqual([...g.morphTargets![1]!.positions!].map((v) => Math.round(v * 10) / 10), [0, 0, 0, 0, 0, 0, 0, 0.5, 0]);
+	assert.deepEqual([...att.morphWeights!], [0.25, 0]);
+	assert.equal(att.material.value.depthWrite, false);
+	assert.equal(importThreeMaterial({ depthTest: false }).depthTest, false);
+	// The deformed mesh at rest is the bound pose, moved by the morph.
+	scene.update();
+	const out = new Float32Array(9);
+	deformGeometry(g, att.morphWeights, att.skin, mesh.worldMatrix, out, new Float32Array(9));
+	assert.deepEqual([...out].map((v) => Math.round(v * 1e5) / 1e5), [0.25, 0, 0, 0.25, 1, 0, 0.25, 2, 0]);
+	// Offset targets stay as they are; no skeleton, no skin.
+	const rel = importThreeGeometry({ attributes: { position: { array: new Float32Array(3), itemSize: 3 } }, morphTargetsRelative: true, morphAttributes: { position: [{ array: new Float32Array([1, 2, 3]), itemSize: 3 }] } });
+	assert.deepEqual([...rel.morphTargets![0]!.positions!], [1, 2, 3]);
+	assert.equal(rel.joints, undefined);
+});
+
+test('importThreeAnimations: Three.js clips bound as Three.js binds them, every interpolation, and a list of what it skips', () => {
+	const track = (name: string, times: number[], values: number[], more: Partial<ThreeKeyframeTrackLike> = {}): ThreeKeyframeTrackLike => ({ name, times, values, ...more } as ThreeKeyframeTrackLike);
+	const clip: ThreeAnimationClipLike = {
+		name: 'wave',
+		duration: -1,
+		tracks: [
+			track('Upper_Arm.quaternion', [0, 2], [0, 0, 0, 1, 0, 0, 1, 0], { getInterpolation: () => 2301 }), // no node is called that
+			track('Rig/Forearm.position', [0, 1, 2], [0, 1, 0, 0, 2, 0, 0, 1, 0], { interpolation: 2302, type: 'vector' }),
+			track('uuid-forearm.scale', [0, 1], [1, 1, 1, 2, 2, 2], { interpolation: 2300 }),
+			track('Arm Mesh.morphTargetInfluences[tall]', [0, 2], [0, 1]),
+			track('Arm Mesh.morphTargetInfluences', [0, 2], [0, 0, 1, 1]),
+			track('Arm Mesh.material.emissiveIntensity', [0, 2], [2, 4]),
+			track('Arm Mesh.material.color', [0, 2], [1, 1, 1, 0, 0, 0]),
+			track('Arm Mesh.material.metalness', [0, 2], [0, 1]),
+			track('Arm Mesh.map.offset', [0, 1], [0, 0, 1, 1]),
+			track('Arm Mesh.material.map.offset', [0, 1], [0, 0, 1, 1]), // Three.js reads this as node "Arm Mesh.material"
+			track('Lamp.intensity', [0, 2], [Math.PI, 3 * Math.PI]),
+			track('Lamp.color', [0, 2], [1, 1, 1, 1, 0, 0]),
+			track('Lamp.distance', [0, 1], [1, 2]),
+			track('Arm Mesh.visible', [0, 1], [1, 0], { ValueTypeName: 'bool' }),
+			track('Arm Mesh.position[x]', [0, 1], [0, 1]),
+			track('Arm Mesh.__proto__', [0, 1], [0, 1]),
+			track('.bones[Forearm].quaternion', [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]), // the root has no skeleton
+			track('cubic.position', [0, 1], [0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0], { createInterpolant: { isInterpolantFactoryMethodGLTFCubicSpline: true } }),
+		],
+	};
+	const additive: ThreeAnimationClipLike = { name: 'breathe', duration: 1.5, blendMode: 2501, tracks: [] };
+	const { root, mesh: threeMesh } = skinnedThreeScene([clip, additive]);
+	(threeMesh.children as ThreeObject3DLike[]).push(threeNode('cubic'));
+	using scene = new SceneGraph();
+	const imported = importThreeScene(root, scene);
+	assert.throws(() => importThreeAnimations(new SceneNode()), /importThreeScene/);
+	const { clips, skipped } = importThreeAnimations(imported);
+	assert.deepEqual(
+		skipped.map((s) => `${s.track}: ${s.reason}`),
+		[
+			'Upper_Arm.quaternion: no object of this name',
+			'Arm Mesh.map.offset: no texture there',
+			'Arm Mesh.material.map.offset: no object of this name',
+			'Lamp.distance: hemisphere-light has no distance',
+			'Arm Mesh.__proto__: Three.js refuses to bind this property',
+			'.bones[Forearm].quaternion: no bone of this name',
+		],
+	);
+	const [wave, breathe] = clips as [AnimationClip, AnimationClip];
+	assert.equal(wave.duration, 2, 'a negative duration runs to the last key');
+	assert.equal(breathe.blendMode, 'additive');
+	assert.equal(breathe.duration, 1.5);
+	assert.deepEqual(wave.tracks.map((t) => t.interpolation), ['CUBICSPLINE', 'STEP', 'LINEAR', 'LINEAR', 'LINEAR', 'LINEAR', 'LINEAR', 'LINEAR', 'LINEAR', 'STEP', 'LINEAR', 'CUBICSPLINE']);
+	// Bone tracks through the mesh's skeleton.
+	const viaMesh = importThreeAnimations(imported, [{ name: 'b', tracks: [clip.tracks.find((t) => t.name.startsWith('.bones'))!] }], { root: threeMesh });
+	assert.equal(viaMesh.skipped.length, 0);
+
+	const [upper, mesh, lamp] = imported.children as [SceneNode, SceneNode, SceneNode];
+	const forearm = upper.children[0]!;
+	const mixer = new AnimationMixer();
+	mixer.clipAction(wave).play();
+	mixer.setTime(1);
+	const att = mesh.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>;
+	const mat = att.material.value;
+	assert.deepEqual([...forearm.position], [0, 2, 0]);
+	assert.deepEqual([...forearm.scale], [2, 2, 2]);
+	assert.equal(mesh.visible, false);
+	assert.deepEqual([...mesh.position], [1, 0, 0], 'one component, the others kept');
+	assert.deepEqual([...att.morphWeights!], [0.5, 0.5], 'the whole-array track sets both; the named one, blended with it on its own target, is set after');
+	assert.deepEqual(mat.emissiveFactor, [3, 1.5, 0]);
+	assert.deepEqual([...mat.baseColor], [0.5, 0.5, 0.5, 1]);
+	assert.equal(mat.metallic, 0.5);
+	const light = lamp.attachment as { intensity: number; skyColor: number[] };
+	assert.ok(Math.abs(light.intensity - 2) < 1e-6, 'ambient intensity divided by π, as when imported');
+	assert.deepEqual(light.skyColor, [1, 0.5, 0.5]);
+	// Smooth (zero-slope by default): flat at the ends, through its keys.
+	const smooth = wave.tracks[0]!;
+	assert.ok(Math.abs(at(smooth, 0.999, 3)[1]! - at(smooth, 1, 3)[1]!) < 1e-5 && Math.abs(slopeAt(smooth, 1.9999, 5e-5)) < 0.01);
+	const curved = importThreeAnimations(imported, [clip], { smoothEnding: 'zero-curvature' }).clips[0]!.tracks[0]!;
+	assert.ok(Math.abs(at(curved, 1.95, 3)[1]! - at(smooth, 1.95, 3)[1]!) > 1e-3);
+	mixer.dispose();
+});
+
+test('importThreeAnimations: Euler rotations, texture transforms, cameras, one component, visible, name', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using white = uploadTexture(scene, renderer, 'T', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([255, 255, 255, 255]) });
+	const track = (name: string, times: number[], values: (number | boolean | string)[], more: Partial<ThreeKeyframeTrackLike> = {}): ThreeKeyframeTrackLike => ({ name, times, values, ...more });
+	const geometry: ThreeGeometryLike = { attributes: { position: { array: new Float32Array(9), itemSize: 3 } } };
+	// One texture on two materials; its matrix is fixed (matrixAutoUpdate off), which Three.js would keep even when animated.
+	const tex: ThreeTextureLike = { offset: { x: 0, y: 0 }, repeat: { x: 1, y: 1 }, matrixAutoUpdate: false, matrix: { elements: [1, 0, 0, 0, 1, 0, 0, 0, 1] } };
+	const panel = threeNode('Panel', { geometry, material: { type: 'MeshBasicMaterial', map: tex } });
+	const panel2 = threeNode('Panel2', { geometry, material: { type: 'MeshBasicMaterial', alphaMap: tex } });
+	const xyz = threeNode('XYZ', { rotation: { x: 0, y: 0, z: 0, order: 'XYZ' } });
+	const zyx = threeNode('ZYX', { rotation: { x: 0, y: 0, z: 0, order: 'ZYX' } });
+	const cam = threeNode('Cam', { type: 'PerspectiveCamera', fov: 60, zoom: 1, near: 0.1, far: 100 });
+	const ortho = threeNode('Ortho', { type: 'OrthographicCamera', zoom: 1 });
+	const h = Math.PI / 2;
+	const clip: ThreeAnimationClipLike = {
+		name: 'all',
+		tracks: [
+			track('XYZ.rotation', [0, 1], [0, 0, 0, h, 0, h]),
+			track('ZYX.rotation', [0, 1], [0, 0, 0, h, 0, h]),
+			track('ZYX.rotation[y]', [0, 1], [0, 0]), // one Euler angle, on top of the whole rotation
+			track('Panel.map.offset', [0, 1], [0, 0, 0.5, 0.25]),
+			track('Panel.map.repeat[x]', [0, 1], [1, 3]),
+			track('Cam.fov', [0, 1], [60, 90]),
+			track('Cam.zoom', [0, 1], [1, 2]),
+			track('Cam.near', [0, 1], [0.1, 0.5]),
+			track('XYZ.visible', [0, 0.5], [true, false], { ValueTypeName: 'bool' }),
+			track('XYZ.scale[z]', [0, 1], [1, 4]),
+			track('XYZ.name', [0, 1], ['a', 'b'], { ValueTypeName: 'string' }),
+			track('XYZ.castShadow', [0, 1], [true, false], { ValueTypeName: 'bool' }),
+			track('Ortho.zoom', [0, 1], [1, 2]),
+			track('Cam.position[q]', [0, 1], [0, 1]),
+		],
+	};
+	const root = threeNode('R', { children: [panel, panel2, xyz, zyx, cam, ortho], animations: [clip] });
+	const imported = importThreeScene(root, scene, { resolveTexture: () => white.retain() });
+	const [pn, pn2, nx, nz, nc, no] = imported.children as [SceneNode, SceneNode, SceneNode, SceneNode, SceneNode, SceneNode];
+	const camAt = () => nc.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'camera' }>;
+	assert.equal(camAt().fovRad, Math.PI / 3);
+	assert.deepEqual([camAt().near, camAt().far], [0.1, 100]);
+	assert.equal(threeFovRad(90, 2), 2 * Math.atan(0.5), "Three.js's zoom narrows the view");
+	const { clips, skipped } = importThreeAnimations(imported);
+	assert.deepEqual(
+		skipped.map((s) => `${s.track}: ${s.reason.split(':')[0]}`),
+		['XYZ.castShadow: true/false property "castShadow" has no ather3d counterpart, and the Three.js object has no such property', 'Cam.position[q]: "position" has no component "q"'],
+	);
+	const orthoAt = () => (no.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'camera' }>).ortho;
+	const mixer = new AnimationMixer();
+	mixer.clipAction(clips[0]!).setLoop('once').play();
+	mixer.setTime(0);
+	assert.equal(nx.visible, true);
+	mixer.setTime(1);
+	const near = (a: ArrayLike<number>, b: number[]) => b.every((v, i) => Math.abs(a[i]! - v) < 1e-6);
+	// x = z = 90°: the order decides the rotation.
+	assert.ok(near(nx.quaternion, [0.5, -0.5, 0.5, 0.5]), `XYZ ${[...nx.quaternion]}`);
+	assert.ok(near(nz.quaternion, [0.5, 0.5, 0.5, 0.5]), `ZYX ${[...nz.quaternion]}`);
+	assert.deepEqual([...nx.scale], [1, 1, 4]);
+	assert.equal(nx.visible, false);
+	assert.equal(nx.name, 'b');
+	assert.deepEqual(orthoAt(), { left: -1, right: 1, top: 1, bottom: -1, zoom: 2 });
+	// Both materials of the texture move, its fixed matrix notwithstanding.
+	const xf = (n: SceneNode) => (n.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>).material.value.textureTransforms;
+	assert.deepEqual(xf(pn)?.baseColor, { offset: [0.5, 0.25], scale: [3, 1] });
+	assert.deepEqual(xf(pn2)?.alpha, { offset: [0.5, 0.25], scale: [3, 1] });
+	assert.ok(Math.abs(camAt().fovRad - 2 * Math.atan(0.5)) < 1e-6, 'fov and zoom together');
+	assert.ok(Math.abs(camAt().near - 0.5) < 1e-6);
+	mixer.setTime(0);
+	assert.equal(xf(pn)?.baseColor, undefined, 'back to no transform');
+	mixer.dispose();
+});
+
+/** Placeholder geometry and material handles, for nodes that only animate. */
+const handles = new ResourceRegistry();
+
+test('Orthographic cameras: the box and its zoom, halfHeight with the aspect, culling, reverse Z; material visible', async () => {
+	// Three.js r188 makeOrthographic (WebGPU depth 0..1): the box's near corner goes to (-1, -1, 0), its far one to (1, 1, 1).
+	const p = createMat4();
+	const at = (m: Float32Array, x: number, y: number, z: number) => [0, 1, 2].map((r) => m[r]! * x + m[4 + r]! * y + m[8 + r]! * z + m[12 + r]!);
+	orthoZeroToOne(p, -2, 4, -1, 3, 0.5, 10);
+	assert.deepEqual(at(p, -2, -1, -0.5).map((v) => Math.round(v * 1e6) / 1e6), [-1, -1, 0]);
+	assert.deepEqual(at(p, 4, 3, -10).map((v) => Math.round(v * 1e6) / 1e6), [1, 1, 1]);
+	orthoZeroToOne(p, -2, 4, -1, 3, 0.5, 10, true);
+	assert.deepEqual([at(p, 0, 0, -0.5)[2], at(p, 0, 0, -10)[2]].map((v) => Math.round(v! * 1e6) / 1e6), [1, 0], 'reverse Z: near at 1, far at 0');
+
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using geo = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.5));
+	using mat = registerMaterial(scene, 'M', { shading: 'unlit', baseColor: [1, 1, 1, 1], metallic: 0, roughness: 1, castsShadow: false });
+	// One box in the middle, one 3 to the right, both far off (an orthographic view doesn't shrink with distance).
+	scene.add(new SceneNode({ position: [0, 0, -50], attachment: { kind: 'mesh', geometry: geo, material: mat, castShadow: false, receiveShadow: false } }));
+	scene.add(new SceneNode({ position: [3, 0, -50], attachment: { kind: 'mesh', geometry: geo, material: mat, castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true, ortho: { left: -1, right: 1, top: 1, bottom: -1 } } });
+	scene.add(cam);
+	const draws = () => renderer.render(scene, cam, 1).drawCalls;
+	assert.equal(draws(), 1, 'the box at x = 3 is outside -1..1');
+	const att = cam.attachment as { ortho?: unknown };
+	att.ortho = { left: -1, right: 1, top: 1, bottom: -1, zoom: 0.25 };
+	assert.equal(draws(), 2, 'zoom 1/4 widens the box to -4..4');
+	att.ortho = { left: 2, right: 4, top: 1, bottom: -1 };
+	assert.equal(draws(), 1, 'an off-center box sees only the right one');
+	att.ortho = { halfHeight: 1 };
+	assert.equal(draws(), 1);
+	assert.equal(renderer.render(scene, cam, 4).drawCalls, 2, 'halfHeight 1 at aspect 4 reaches x = ±4');
+	(mat.value as { visible?: boolean }).visible = false;
+	assert.equal(renderer.render(scene, cam, 4).drawCalls, 0, 'material.visible = false hides its meshes');
+});
+
+test('Discrete properties: true/false and text tracks step and blend as Three.js selects them', () => {
+	const owner = { on: false, label: 'idle', speed: 0 };
+	const on = booleanProperty(owner, 'on');
+	const label = textProperty(owner, 'label');
+	assert.equal(label.index('idle'), 0, 'the rest text is in the table');
+	const a: AnimationClip = { name: 'a', duration: 1, tracks: [{ target: on, path: 'property', times: new Float32Array([0]), values: new Float32Array([1]), interpolation: 'STEP' }, textTrack(label, [0, 0.5], ['walk', 'run'])] };
+	const b: AnimationClip = { name: 'b', duration: 1, tracks: [{ target: on, path: 'property', times: new Float32Array([0]), values: new Float32Array([0]), interpolation: 'LINEAR' }, textTrack(label, [0], ['jump'])] };
+	assert.deepEqual([...label.strings], ['idle', 'walk', 'run', 'jump']);
+	assert.equal(textProperty(owner, 'label').index('run'), 2, 'every target of the property shares one table');
+	const mixer = new AnimationMixer();
+	const A = mixer.clipAction(a).play();
+	const B = mixer.clipAction(b).play();
+	const at = (wa: number, wb: number, t = 0.25) => {
+		A.setEffectiveWeight(wa);
+		B.setEffectiveWeight(wb);
+		mixer.setTime(t);
+		return [owner.on, owner.label];
+	};
+	assert.deepEqual(at(1, 0), [true, 'walk']);
+	assert.deepEqual(at(1, 0, 0.75), [true, 'run'], 'text steps at its keys');
+	assert.deepEqual(at(0.6, 0.4), [true, 'walk'], 'the heavier action sets it, never a value in between');
+	assert.deepEqual(at(0.4, 0.6), [false, 'jump']);
+	assert.deepEqual(at(0.5, 0.5), [false, 'jump'], 'a tie goes to the later action, as in Three.js');
+	assert.deepEqual(at(0.3, 0), [false, 'idle'], 'at a total weight of ½ or less, the rest value');
+	assert.deepEqual(at(0.5, 0), [false, 'idle']);
+	assert.deepEqual(at(0.6, 0), [true, 'walk']);
+	A.stop();
+	B.stop();
+	mixer.setTime(0);
+	assert.deepEqual([owner.on, owner.label], [false, 'idle'], 'back to rest');
+	// Additive actions set them as normal ones do (Three.js's additive select would reset them below weight ½).
+	const add = mixer.clipAction(makeClipAdditive(a)).play();
+	add.setEffectiveWeight(1);
+	mixer.setTime(0.25);
+	assert.deepEqual([owner.on, owner.label], [true, 'walk']);
+	add.setEffectiveWeight(0.6);
+	mixer.setTime(0.75);
+	assert.deepEqual([owner.on, owner.label], [true, 'run'], 'not a weighted sum of indices');
+	mixer.dispose();
+	// A value of ½ or more is true (a linear true/false track, halfway).
+	const half = new AnimationMixer();
+	half.clipAction({ name: 'h', duration: 1, tracks: [{ target: on, path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([0, 1]), interpolation: 'LINEAR' }] }).play();
+	half.setTime(0.5);
+	assert.equal(owner.on, true);
+	half.setTime(0.49);
+	assert.equal(owner.on, false);
+	half.dispose();
+	assert.deepEqual(clipToJSON(a, new SceneNode(), { nameProperty: (t) => `x.${t.property}` }).json.tracks.map((t) => [t.type, t.values]), [['bool', [true]], ['string', ['walk', 'run']]]);
+	// A node's name and its mesh's shadow flags go to JSON under their Three.js names, and come back.
+	const root = new SceneNode();
+	const n = new SceneNode({ name: 'N', attachment: { kind: 'mesh', geometry: handles.create('g', null as never, 0, () => {}), material: handles.create('m', null as never, 0, () => {}), castShadow: false, receiveShadow: true } });
+	root.add(n);
+	const shadows = n.attachment as { castShadow: boolean; receiveShadow: boolean };
+	const named: AnimationClip = { name: 'n', duration: 1, tracks: [textTrack(textProperty(n, 'name'), [0, 1], ['N', 'M']), { target: booleanProperty(shadows, 'castShadow'), path: 'property', times: new Float32Array([0, 1]), values: new Float32Array([0, 1]), interpolation: 'STEP' }] };
+	const { json, skipped } = clipToJSON(named, root);
+	assert.deepEqual(skipped, []);
+	assert.deepEqual(json.tracks.map((t) => [t.name, t.type, t.values]), [['N.name', 'string', ['N', 'M']], ['N.castShadow', 'bool', [false, true]]]);
+	const back = clipFromJSON(json, root);
+	assert.deepEqual(back.skipped, []);
+	const jm = new AnimationMixer();
+	jm.clipAction(back.clip).setLoop('once').play();
+	jm.setTime(1);
+	assert.deepEqual([n.name, shadows.castShadow], ['M', true]);
+	jm.dispose();
+});
+
+test('Custom interpolation: an Interpolant draws the curve; tools keep it, cut it, make it additive and write it out', () => {
+	const node = new SceneNode();
+	// Ease in and out between keys, two values a key (the second is ignored by the curve, kept by the tools).
+	const ease: Interpolant = {
+		name: 'ease',
+		valuesPerKey: 2,
+		interpolate(track, i, time, out) {
+			const t = track.times, v = track.values, n = t.length;
+			const s = i >= n - 1 ? 0 : (time - t[i]!) / (t[i + 1]! - t[i]!);
+			const k = s * s * (3 - 2 * s);
+			const j = Math.min(i + 1, n - 1);
+			for (let c = 0; c < 3; c++) out[c] = v[i * 6 + c]! * (1 - k) + v[j * 6 + c]! * k;
+		},
+	};
+	const track: KeyframeTrack = { target: node, path: 'translation', times: new Float32Array([0, 1, 2]), values: new Float32Array([0, 0, 0, 9, 9, 9, 4, 0, 0, 9, 9, 9, 4, 4, 0, 9, 9, 9]), interpolation: ease };
+	assert.equal(valuesPerKey(track), 2);
+	const out = new Float32Array(3);
+	const out4 = new Float32Array(4);
+	const x = (tr: KeyframeTrack, t: number) => (evaluateTrack(tr, t, out), [...out].map((v) => Math.round(v * 1e5) / 1e5));
+	assert.deepEqual(x(track, 0.5), [2, 0, 0]);
+	assert.deepEqual(x(track, 0.25), [4 * 0.15625, 0, 0]);
+	assert.deepEqual(x(track, -1), [0, 0, 0], 'clamped before the first key');
+	assert.deepEqual(x(track, 5), [4, 4, 0], 'and after the last');
+	const clip: AnimationClip = { name: 'c', duration: 2, tracks: [track] };
+	assert.deepEqual(validateClip(clip), []);
+	const mixer = new AnimationMixer();
+	mixer.clipAction(clip).play();
+	mixer.setTime(1.5);
+	assert.deepEqual([...node.position].map((v) => Math.round(v * 1e5) / 1e5), [4, 2, 0]);
+	mixer.dispose();
+	// A cut keeps every key, moved, so the curve is the same.
+	const cut = subclip(clip, 'cut', 0.25, 1.75).tracks[0]!;
+	assert.equal(cut.interpolation, ease);
+	for (const t of [0, 0.3, 0.75, 1.5]) assert.deepEqual(x(cut, t), x(track, t + 0.25));
+	assert.equal(optimizeClip(clip).tracks[0], track, 'left alone');
+	// The key it is given: the one at or before the time, the last one at the end.
+	const seen: number[] = [];
+	const spy: Interpolant = { interpolate: (_t, i, _time, o) => (seen.push(i), o.fill(2)) };
+	const spied: KeyframeTrack = { target: node, path: 'rotation', times: new Float32Array([0, 1, 2]), values: new Float32Array(12), interpolation: spy };
+	for (const t of [0, 0.5, 1, 2, 9]) evaluateTrack(spied, t, out4);
+	assert.deepEqual(seen, [0, 0, 1, 2, 2]);
+	assert.deepEqual([...out4], [0.5, 0.5, 0.5, 0.5], 'rotations come out normalized');
+	// Additive on a layout with the value in the middle block.
+	const mid: Interpolant = { valuesPerKey: 3, valueBlock: 1, interpolate: (tr, i, _t, o) => o.set(tr.values.subarray(i * 3 + 1, i * 3 + 2)) };
+	const w = new SceneNode({ attachment: { kind: 'mesh', geometry: handles.create('g', null as never, 0, () => {}), material: handles.create('m', null as never, 0, () => {}), castShadow: false, receiveShadow: false, morphWeights: new Float32Array(1) } });
+	const midAdd = makeClipAdditive({ name: 'm', duration: 1, tracks: [{ target: w, path: 'weights', times: new Float32Array([0, 1]), values: new Float32Array([7, 1, 7, 7, 3, 7]), interpolation: mid }] }).tracks[0]!;
+	assert.deepEqual([...midAdd.values], [7, 0, 7, 7, 2, 7]);
+	assert.equal(smoothTrack(track), track);
+	// Additive: the value block of each key, less the first.
+	const add = makeClipAdditive({ ...clip, tracks: [{ ...track, values: track.values.map((v, i) => (i % 6 < 3 ? v + 1 : v)) }] }).tracks[0]!;
+	assert.deepEqual([...add.values], [0, 0, 0, 9, 9, 9, 4, 0, 0, 9, 9, 9, 4, 4, 0, 9, 9, 9]);
+	// JSON can't hold it: written as linear keys on the curve.
+	const json = clipToJSON(clip, node, { fps: 4 }).json.tracks[0]!;
+	assert.equal(json.interpolation, undefined);
+	assert.equal(json.times.length, 9);
+	assert.deepEqual(json.values.slice(3, 6).map((v) => Math.round((v as number) * 1e5) / 1e5), [0.625, 0, 0]);
+});
+
+test('bezierInterpolant: Three.js r188 InterpolateBezier curves, from JSON too; handles move with their keys', () => {
+	const node = new SceneNode({ name: 'B' });
+	const root = new SceneNode();
+	root.add(node);
+	// x: 0 → 10 over 1 s, handles at a third, flat; y the same, handles pulled to make it overshoot.
+	const times = [0, 1];
+	const values = [0, 0, 0, 10, 10, 0];
+	const outT = [1 / 3, 0, 0.1, 6, 1 / 3, 0, 4 / 3, 10, 4 / 3, 10, 4 / 3, 0];
+	const inT = [-1 / 3, 0, -1 / 3, 0, -1 / 3, 0, 2 / 3, 10, 0.95, 14, 2 / 3, 0];
+	// Three.js's BezierInterpolant, by its formula.
+	const ref = (t: number, c: number) => {
+		const x0 = 0, x1 = outT[c * 2]!, x2 = inT[6 + c * 2]!, x3 = 1;
+		const p0 = values[c]!, p1 = outT[c * 2 + 1]!, p2 = inT[6 + c * 2 + 1]!, p3 = values[3 + c]!;
+		const cb = (s: number, a: number, b: number, d: number, e: number) => (1 - s) ** 3 * a + 3 * (1 - s) ** 2 * s * b + 3 * (1 - s) * s * s * d + s ** 3 * e;
+		let s = t;
+		for (let i = 0; i < 8; i++) {
+			const err = cb(s, x0, x1, x2, x3) - t;
+			if (Math.abs(err) < 1e-10) break;
+			const k = 1 - s, slope = 3 * k * k * (x1 - x0) + 6 * k * s * (x2 - x1) + 3 * s * s * (x3 - x2);
+			s = Math.max(0, Math.min(1, s - err / slope));
+		}
+		return cb(s, p0, p1, p2, p3);
+	};
+	const track: KeyframeTrack = { target: node, path: 'translation', times: new Float32Array(times), values: new Float32Array(values), interpolation: bezierInterpolant(times, values, inT, outT) };
+	const out = new Float32Array(3);
+	for (const t of [0, 0.2, 0.5, 0.9, 1]) {
+		evaluateTrack(track, t, out);
+		for (let c = 0; c < 3; c++) assert.ok(Math.abs(out[c]! - ref(t, c)) < 1e-4, `t ${t} c ${c}: ${out[c]} vs ${ref(t, c)}`);
+	}
+	evaluateTrack(track, 0.5, out);
+	assert.ok(out[1]! > 5.5, 'the pulled handles bend y');
+	const cut = subclip({ name: 'c', duration: 1, tracks: [track] }, 'cut', 0.2, 1).tracks[0]!;
+	const cutOut = new Float32Array(3);
+	evaluateTrack(cut, 0.3, cutOut);
+	evaluateTrack(track, 0.5, out);
+	assert.deepEqual([...cutOut], [...out], 'the handles moved with the keys');
+	assert.throws(() => bezierInterpolant(times, values, inT.slice(1), outT), /12 numbers/);
+	const { clip, skipped } = clipFromJSON({ name: 'j', duration: 1, tracks: [{ name: 'B.position', type: 'vector', times, values, interpolation: 2303, settings: { inTangents: inT, outTangents: outT } }] }, root);
+	assert.deepEqual(skipped, []);
+	evaluateTrack(clip.tracks[0]!, 0.5, cutOut);
+	assert.deepEqual([...cutOut], [...out]);
+});
+
+test('importThreeAnimations: orthographic cameras, shadow and material flags, text, Three.js-only properties, Bezier and custom interpolants', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const track = (name: string, times: number[], values: (number | boolean | string)[], more: Partial<ThreeKeyframeTrackLike> = {}): ThreeKeyframeTrackLike => ({ name, times, values, ...more });
+	const material: ThreeMaterialLike & { wireframe: boolean } = { ...stdLikeMaterial(), wireframe: false, alphaTest: 0.5 };
+	const up = { v: [0, 1, 0], toArray() { return [...this.v]; }, fromArray(a: ArrayLike<number>) { this.v = [a[0]!, a[1]!, a[2]!]; } };
+	const box = threeNode('Box', { geometry: boxLikeGeometry(1), material, castShadow: true, receiveShadow: false, ...({ renderOrder: 0, note: 'start', up } as object) });
+	const sun = threeNode('Sun', { type: 'DirectionalLight', color: { r: 1, g: 1, b: 1 }, intensity: 1, castShadow: false });
+	const view = threeNode('View', { type: 'OrthographicCamera', left: -4, right: 4, top: 3, bottom: -3, zoom: 2, near: 0.5, far: 50 });
+	// A track with an interpolant of its own: Three.js asks it for values (here: a step to the midpoint of the keys).
+	const custom = track('Box.scale', [0, 1], [1, 1, 1, 3, 3, 3], {
+		ValueTypeName: 'vector',
+		getInterpolation: () => undefined,
+		createInterpolant: function (this: ThreeKeyframeTrackLike, result?: Float32Array) {
+			const keys = this;
+			const r = result ?? new Float32Array(3);
+			return { evaluate: (t: number) => { const k = t < 0.5 ? 0 : 1; for (let c = 0; c < 3; c++) r[c] = (keys.values as ArrayLike<number>)[k * 3 + c]! + (k ? 0 : 0.25); return r; } };
+		},
+	});
+	const clip: ThreeAnimationClipLike = {
+		name: 'flags',
+		tracks: [
+			track('View.zoom', [0, 1], [2, 4]),
+			track('View.left', [0, 1], [-4, -8]),
+			track('View.far', [0, 1], [50, 80]),
+			track('Box.castShadow', [0, 1], [true, false], { ValueTypeName: 'bool' }),
+			track('Box.receiveShadow', [0, 1], [false, true], { ValueTypeName: 'bool' }),
+			track('Sun.castShadow', [0, 1], [false, true], { ValueTypeName: 'bool' }),
+			track('Box.material.depthTest', [0, 1], [true, false], { ValueTypeName: 'bool' }),
+			track('Box.material.depthWrite', [0, 1], [true, false], { ValueTypeName: 'bool' }),
+			track('Box.material.transparent', [0, 1], [false, true], { ValueTypeName: 'bool' }),
+			track('Box.material.visible', [0, 1], [true, false], { ValueTypeName: 'bool' }),
+			track('Box.name', [0, 1], ['Box', 'Crate'], { ValueTypeName: 'string' }),
+			track('Box.material.wireframe', [0, 1], [false, true], { ValueTypeName: 'bool' }),
+			track('Box.renderOrder', [0, 1], [0, 10]),
+			track('Box.note', [0, 1], ['start', 'end'], { ValueTypeName: 'string' }),
+			track('Box.up', [0, 1], [0, 1, 0, 1, 0, 0]),
+			track('Box.up[z]', [0, 1], [0, 2]),
+			track('Box.nothing', [0, 1], [0, 1]),
+			track('Box.position', [0, 1], [0, 0, 0, 1, 2, 0], { interpolation: 2303, settings: { inTangents: [-1, 0, -1, 0, -1, 0, 0.5, 1, 0.5, 2, 0.5, 0], outTangents: [0.5, 0, 0.5, 0, 0.5, 0, 2, 1, 2, 2, 2, 0] } }),
+			custom,
+		],
+	};
+	const glass = threeNode('Glass', { geometry: boxLikeGeometry(1), material: { ...stdLikeMaterial(), transparent: true } });
+	const glassClip: ThreeAnimationClipLike = { name: 'glass', tracks: [track('Glass.material.depthWrite', [0], [true], { ValueTypeName: 'bool' })] };
+	const root = threeNode('R', { children: [box, sun, view, glass], animations: [clip, glassClip] });
+	const imported = importThreeScene(root, scene);
+	const [nb, ns, nv, ng] = imported.children as [SceneNode, SceneNode, SceneNode, SceneNode];
+	const cam = nv.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'camera' }>;
+	assert.deepEqual(cam.ortho, { left: -4, right: 4, top: 3, bottom: -3, zoom: 2 });
+	assert.equal(cam.fovRad, threeFovRad(50, 1), "an orthographic camera's zoom is in its box, not its field of view");
+	assert.equal(importThreeMaterial({ visible: false }).visible, false);
+	assert.equal(importThreeMaterial({}).visible, undefined);
+	assert.deepEqual([cam.near, cam.far], [0.5, 50]);
+	const mesh = nb.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>;
+	const light = ns.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'directional-light' }>;
+	const { clips, skipped, onThreeObjects } = importThreeAnimations(imported);
+	assert.deepEqual(skipped.map((s) => `${s.track}: ${s.reason}`), ['Box.nothing: "nothing" has no ather3d counterpart, and the Three.js object has no such property']);
+	assert.deepEqual(onThreeObjects.map((o) => o.track), ['Box.material.wireframe', 'Box.renderOrder', 'Box.note', 'Box.up', 'Box.up[z]']);
+	const mixer = new AnimationMixer();
+	mixer.clipAction(clips[0]!).setLoop('once').play();
+	mixer.setTime(0.25);
+	assert.deepEqual([...nb.scale], [1.25, 1.25, 1.25], "the track's own interpolant draws it");
+	const m = () => mesh.material.value;
+	assert.deepEqual([mesh.castShadow, mesh.receiveShadow, light.castShadow, m().depthTest ?? true, m().depthWrite ?? true, m().alphaMode, m().visible ?? true], [true, false, false, true, true, 'mask', true]);
+	mixer.setTime(1);
+	assert.deepEqual(cam.ortho, { left: -8, right: 4, top: 3, bottom: -3, zoom: 4 });
+	assert.equal(cam.far, 80);
+	assert.deepEqual([mesh.castShadow, mesh.receiveShadow, light.castShadow, m().depthTest, m().depthWrite, m().alphaMode, m().visible], [false, true, true, false, false, 'blend', false]);
+	assert.equal(nb.name, 'Crate');
+	assert.deepEqual([material.wireframe, (box as unknown as { renderOrder: number }).renderOrder, (box as unknown as { note: string }).note, up.v], [true, 10, 'end', [1, 0, 2]], 'played onto the Three.js objects');
+	assert.deepEqual([...nb.scale], [3, 3, 3]);
+	mixer.setTime(0.5);
+	// The Bezier curve, as bezierInterpolant draws it (checked against Three.js's own above).
+	const bt = clip.tracks.find((t) => t.name === 'Box.position')!;
+	const bz: KeyframeTrack = { target: nb, path: 'translation', times: new Float32Array(bt.times as number[]), values: new Float32Array(bt.values as number[]), interpolation: bezierInterpolant(bt.times, bt.values as number[], bt.settings!.inTangents!, bt.settings!.outTangents!) };
+	mixer.setTime(0.3);
+	const want = new Float32Array(3);
+	evaluateTrack(bz, 0.3, want);
+	assert.deepEqual([...nb.position], [...want]);
+	assert.ok(Math.abs(want[1]! - 0.6) > 0.05, 'not the linear value');
+	mixer.setTime(0);
+	assert.deepEqual([mesh.castShadow, m().alphaMode, nb.name, material.wireframe, up.v], [true, 'mask', 'Box', false, [0, 1, 0]]);
+	// Below a weight of ½, a flag returns to its rest value: a blended material doesn't write depth.
+	const glassMat = () => (ng.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>).material.value;
+	mixer.clipAction(clips[1]!).setEffectiveWeight(0.3).play();
+	mixer.setTime(0);
+	assert.equal(glassMat().depthWrite, false);
+	mixer.dispose();
+});
+
+test('Detached skins (Three.js bindMode "detached"): the bind matrix stays as bound, wherever the mesh goes', () => {
+	using scene = new SceneGraph();
+	const bone = threeNode('Bone', {}, [0, 2, 0]);
+	const geometry: ThreeGeometryLike = {
+		attributes: {
+			position: { array: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), itemSize: 3 },
+			skinIndex: { array: new Uint8Array(12), itemSize: 4 },
+			skinWeight: { array: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), itemSize: 4 },
+		},
+	};
+	const bind = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1];
+	const mk = (bindMode: string) => threeNode('M', { geometry, material: stdLikeMaterial(), bindMode, skeleton: { bones: [bone], boneInverses: [m4(translate(0, 0, 0))] }, bindMatrix: m4(bind) }, [5, 0, 0]);
+	const run = (bindMode: string) => {
+		const root = threeNode('R', { children: [bone, mk(bindMode)] });
+		const imported = importThreeScene(root, scene);
+		scene.update();
+		const m = imported.children[1]!;
+		const att = m.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>;
+		const out = new Float32Array(9);
+		deformGeometry(att.geometry.value, undefined, att.skin, m.worldMatrix, out, new Float32Array(9));
+		return { skin: att.skin!, out: [...out].map((v) => Math.round(v * 1e5) / 1e5) };
+	};
+	const detached = run('detached');
+	assert.deepEqual(Array.from(detached.skin.bindMatrix!), bind);
+	// inv(bind)·bone·bind: the bone's 2 up, in the bind's doubled units, moves each vertex 1 up.
+	assert.deepEqual(detached.out, [0, 1, 0, 1, 1, 0, 0, 2, 0]);
+	const attached = run('attached');
+	assert.equal(attached.skin.bindMatrix, undefined);
+	// inv(mesh)·bone·bind: in the mesh's own space, as Three.js's attached mode does.
+	assert.deepEqual(attached.out, [-5, 2, 0, -3, 2, 0, -5, 4, 0]);
+});
+
+test('AnimationAction and AnimationMixer: effective weight and time scale, setDuration, isRunning, existingAction, mixer.timeScale', () => {
+	const node = new SceneNode();
+	const clip: AnimationClip = { name: 'walk', duration: 4, tracks: [{ target: node, path: 'translation', times: new Float32Array([0, 4]), values: new Float32Array([0, 0, 0, 4, 0, 0]), interpolation: 'LINEAR' }] };
+	const mixer = new AnimationMixer();
+	assert.equal(mixer.existingAction('walk'), null);
+	assert.throws(() => mixer.clipAction('walk'), /walk/);
+	const a = mixer.clipAction(clip);
+	assert.equal(mixer.existingAction(clip), a);
+	assert.equal(mixer.existingAction('walk'), a);
+	assert.equal(mixer.clipAction('walk'), a, 'by name, once the mixer has it');
+	assert.equal(a.getClip(), clip);
+	assert.deepEqual([a.isScheduled(), a.isRunning(), a.getEffectiveWeight()], [false, false, 0]);
+	a.play();
+	assert.deepEqual([a.isScheduled(), a.isRunning(), a.getEffectiveWeight()], [true, true, 1]);
+	a.setDuration(2);
+	assert.equal(a.getEffectiveTimeScale(), 2);
+	mixer.timeScale = 0.5;
+	mixer.update(1);
+	assert.ok(Math.abs(node.position[0] - 1) < 1e-6, 'half a second of mixer time at twice the speed');
+	a.paused = true;
+	assert.deepEqual([a.getEffectiveTimeScale(), a.isRunning()], [0, false]);
+	a.paused = false;
+	a.fadeOut(10);
+	a.setEffectiveWeight(0.25);
+	mixer.update(5);
+	assert.equal(a.weight, 0.25, 'setEffectiveWeight cancels the fade');
+	a.warp(2, 0, 10);
+	a.setEffectiveTimeScale(3);
+	mixer.update(0.1);
+	assert.equal(a.timeScale, 3, 'setEffectiveTimeScale cancels the warp');
+	a.warp(3, 1, 10);
+	mixer.update(2);
+	a.stopWarping();
+	const ts = a.timeScale;
+	mixer.update(2);
+	assert.equal(a.timeScale, ts, 'stopWarping keeps the speed it reached');
+	a.setLoop('once');
+	mixer.setTime(100);
+	assert.equal(a.isRunning(), false, 'finished');
+	a.paused = false;
+	assert.equal(a.isRunning(), false, 'finished, even unpaused');
+	a.stop();
+	assert.equal(a.getEffectiveWeight(), 0);
+	mixer.dispose();
+});
+
+test('Clip utilities: optimizeClip, trimClip, validateClip, resetDuration, findClip, createMorphSequenceClip', () => {
+	const node = new SceneNode();
+	const times = Array.from({ length: 21 }, (_, i) => i / 10);
+	// x rises then holds; y is a step pattern; z is constant.
+	const vals = times.flatMap((t) => [Math.min(t, 1) * 2, t > 0.55 && t < 1.45 ? 1 : 0, 3]);
+	const lin: KeyframeTrack = { target: node, path: 'translation', times: Float32Array.from(times), values: Float32Array.from(vals), interpolation: 'LINEAR' };
+	const step: KeyframeTrack = { target: node, path: 'scale', times: Float32Array.from([0, 1, 2, 3]), values: Float32Array.from([1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]), interpolation: 'STEP' };
+	const spin: KeyframeTrack = { target: node, path: 'rotation', times: Float32Array.from([0, 1, 2]), values: Float32Array.from([0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1]), interpolation: 'LINEAR' }; // the middle key is the first, sign flipped
+	const clip: AnimationClip = { name: 'c', duration: 3, tracks: [lin, step, spin] };
+	const opt = optimizeClip(clip);
+	assert.deepEqual([...opt.tracks[0]!.times].map((t) => +t.toFixed(2)), [0, 0.5, 0.6, 1, 1.4, 1.5, 2], 'only the corners of the curve are left');
+	assert.deepEqual([...opt.tracks[1]!.times], [0, 2, 3], 'repeated steps go');
+	assert.deepEqual([...opt.tracks[2]!.times], [0, 2], 'q and −q are one rotation');
+	const a = new Float32Array(3), b = new Float32Array(3);
+	for (let t = 0; t <= 2; t += 0.01) {
+		evaluateTrack(lin, t, a);
+		evaluateTrack(opt.tracks[0]!, t, b);
+		assert.ok(Math.abs(a[0]! - b[0]!) < 1e-5 && Math.abs(a[1]! - b[1]!) < 1e-5, `same curve at ${t}`);
+	}
+	const loose = optimizeClip({ ...clip, tracks: [{ ...lin, values: lin.values.map((v, i) => v + (i % 3 === 2 ? 0.001 * ((i / 3) % 2) : 0)) }] }, 0.01);
+	assert.equal(loose.tracks[0]!.times.length, 7, 'jitter under the tolerance goes too');
+	assert.equal(optimizeClip(clip, 0).tracks[0]!.times.length, 7);
+	// A straight line in float32 keys, which rounding puts a bit off the line: two keys are left.
+	const lineTimes = Float32Array.from({ length: 30 }, (_, i) => i * 0.1);
+	const straight: KeyframeTrack = { target: node, path: 'translation', times: lineTimes, values: Float32Array.from({ length: 90 }, (_, j) => lineTimes[Math.floor(j / 3)]! * 1.37 + (j % 3)), interpolation: 'LINEAR' };
+	assert.equal(optimizeClip({ ...clip, tracks: [straight] }).tracks[0]!.times.length, 2);
+	// A slow bend: every removed key stays within the tolerance of the line that replaces it, not only the last one.
+	const bendTimes = Float32Array.from({ length: 41 }, (_, i) => i / 4);
+	const bend: KeyframeTrack = { target: node, path: 'translation', times: bendTimes, values: Float32Array.from({ length: 123 }, (_, j) => (j % 3 === 0 ? 0.05 * bendTimes[j / 3]! ** 2 : 0)), interpolation: 'LINEAR' };
+	const bent = optimizeClip({ ...clip, tracks: [bend] }, 0.1).tracks[0]!;
+	assert.ok(bent.times.length < 41);
+	for (let i = 0; i < 41; i++) {
+		evaluateTrack(bent, bendTimes[i]!, a);
+		assert.ok(Math.abs(a[0]! - bend.values[i * 3]!) <= 0.1 + 1e-6, `key ${i} kept within 0.1: ${a[0]} vs ${bend.values[i * 3]}`);
+	}
+
+	assert.deepEqual(validateClip(clip), []);
+	const bad: AnimationClip = {
+		name: 'bad',
+		duration: -1,
+		tracks: [
+			{ target: node, path: 'translation', times: new Float32Array([0, 2, 1]), values: new Float32Array(9), interpolation: 'LINEAR' },
+			{ target: node, path: 'scale', times: new Float32Array([0, 1]), values: new Float32Array([1, 1, 1, NaN, 1, 1]), interpolation: 'LINEAR' },
+			{ target: node, path: 'scale', times: new Float32Array([0, 1]), values: new Float32Array(3), interpolation: 'CUBICSPLINE' },
+			{ target: node, path: 'scale', times: new Float32Array(0), values: new Float32Array(0), interpolation: 'LINEAR' },
+		],
+	};
+	const problems = validateClip(bad);
+	assert.equal(problems.length, 5, problems.join('\n'));
+	for (const re of [/duration -1/, /key 2 \(1 s\) comes before key 1/, /value 3 is not a number/, /its 2 keys need 18/, /track 3 .* has no keys/]) assert.ok(problems.some((p) => re.test(p)), `${re}`);
+
+	assert.equal(resetDuration({ ...clip, duration: 10 }).duration, 3);
+	const long: AnimationClip = { name: 'l', duration: 1.5, tracks: [lin] };
+	const trimmed = trimClip(long);
+	assert.equal(trimmed.duration, 1.5);
+	assert.equal(trimmed.tracks[0]!.times[trimmed.tracks[0]!.times.length - 1], 1.5, 'keys past the end cut, with one at the end');
+	assert.equal(findClip([clip, long], 'l'), long);
+	assert.equal(findClip({ animations: [clip] }, 'nope'), null);
+
+	const face = new SceneNode();
+	face.attachment = { kind: 'mesh', morphWeights: new Float32Array(3) } as never;
+	const seq = createMorphSequenceClip('talk', face, 10);
+	assert.ok(Math.abs(seq.duration - 0.3) < 1e-6, 'three targets and the first again, at 10 fps');
+	const m = new AnimationMixer();
+	m.clipAction(seq).play();
+	const weights = (face.attachment as unknown as { morphWeights: Float32Array }).morphWeights;
+	m.setTime(0.1);
+	assert.deepEqual([...weights].map((v) => +v.toFixed(5)), [0, 1, 0]);
+	m.setTime(0.15);
+	assert.deepEqual([...weights].map((v) => +v.toFixed(5)), [0, 0.5, 0.5]);
+	assert.ok(Math.abs(createMorphSequenceClip('t', face, 10, false).duration - 0.2) < 1e-6);
+	assert.throws(() => createMorphSequenceClip('t', new SceneNode(), 10), /morph/);
+	m.dispose();
+});
+
+test('clipToJSON and clipFromJSON: clips in the JSON Three.js writes and reads, back and forth', () => {
+	const root = new SceneNode({ name: 'R' });
+	const arm = new SceneNode({ name: 'Arm' });
+	const hand = new SceneNode({ name: 'Hand' });
+	arm.add(hand);
+	root.add(arm);
+	const face = new SceneNode({ name: 'Face' });
+	face.attachment = { kind: 'mesh', morphWeights: new Float32Array(2) } as never;
+	root.add(face);
+	const anon = new SceneNode();
+	root.add(anon);
+	const clip: AnimationClip = {
+		name: 'wave',
+		duration: 2,
+		blendMode: 'additive',
+		tracks: [
+			{ target: arm, path: 'translation', times: new Float32Array([0, 2]), values: new Float32Array([0, 0, 0, 2, 0, 0]), interpolation: 'LINEAR' },
+			{ target: hand, path: 'rotation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 0, 1, 0, 0]), interpolation: 'STEP' },
+			{ target: root, path: 'scale', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0]), interpolation: 'CUBICSPLINE' },
+			{ target: face, path: 'weights', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 1, 0.5]), interpolation: 'LINEAR' },
+			{ target: anon, path: 'scale', times: new Float32Array([0]), values: new Float32Array([1, 1, 1]), interpolation: 'LINEAR' },
+		],
+	};
+	const { json, skipped } = clipToJSON(clip, root);
+	assert.deepEqual(skipped.map((s) => s.track), [4], 'a node without a name');
+	assert.deepEqual(
+		json.tracks.map((t) => [t.name, t.type, t.interpolation]),
+		[['Arm.position', 'vector', undefined], ['Hand.quaternion', 'quaternion', 2300], ['.scale', 'vector', 'CUBICSPLINE'], ['Face.morphTargetInfluences', 'number', undefined]],
+	);
+	assert.equal(json.blendMode, 2501);
+	const text = JSON.stringify(json);
+	const back = clipFromJSON(JSON.parse(text), root);
+	assert.equal(back.skipped.length, 0);
+	assert.equal(back.clip.blendMode, 'additive');
+	for (let i = 0; i < 4; i++) {
+		assert.equal(back.clip.tracks[i]!.target, clip.tracks[i]!.target);
+		assert.equal(back.clip.tracks[i]!.interpolation, clip.tracks[i]!.interpolation);
+		assert.deepEqual([...back.clip.tracks[i]!.values], [...clip.tracks[i]!.values]);
+	}
+	// Resampled, a cubic track is one Three.js reads: linear keys on the curve.
+	const resampled = clipToJSON(clip, root, { cubic: 'resample', fps: 4 }).json.tracks[2]!;
+	assert.equal(resampled.interpolation, undefined);
+	assert.deepEqual(resampled.times, [0, 0.25, 0.5, 0.75, 1]);
+	assert.equal(resampled.values[6], 1.5, 'halfway along the spline, its keys flat');
+	assert.deepEqual(clipToJSON(clip, root, { cubic: 'resample', fps: 2.5 }).json.tracks[2]!.times.map((t) => +t.toFixed(6)), [0, 0.4, 0.8, 1], 'and one on the last key');
+
+	// Three.js's own JSON: smooth, step, bones, one morph by index, visible, and what needs importThreeAnimations.
+	hand.visible = true;
+	const three = clipFromJSON(
+		{
+			name: 'three',
+			duration: -1,
+			tracks: [
+				{ name: 'Arm.position', times: [0, 1, 2], values: [0, 0, 0, 1, 0, 0, 0, 0, 0], type: 'vector', interpolation: 2302 },
+				{ name: 'Hand.visible', times: [0, 1], values: [true, false], type: 'bool' },
+				{ name: 'Face.morphTargetInfluences[1]', times: [0, 3], values: [0, 1], type: 'number' },
+				{ name: 'Arm.bones[Hand].scale', times: [0, 1], values: [1, 1, 1, 2, 2, 2], type: 'vector' },
+				{ name: 'Face.material.opacity', times: [0, 1], values: [0, 1], type: 'number' },
+				{ name: 'Face.morphTargetInfluences[smile]', times: [0, 1], values: [0, 1], type: 'number' },
+				{ name: 'Nobody.position', times: [0], values: [0, 0, 0], type: 'vector' },
+				{ name: 'Arm.label', times: [0], values: ['hi'], type: 'string' },
+			],
+		},
+		root,
+	);
+	assert.equal(three.clip.duration, 3);
+	assert.deepEqual(three.skipped.map((s) => s.track), ['Face.material.opacity', 'Face.morphTargetInfluences[smile]', 'Nobody.position', 'Arm.label']);
+	assert.equal(three.clip.tracks[0]!.interpolation, 'CUBICSPLINE', 'smooth becomes the same curve as a spline');
+	const mixer = new AnimationMixer();
+	mixer.clipAction(three.clip).setLoop('once').play();
+	mixer.setTime(1.5);
+	assert.equal(hand.visible, false);
+	assert.equal((face.attachment as unknown as { morphWeights: Float32Array }).morphWeights[1], 0.5);
+	assert.deepEqual([...hand.scale], [2, 2, 2]);
+	// visible and one morph weight go back out under their Three.js names.
+	const out = clipToJSON(three.clip, root);
+	assert.deepEqual(out.json.tracks.map((t) => t.name), ['Arm.position', 'Hand.visible', 'Face.morphTargetInfluences[1]', 'Hand.scale']);
+	assert.deepEqual(out.json.tracks[1]!.values, [true, false]);
+	mixer.dispose();
+});
+
+test('Vertex colors: glTF COLOR_0 and Three.js color attributes, the shader multiplies them in, and morph targets change them', async () => {
+	// The shader: an input, a varying and the multiply, only with vertexColors.
+	const vc = { ...createStandardPBRMaterial(), vertexColors: true };
+	assert.match(compileToWGSL(vc), /@location\(10\) color: vec4f[\s\S]*albedo = albedo \* in\.color/);
+	assert.match(compileToGLSL300(vc).vertex, /in vec4 a_color;[\s\S]*v_color = a_color;/);
+	assert.match(compileToGLSL300(vc).fragment, /albedo = albedo \* v_color/);
+	assert.ok(!/in\.color/.test(compileToWGSL(createStandardPBRMaterial())));
+
+	// morphColors: the base colors (white without any), plus each target's offsets by its weight.
+	const base = createBoxGeometry(1);
+	const vcount = base.positions.length / 3;
+	const red = new Float32Array(vcount * 4);
+	for (let v = 0; v < vcount; v++) red.set([0, -0.5, -0.5, 0], v * 4);
+	const out = new Float32Array(vcount * 4);
+	morphColors({ ...base, morphTargets: [{ colors: red }, {}] }, new Float32Array([0.5, 1]), out);
+	assert.deepEqual([...out.subarray(0, 4)], [1, 0.75, 0.75, 1]);
+	const gray = new Float32Array(vcount * 4).fill(0.5);
+	morphColors({ ...base, colors: gray, morphTargets: [{ colors: red }] }, new Float32Array([1]), out);
+	assert.deepEqual([...out.subarray(4, 8)], [0.5, 0, 0, 0.5]);
+
+	// glTF: 8-bit normalized RGB COLOR_0 becomes RGBA floats; a target's float RGB COLOR_0 an offset with no alpha change.
+	const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+	const indices = new Uint16Array([0, 1, 2, 0]);
+	const colors = new Uint8Array([255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0]); // padded to 4 bytes a vertex
+	const delta = new Float32Array([0, 1, 0, 0, 0, 0, 0, 0, 0]);
+	const chunks = [positions, indices, colors, delta].map((a) => new Uint8Array(a.buffer));
+	const offsets: number[] = [];
+	let total = 0;
+	for (const c of chunks) {
+		offsets.push(total);
+		total = (total + c.byteLength + 3) & ~3;
+	}
+	const bin = new Uint8Array(total);
+	chunks.forEach((c, i) => bin.set(c, offsets[i]!));
+	const doc = {
+		asset: { version: '2.0' },
+		scenes: [{ nodes: [0, 1] }],
+		nodes: [{ name: 'Tri', mesh: 0 }, { name: 'Plain', mesh: 1 }],
+		materials: [{ name: 'Paint' }, { name: 'Other' }],
+		meshes: [
+			{ primitives: [{ attributes: { POSITION: 0, COLOR_0: 2 }, indices: 1, material: 0, targets: [{ COLOR_0: 3 }] }], weights: [0.5], extras: { targetNames: ['greener'] } },
+			{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 1 }] },
+		],
+		bufferViews: chunks.map((c, i) => ({ buffer: 0, byteOffset: offsets[i]!, byteLength: c.byteLength, ...(i === 2 ? { byteStride: 4 } : {}) })),
+		accessors: [
+			{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+			{ bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+			// Without `normalized` (glTF requires it on 8-bit colors; some exporters leave it out): still 0 to 1.
+			{ bufferView: 2, componentType: 5121, count: 3, type: 'VEC3' },
+			{ bufferView: 3, componentType: 5126, count: 3, type: 'VEC3' },
+		],
+	};
+	const backend = new HeadlessMockBackend();
+	const labels = new Map<number, string>();
+	const created = backend.createBuffer.bind(backend);
+	backend.createBuffer = (desc) => {
+		const ref = created(desc);
+		labels.set(ref.id, desc.label ?? '');
+		return ref;
+	};
+	const written: Array<{ label: string; data: number[] }> = [];
+	const write = backend.writeBuffer.bind(backend);
+	backend.writeBuffer = (ref, data, offset) => {
+		written.push({ label: labels.get(ref.id) ?? '', data: data instanceof Float32Array ? [...data] : [] });
+		write(ref, data, offset);
+	};
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using loaded = await loadGLTF(doc, [bin], scene, renderer);
+	const geom = loaded.geometries[0]!.value;
+	assert.deepEqual([...geom.colors!], [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+	assert.deepEqual([...geom.morphTargets![0]!.colors!], [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+	assert.equal(geom.morphTargets![0]!.name, 'greener', 'targetNames name the targets');
+	const [tri, plain] = loaded.root.children as [SceneNode, SceneNode];
+	const matOf = (n: SceneNode) => (n.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>).material.value;
+	assert.equal(matOf(tri).vertexColors, true, 'glTF multiplies the base color by COLOR_0');
+	assert.equal(matOf(plain).vertexColors, undefined);
+	assert.ok([...labels.values()].some((l) => l.endsWith(':colors')), 'the colors go to the GPU');
+
+	// Drawn: the morphed colors are computed for the weights, and again only when they change.
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 6], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const morphed = () => written.filter((w) => w.label === 'ather3d:morphedColors');
+	assert.deepEqual(morphed().map((w) => w.data.slice(0, 4)), [[1, 0.5, 0, 1]], 'red plus half the target');
+	renderer.render(scene, cam, 1);
+	assert.equal(morphed().length, 1, 'same weights: no new upload');
+	(tri.attachment as Extract<NonNullable<SceneNode['attachment']>, { kind: 'mesh' }>).morphWeights![0] = 1;
+	renderer.render(scene, cam, 1);
+	assert.deepEqual(morphed()[1]!.data.slice(0, 4), [1, 1, 0, 1]);
+	// The plain mesh draws with the white stand-in buffer, made once.
+	assert.equal([...labels.values()].filter((l) => l === 'ather3d:whiteColors').length <= 1, true);
+
+	// Three.js: RGB colors (alpha 1), whole-shape color targets less the base, offset ones as they are, vertexColors, names.
+	const three: ThreeGeometryLike = {
+		attributes: { position: { array: positions, itemSize: 3 }, color: { array: new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255]), itemSize: 3, normalized: true } },
+		index: { array: new Uint16Array([0, 1, 2]), itemSize: 1 },
+		morphAttributes: { color: [{ array: new Float32Array([1, 1, 0, 0, 1, 0, 0, 0, 1]), itemSize: 3, name: 'yellow' }] },
+	};
+	const g = importThreeGeometry(three);
+	assert.deepEqual([...g.colors!], [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+	assert.deepEqual([...g.morphTargets![0]!.colors!], [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+	assert.equal(g.morphTargets![0]!.name, 'yellow');
+	const rel = importThreeGeometry({ ...three, morphTargetsRelative: true });
+	assert.deepEqual([...rel.morphTargets![0]!.colors!.subarray(0, 4)], [1, 1, 0, 0], 'offsets: as they are, alpha unchanged');
+	assert.equal(importThreeGeometry({ ...three, attributes: { position: three.attributes.position! } }).morphTargets?.[0]?.colors, undefined, 'whole colors with no base to take away');
+	const rgba = importThreeGeometry({ attributes: { position: three.attributes.position!, color: { array: new Float32Array(12).fill(0.25), itemSize: 4 } } });
+	assert.deepEqual([...rgba.colors!.subarray(0, 4)], [0.25, 0.25, 0.25, 0.25]);
+	assert.equal(importThreeMaterial({ vertexColors: true }).vertexColors, true);
+	assert.equal(importThreeMaterial({}).vertexColors, undefined);
+});
+
+test('shiftClip, scaleClip: keys move and stretch; cubic tangents and Bezier handles keep the curve', () => {
+	const node = new SceneNode();
+	const lin: KeyframeTrack = { target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 2, 0, 0]), interpolation: 'LINEAR' };
+	assert.deepEqual([...shiftTrack(lin, 0.5).times], [0.5, 1.5]);
+	assert.equal(shiftTrack(lin, 0), lin);
+	assert.deepEqual([...scaleTrack(lin, 2).times], [0, 2]);
+	assert.throws(() => scaleTrack(lin, 0), /positive/);
+	assert.throws(() => scaleClip({ name: 'c', duration: 1, tracks: [] }, -1), /positive/);
+	// A cubic spline played twice as long is the same curve, at twice the time.
+	const cubic: KeyframeTrack = { target: node, path: 'translation', times: new Float32Array([0, 1]), values: new Float32Array([0, 0, 0, 0, 0, 0, 3, 0, 0, -2, 0, 0, 1, 0, 0, 0, 0, 0]), interpolation: 'CUBICSPLINE' };
+	const slow = scaleTrack(cubic, 2);
+	const a = new Float32Array(3), b = new Float32Array(3);
+	for (const t of [0.1, 0.3, 0.5, 0.8]) {
+		evaluateTrack(cubic, t, a);
+		evaluateTrack(slow, t * 2, b);
+		assert.ok(Math.abs(a[0]! - b[0]!) < 1e-6, `cubic at ${t}`);
+	}
+	assert.deepEqual([...cubic.values.subarray(6, 9)], [3, 0, 0], 'the original is untouched');
+	// Bezier: its handles are shares of the gaps, so they stretch too.
+	const bt = [0, 1], bv = [0, 0, 0, 1, 2, 0];
+	const bz: KeyframeTrack = { target: node, path: 'translation', times: new Float32Array(bt), values: new Float32Array(bv), interpolation: bezierInterpolant(bt, bv, [-1, 0, -1, 0, -1, 0, 0.5, 1, 0.5, 2, 0.5, 0], [0.5, 0, 0.5, 0, 0.5, 0, 2, 1, 2, 2, 2, 0]) };
+	const clip = scaleClip(shiftClip({ name: 'c', duration: 1, tracks: [bz, cubic] }, 1), 0.5);
+	assert.equal(clip.duration, 1);
+	for (const t of [0.2, 0.5, 0.9]) {
+		evaluateTrack(bz, t, a);
+		evaluateTrack(clip.tracks[0]!, (t + 1) * 0.5, b);
+		assert.ok(Math.abs(a[1]! - b[1]!) < 1e-6, `bezier at ${t}`);
+	}
+	assert.equal(shiftClip({ name: 'c', duration: 1, tracks: [] }, -2).duration, 0);
+});
+
+test('createMorphSequenceClips: one clip per numbered run of targets, as Three.js groups them; by name or index', () => {
+	const names = ['walk_001', 'walk_002', 'walk_003', 'run1', 'run2', 'run3', 'run4', 'smile'];
+	const handles = new ResourceRegistry();
+	const geometry = handles.create<GeometryData>('g', { positions: new Float32Array(3), morphTargets: names.map((name) => ({ name })) } as unknown as GeometryData, 0, () => {});
+	const weights = new Float32Array(names.length);
+	const node = new SceneNode({ name: 'Face', attachment: { kind: 'mesh', geometry, material: handles.create('m', null as never, 0, () => {}), castShadow: false, receiveShadow: false, morphWeights: weights } });
+	const clips = createMorphSequenceClips(node, 10);
+	assert.deepEqual(clips.map((c) => [c.name, c.tracks.length, +c.duration.toFixed(4)]), [['walk_', 3, 0.3], ['run', 4, 0.4]]);
+	assert.deepEqual(clips[1]!.tracks.map((t) => t.times.length), [4, 4, 3, 4], 'a target with no key at 0 gets no closing key, as in Three.js');
+	// Three.js r188's keys for 3 targets, looping: off, on, off around each target's frame.
+	assert.deepEqual(clips[0]!.tracks.map((t) => [[...t.times].map((x) => +x.toFixed(4)), [...t.values]]), [
+		[[0, 0.1, 0.2, 0.3], [1, 0, 0, 1]],
+		[[0, 0.1, 0.2, 0.3], [0, 1, 0, 0]],
+		[[0, 0.1, 0.2, 0.3], [0, 0, 1, 0]],
+	]);
+	const mixer = new AnimationMixer();
+	weights[7] = 0.7;
+	mixer.clipAction(clips[0]!).play();
+	mixer.setTime(0.15);
+	assert.deepEqual([...weights].map((w) => +w.toFixed(4)), [0, 0.5, 0.5, 0, 0, 0, 0, 0.7], 'only its own targets; the smile stays');
+	mixer.dispose();
+	const once = createMorphSequenceClip('pick', node, 1, false, ['run2', 0]);
+	// Two targets, no loop: Three.js's keys [(i+1)%2, i, (i+1)%2] in time order.
+	assert.deepEqual(once.tracks.map((t) => [[...t.times], [...t.values]]), [[[0, 1, 1], [1, 0, 0]], [[0, 0, 1], [0, 0, 1]]]);
+	assert.throws(() => createMorphSequenceClip('x', node, 1, true, ['frown']), /no morph target "frown"/);
+});
+
+test('clipJSONFromLegacy: Three.js\'s old JSON model animations (parseAnimation), bones and morph keys', () => {
+	const json = clipJSONFromLegacy({
+		name: 'wave', fps: 24, length: 2,
+		hierarchy: [
+			{ keys: [{ time: 0, pos: [0, 0, 0], rot: [0, 0, 0, 1], scl: [1, 1, 1] }, { time: 1, pos: [1, 0, 0], rot: [0, 0, Math.SQRT1_2, Math.SQRT1_2] }] },
+			{ keys: [] },
+			{ keys: [{ time: 0, morphTargets: ['a'] }, { time: 0.5, morphTargets: ['b'] }, { time: 1, morphTarget: 'a', morphTargets: ['a', 'b'] }] },
+		],
+	}, [{ name: 'Hip' }, 'Knee', { name: 'Body' }], { mesh: 'Body' });
+	assert.deepEqual(json.tracks.map((t) => [t.name, t.times, t.values]), [
+		['Hip.position', [0, 1], [0, 0, 0, 1, 0, 0]],
+		['Hip.quaternion', [0, 1], [0, 0, 0, 1, 0, 0, Math.SQRT1_2, Math.SQRT1_2]],
+		['Hip.scale', [0], [1, 1, 1]],
+		['Body.morphTargetInfluences[a]', [0, 0.5, 1], [1, 0, 1]],
+		['Body.morphTargetInfluences[b]', [0, 0.5, 1], [0, 1, 0]],
+	]);
+	assert.equal(json.duration, 2);
+	assert.equal(clipJSONFromLegacy({ hierarchy: [] }, []).duration, -1);
+	assert.equal(clipJSONFromLegacy({}, []).name, 'default');
+	// Bound with clipFromJSON: the bones by name, the targets by their names.
+	const handles = new ResourceRegistry();
+	const geometry = handles.create<GeometryData>('g', { positions: new Float32Array(3), morphTargets: [{ name: 'a' }, { name: 'b' }] } as unknown as GeometryData, 0, () => {});
+	const weights = new Float32Array(2);
+	const body = new SceneNode({ name: 'Body', attachment: { kind: 'mesh', geometry, material: handles.create('m', null as never, 0, () => {}), castShadow: false, receiveShadow: false, morphWeights: weights } });
+	const hip = new SceneNode({ name: 'Hip' });
+	const root = new SceneNode({ name: 'Root' });
+	root.add(hip);
+	root.add(body);
+	const { clip, skipped } = clipFromJSON(json, root);
+	assert.deepEqual(skipped, []);
+	const mixer = new AnimationMixer();
+	mixer.clipAction(clip).setLoop('once').play();
+	mixer.setTime(0.25);
+	assert.deepEqual([+hip.position[0]!.toFixed(4), +weights[0]!.toFixed(4), +weights[1]!.toFixed(4)], [0.25, 0.5, 0.5]);
+	mixer.dispose();
+});
+
+test('importThreeAnimations: the old multi-material "materials[i]" target, played onto the Three.js material', () => {
+	using scene = new SceneGraph();
+	const inner: ThreeMaterialLike = { ...stdLikeMaterial(), opacity: 1 };
+	const box = threeNode('Box', { geometry: boxLikeGeometry(1), material: { ...stdLikeMaterial(), ...({ materials: [stdLikeMaterial(), inner] } as object) } });
+	const clip: ThreeAnimationClipLike = { name: 'm', tracks: [{ name: 'Box.materials[1].opacity', times: [0, 1], values: [1, 0] }, { name: 'Box.materials[5].opacity', times: [0, 1], values: [1, 0] }] };
+	const imported = importThreeScene(threeNode('R', { children: [box], animations: [clip] }), scene);
+	const { clips, skipped, onThreeObjects } = importThreeAnimations(imported);
+	assert.deepEqual(skipped.map((s) => `${s.track}: ${s.reason}`), ['Box.materials[5].opacity: no material there']);
+	assert.deepEqual(onThreeObjects.map((o) => o.track), ['Box.materials[1].opacity']);
+	const mixer = new AnimationMixer();
+	mixer.clipAction(clips[0]!).setLoop('once').play();
+	mixer.setTime(0.25);
+	assert.equal(inner.opacity, 0.75);
+	mixer.dispose();
 });

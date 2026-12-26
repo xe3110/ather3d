@@ -138,9 +138,11 @@ export async function mountBrowserDemo(
 		backend = new WebGL2Backend(canvas);
 	}
 
-	// Opt-ins: environment, bump and other extra maps; background textures. Apps that skip them don't bundle them.
-	useExtraMaps();
+	// Opt-in: background textures. Apps that skip it don't bundle them.
 	useBackgroundTextures();
+	// Bump, environment and the other extra maps load on demand with no call; awaiting the load first only
+	// makes the very first frame show them.
+	await useExtraMaps();
 
 	const renderer = new Renderer({ backend, shadowMapSize: 1024, shadowType: 'pcf-soft' });
 	await renderer.init();

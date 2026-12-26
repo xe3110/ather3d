@@ -9,8 +9,11 @@ export type RGBA = [number, number, number, number];
 export type NodeKind = 'group' | 'mesh' | 'instanced-mesh' | 'light' | 'camera';
 
 export interface MeshInfo { geometry: string; material: string; castShadow: boolean; receiveShadow: boolean; instanceCount: number | null; triangles: number }
-export type LightKind = 'directional' | 'point' | 'spot' | 'ambient' | 'hemisphere';
-/** `color` is the sky color for hemisphere lights. Only directional and spot lights cast shadows (one per scene). */
+export type LightKind = 'directional' | 'point' | 'spot' | 'ambient' | 'hemisphere' | 'probe' | 'reflection';
+/**
+ * `color` is the sky color for hemisphere lights, and a light probe's average color. Only directional and spot lights cast
+ * shadows (one per scene). A probe lights from all around, like ambient light that varies with direction.
+ */
 export interface LightInfo {
 	kind: LightKind;
 	color: Vec3;
@@ -26,6 +29,19 @@ export interface LightInfo {
 	penumbra?: number;
 	/** hemisphere: color for downward-facing surfaces. */
 	groundColor?: Vec3;
+	/**
+	 * probe: 27 numbers, the RGB of 9 spherical-harmonic radiance coefficients (Three.js SphericalHarmonics3 order and scale).
+	 * Setting only `color` makes a probe that lights evenly from all around in that color.
+	 */
+	sh?: number[];
+	/** probe: makes it local, lighting meshes within this distance of the node in place of scene-wide probes. */
+	radius?: number;
+	/** reflection: the box (world units, centered on the node) whose shiny surfaces reflect the app's capture of it (bakeReflectionProbes). */
+	size?: Vec3;
+	/** reflection: fade-out distance past the box (default 1). */
+	blend?: number;
+	/** reflection: captured again every frame, so its reflections follow the scene (costly). */
+	live?: boolean;
 }
 export interface CameraInfo { fovDeg: number; near: number; far: number }
 

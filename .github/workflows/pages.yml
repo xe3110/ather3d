@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
-      - 'examples/browser-demo.*'
+      - 'examples/**'
       - 'assets/**'
       - 'scripts/build-site.mjs'
       - 'package.json'
