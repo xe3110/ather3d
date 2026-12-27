@@ -1,19 +1,25 @@
-// The demo site: the showcase at the root, lines, points and sprites at /primitives/, and one route per
-// animation feature at /animation/<id>/.
+// The demo site: the showcase at the root, lines, points and sprites at /primitives/, fog, clipping, tone mapping,
+// render targets, post-processing and WebXR at /rendering/, and one route per animation feature at /animation/<id>/.
 // The built site (npm run build:site) has a page at each route's path. The page in examples/ has no paths of
 // its own, so there the route comes from ?demo=<id> instead.
 import { mountBrowserDemo } from './browser-demo.ts';
 import { ANIMATION_DEMOS, mountAnimationDemo, type AnimationDemoId, type DemoUI } from './animation-demos.ts';
 import { PRIMITIVES_DEMO, mountPrimitivesDemo } from './primitives-demo.ts';
+import { RENDERING_DEMO, mountRenderingDemo } from './rendering-demo.ts';
 
 export { ANIMATION_DEMOS } from './animation-demos.ts';
 export { PRIMITIVES_DEMO } from './primitives-demo.ts';
+export { RENDERING_DEMO } from './rendering-demo.ts';
 
-type RouteId = AnimationDemoId | typeof PRIMITIVES_DEMO.id;
-/** Every route but the showcase: primitives, then the animation features. */
-const ROUTES = [PRIMITIVES_DEMO, ...ANIMATION_DEMOS] as const;
+type TopId = typeof PRIMITIVES_DEMO.id | typeof RENDERING_DEMO.id;
+type RouteId = AnimationDemoId | TopId;
+/** Routes with a page of their own at the site's top level (the others are under animation/). */
+const TOP: readonly TopId[] = [PRIMITIVES_DEMO.id, RENDERING_DEMO.id];
+const isTop = (id: string | undefined): id is TopId => TOP.includes(id as TopId);
+/** Every route but the showcase: primitives, rendering, then the animation features. */
+const ROUTES = [PRIMITIVES_DEMO, RENDERING_DEMO, ...ANIMATION_DEMOS] as const;
 /** Where a route's page is, below the site's base. */
-const routePath = (id: RouteId): string => (id === PRIMITIVES_DEMO.id ? `${id}/` : `animation/${id}/`);
+const routePath = (id: RouteId): string => (isTop(id) ? `${id}/` : `animation/${id}/`);
 
 interface Route {
 	/** The route's id; `null` for the showcase, `undefined` for an id no route has. */
@@ -29,15 +35,15 @@ export function currentRoute(loc: Pick<Location, 'pathname' | 'search'> = locati
 	const params = new URLSearchParams(loc.search);
 	const backend = params.get('backend') === 'webgl2' ? 'backend=webgl2' : '';
 	if (pathRoutes) {
-		// …/<base>/animation/<id>/ and …/<base>/primitives/: the base is everything before them.
+		// …/<base>/animation/<id>/, …/<base>/primitives/ and …/<base>/rendering/: the base is everything before them.
 		const parts = loc.pathname.split('/');
 		const at = parts.lastIndexOf('animation');
-		const prim = parts.lastIndexOf(PRIMITIVES_DEMO.id);
+		const prim = Math.max(...TOP.map((id) => parts.lastIndexOf(id)));
 		const cut = at >= 0 ? at : prim >= 0 ? prim : -1;
 		const base = (cut >= 0 ? parts.slice(0, cut) : parts.slice(0, -1)).join('/') + '/';
-		const requested = at >= 0 ? (parts[at + 1] ?? '') : prim >= 0 ? PRIMITIVES_DEMO.id : null;
+		const requested = at >= 0 ? (parts[at + 1] ?? '') : prim >= 0 ? parts[prim]! : null;
 		return {
-			id: requested === null ? null : at >= 0 && requested === PRIMITIVES_DEMO.id ? undefined : known(requested),
+			id: requested === null ? null : at >= 0 && isTop(requested) ? undefined : known(requested),
 			requested,
 			href: (id) => `${base}${id ? routePath(id) : ''}${backend ? `?${backend}` : ''}`,
 		};
@@ -109,7 +115,7 @@ export interface DemoPage {
 export async function startDemo(page: DemoPage): Promise<{ dispose(): void; backendKind: string }> {
 	const route = currentRoute();
 	const title = ROUTES.find((d) => d.id === route.id);
-	// Navigation: the showcase, primitives and every animation route.
+	// Navigation: the showcase, primitives, rendering and every animation route.
 	const link = (id: RouteId | null, label: string) => {
 		const a = document.createElement('a');
 		a.href = route.href(id);
@@ -139,7 +145,12 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 	page.panel.innerHTML = `<h2></h2><div class="buttons"></div><p class="readout" aria-live="polite"></p><div class="info"></div>`;
 	page.panel.querySelector('h2')!.textContent = title!.title;
 	const ui = buildUI(page.panel.querySelector('.buttons')!, page.panel.querySelector('.info')!, page.panel.querySelector('.readout')!);
-	const demo = route.id === PRIMITIVES_DEMO.id ? await mountPrimitivesDemo(page.canvas, page.preferred, ui) : await mountAnimationDemo(page.canvas, route.id, page.preferred, ui);
+	const demo =
+		route.id === PRIMITIVES_DEMO.id
+			? await mountPrimitivesDemo(page.canvas, page.preferred, ui)
+			: route.id === RENDERING_DEMO.id
+				? await mountRenderingDemo(page.canvas, page.preferred, ui)
+				: await mountAnimationDemo(page.canvas, route.id, page.preferred, ui);
 	page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
 	return demo;
 }

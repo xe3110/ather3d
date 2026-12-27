@@ -121,7 +121,7 @@ export interface PipelineDescriptor {
 	readonly uvSets?: number;
 	readonly receiveShadows?: boolean;
 	/** Shadow-pass pipelines only: also run `fs_shadow`, writing to a color target of this format. */
-	readonly colorTarget?: 'rg16float' | 'rgba16float' | 'rgba8unorm';
+	readonly colorTarget?: 'rg16float' | 'rgba16float' | 'rgba8unorm' | 'rgba8unorm-srgb';
 	/**
 	 * `false` on a shadow-pass pipeline: no depth attachment or test, and group 0 binds the pass's input texture
 	 * (`setFrameUniforms`' map) as in the main pass. On a main-pass pipeline: every fragment is drawn and depth is left alone.
@@ -162,6 +162,12 @@ export interface RenderPassDescriptor {
 	readonly colorFace?: number;
 	/** With `colorTexture`: the mip level to draw into (default 0); the pass covers that level. */
 	readonly colorMip?: number;
+	/** WebGL 2 only: optional external framebuffer (e.g. `XRWebGLLayer.framebuffer`) instead of the default canvas framebuffer. */
+	readonly framebuffer?: WebGLFramebuffer | null;
+	/** WebGPU only: an external color view to draw into instead of the canvas (an `XRGPUBinding` sub-image), in the canvas format. */
+	readonly colorView?: unknown;
+	/** WebGPU only, with `colorView`: its `depth32float` view, the size of `colorView`. */
+	readonly depthView?: unknown;
 }
 
 export interface GPUBufferRef {
@@ -331,6 +337,8 @@ export interface WebGPUBackendOptions {
 	 * `webglcontextrestored` handling. Needs `requestDevice` when `device` is injected.
 	 */
 	readonly autoRecover?: boolean;
+	/** Request an XR-compatible adapter (`requestAdapter({ xrCompatible: true })`), needed for WebXR sessions on WebGPU (`ather3d/xr`). */
+	readonly xrCompatible?: boolean;
 }
 
 export interface WebGL2BackendOptions {
@@ -759,8 +767,8 @@ export class HeadlessMockBackend implements GraphicsBackend {
 
 /** Byte stride between per-draw uniform slots (WebGPU's default `minUniformBufferOffsetAlignment`). */
 const UNIFORM_SLOT_BYTES = 256;
-/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 420 * 4 = 1680 bytes). */
-const FRAME_UBO_BYTES = 1680;
+/** Exact byte size of `FrameUniforms` (`FRAME_LAYOUT.size * 4` = 456 * 4 = 1824 bytes). */
+const FRAME_UBO_BYTES = 1824;
 /** 256-byte-aligned slot stride for per-pass `FrameUniforms` slots in `_frameRing`. */
 const FRAME_SLOT_BYTES = Math.ceil(FRAME_UBO_BYTES / UNIFORM_SLOT_BYTES) * UNIFORM_SLOT_BYTES;
 
@@ -891,13 +899,13 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			this._format = this._options.format ?? 'bgra8unorm';
 		} else {
 			const navGpu = (typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: {
-				requestAdapter(): Promise<GPUAdapterLike | null>;
+				requestAdapter(o?: { xrCompatible?: boolean }): Promise<GPUAdapterLike | null>;
 				getPreferredCanvasFormat(): string;
 			} }).gpu : undefined);
 			if (!navGpu) {
 				throw new Error('ather3d: WebGPU is unavailable; explicitly construct WebGL2Backend instead.');
 			}
-			const adapter = await navGpu.requestAdapter();
+			const adapter = await navGpu.requestAdapter(this._options.xrCompatible ? { xrCompatible: true } : undefined);
 			if (!adapter) throw new Error('ather3d: Failed to acquire WebGPU adapter.');
 			this._device = await requestDeviceWithCompression(adapter);
 			const ctx = this.canvas.getContext('webgpu') as unknown as GPUCanvasContextLike | null;
@@ -1380,27 +1388,34 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			}
 		} else {
 			const ct = desc.colorTexture;
-			const colorView = ct
+			const colorView = desc.colorView
+				? desc.colorView
+				: ct
 				? this._gpuTextures.get(ct.id)?.createView({ dimension: '2d', baseArrayLayer: desc.colorFace ?? 0, arrayLayerCount: 1, baseMipLevel: desc.colorMip ?? 0, mipLevelCount: 1 })
 				: this._context.getCurrentTexture().createView();
 			const depth = ct && desc.depthTexture ? this._gpuTextures.get(desc.depthTexture.id) : this._depthTex;
+			const depthView = desc.colorView ? desc.depthView : depth?.createView();
+			const load = desc.clearDepth === false ? 'load' : 'clear';
 			this._pass = this._encoder.beginRenderPass({
 				label: desc.label,
 				colorAttachments: [
 					{
 						view: colorView,
 						clearValue: { r: desc.clearColor[0], g: desc.clearColor[1], b: desc.clearColor[2], a: desc.clearColor[3] },
-						loadOp: 'clear',
+						loadOp: load,
 						storeOp: 'store',
 					},
 				],
 				depthStencilAttachment: {
-					view: depth?.createView(),
+					view: depthView,
 					depthClearValue: desc.reverseZ ? 0.0 : 1.0,
-					depthLoadOp: 'clear',
+					depthLoadOp: load,
 					depthStoreOp: 'store',
 				},
 			});
+			if (desc.viewport && typeof this._pass.setViewport === 'function') {
+				this._pass.setViewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3], 0, 1);
+			}
 		}
 	}
 
@@ -1499,7 +1514,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		// Bind group 0: per-pass frame uniforms (+ shadow atlas on main shadow-receiving passes), cached per (pipeline, shadowMap, slotOffset)
 		if (!this._frameSlot) return;
 		const map = this._activeShadowMap;
-		const shadowId = (desc.shadowPass ? desc.depthTest === false : desc.receiveShadows !== false) && map ? map.id : 0;
+		const shadowId = desc.receiveShadows !== false && (desc.shadowPass ? desc.depthTest === false : true) && map ? map.id : 0;
 		const g0Key = `${this._activePipeline.id}|${shadowId}|${this._frameSlot.offset}`;
 		let g0 = this._frameBindGroups.get(g0Key);
 		if (!g0) {
@@ -1609,10 +1624,10 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			this._device = await this._options.requestDevice();
 		} else if (!this._options.device) {
 			const navGpu = (typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: {
-				requestAdapter(): Promise<GPUAdapterLike | null>;
+				requestAdapter(o?: { xrCompatible?: boolean }): Promise<GPUAdapterLike | null>;
 			} }).gpu : undefined);
 			if (navGpu) {
-				const adapter = await navGpu.requestAdapter();
+				const adapter = await navGpu.requestAdapter(this._options.xrCompatible ? { xrCompatible: true } : undefined);
 				if (!adapter) throw new Error('ather3d: Failed to re-acquire WebGPU adapter after device loss.');
 				this._device = await requestDeviceWithCompression(adapter);
 			}
@@ -2059,12 +2074,21 @@ export class WebGL2Backend extends HeadlessMockBackend {
 				gl.viewport(0, 0, w, h);
 			}
 		} else {
-			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+			gl.bindFramebuffer(gl.FRAMEBUFFER, desc.framebuffer ?? null);
 			gl.colorMask(true, true, true, true);
-			gl.viewport(0, 0, Math.max(1, this.canvas.width || 1), Math.max(1, this.canvas.height || 1));
-			gl.clearColor(desc.clearColor[0], desc.clearColor[1], desc.clearColor[2], desc.clearColor[3]);
-			gl.clearDepth(1.0);
-			gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+			const w = Math.max(1, this.canvas.width || 1);
+			const h = Math.max(1, this.canvas.height || 1);
+			if (desc.clearDepth !== false) {
+				gl.viewport(0, 0, w, h);
+				gl.clearColor(desc.clearColor[0], desc.clearColor[1], desc.clearColor[2], desc.clearColor[3]);
+				gl.clearDepth(1.0);
+				gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+			}
+			if (desc.viewport) {
+				gl.viewport(desc.viewport[0], desc.viewport[1], desc.viewport[2], desc.viewport[3]);
+			} else {
+				gl.viewport(0, 0, w, h);
+			}
 		}
 	}
 
@@ -2141,6 +2165,9 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		if (pr && data.length >= 416) gl.uniform4fv(pr, data.subarray(380, 416));
 		const vw = this._loc(p, 'u_viewport');
 		if (vw && data.length >= 420) gl.uniform4fv(vw, data.subarray(416, 420));
+		// Fog, exposure and clipping planes (FRAME_LAYOUT.effects), declared once an effect is installed.
+		const fx = this._loc(p, 'u_fx');
+		if (fx) gl.uniform4fv(fx, data.subarray(420, 456));
 	}
 
 	override setFrameUniforms(data: Float32Array, shadowMap?: GPUTextureRef | null): void {
@@ -2229,6 +2256,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		f1('u_dashScale', data[58] ?? 1);
 		f1('u_dashOffset', data[59] ?? 0);
 		if (data.length > 60) {
+			// The UV transforms, then any local clipping planes (one array, as the shaders declare it).
 			const uvt = this._loc(p, 'u_uvTransforms');
 			if (uvt) gl.uniform4fv(uvt, data.subarray(60));
 		}

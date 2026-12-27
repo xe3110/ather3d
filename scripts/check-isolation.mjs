@@ -190,6 +190,38 @@ else ok.push('example bundle without decodeEXR(): the OpenEXR decoder tree-shake
 const bakeMarkers = ['ather3d:reflectionCapture', 'ather3d:reflectionMips', 'ReflectionCapture', 'bakeReflectionProbes', 'updateReflectionProbes', 'ather3d:reflectionDepth'].filter((m) => cube.includes(m));
 if (bakeMarkers.length) errors.push(`example bundle contains reflection-probe baking: ${bakeMarkers.join(', ')}`);
 else ok.push('example bundle without bakeReflectionProbes(): reflection-probe capture and filtering tree-shaken out');
+// Fog, clipping planes, custom tone mapping, render targets, post-processing and WebXR must all tree-shake out of apps that never use them.
+{
+	const app = (src) => splitBuild({ contents: src }, 'fx-app.ts').upFront;
+	const has = (text, markers) => markers.filter((m) => text.includes(m));
+	const GROUPS = {
+		fog: ['frame.fx[0].w < 1.5', 'u_fx[0].w < 1.5'],
+		clipping: ['frame.fx[2u + ', 'mat.u_localClipPlanes['],
+		toneMapping: ['0.8566272', '12.47393', '0.0245786'],
+		renderTarget: ['"RenderTarget"', '}:color`'],
+		postprocessing: ['ather3d:postTri', 'bloom:down', 'lNW + lNE'],
+		xr: ['XRController:', 'xrProjectionToClipSpace', 'isSessionSupported'],
+	};
+	const strayCube = Object.entries(GROUPS).flatMap(([k, m]) => has(cube, m).map((hit) => `${k}:${hit}`));
+	if (strayCube.length) errors.push(`PBR-only example bundle contains opt-in rendering features: ${strayCube.join(', ')}`);
+	else {
+		const base = app("export { Renderer } from './src/renderer/index.ts';");
+		const withFog = app("import { useFog } from './src/shading/index.ts'; export { useFog }; export { Renderer } from './src/renderer/index.ts';");
+		const withClip = app("import { useClippingPlanes } from './src/shading/index.ts'; export { useClippingPlanes }; export { Renderer } from './src/renderer/index.ts';");
+		const withTone = app("import { useToneMapping } from './src/shading/index.ts'; export { useToneMapping }; export { Renderer } from './src/renderer/index.ts';");
+		const withTarget = app("export { Renderer, createRenderTarget, renderToTarget } from './src/renderer/index.ts';");
+		const withPost = app("export { PostProcessor, bloomPass, fxaaPass } from './src/postprocessing/index.ts';");
+		const withXR = app("export { WebXRManager, xrProjectionToClipSpace } from './src/xr/index.ts';");
+		const full = (text, k) => has(text, GROUPS[k]).length === GROUPS[k].length;
+		if (!full(withTarget, 'renderTarget') || has(withTarget, [...GROUPS.fog, ...GROUPS.clipping, ...GROUPS.toneMapping]).length) {
+			errors.push('control failed: render target apps should carry their code, and no fog / clipping / tone mapping');
+		} else if (has(withFog, GROUPS.fog).length !== GROUPS.fog.length || has(withClip, GROUPS.clipping).length !== GROUPS.clipping.length || has(withTone, GROUPS.toneMapping).length !== GROUPS.toneMapping.length || has(withPost, GROUPS.postprocessing).length !== GROUPS.postprocessing.length || has(withXR, GROUPS.xr).length !== GROUPS.xr.length) {
+			errors.push('control failed: apps importing fog / clipping / toneMapping / postprocessing / xr should carry their code');
+		} else {
+			ok.push(`opt-in rendering features tree-shaken out of minimal cube (useFog +${((withFog.length - base.length) / 1024).toFixed(1)}, useClippingPlanes +${((withClip.length - base.length) / 1024).toFixed(1)}, useToneMapping +${((withTone.length - base.length) / 1024).toFixed(1)}, render targets +${((withTarget.length - base.length) / 1024).toFixed(1)} KiB; postprocessing ${(withPost.length / 1024).toFixed(1)} KiB; xr ${(withXR.length / 1024).toFixed(1)} KiB minified)`);
+		}
+	}
+}
 // Animation and mesh deformation (CPU and GPU) must tree-shake out of an app that never animates.
 const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong', 'MeshDeformPass', 'transformFeedbackVaryings', 'ather3d:morphedColors'].filter((m) => cube.includes(m));
 if (animationMarkers.length) errors.push(`PBR-only example bundle contains animation / deformation code: ${animationMarkers.join(', ')}`);

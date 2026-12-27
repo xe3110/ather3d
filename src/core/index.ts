@@ -257,6 +257,24 @@ export interface TextureTransform {
 	readonly texCoord?: 0 | 1 | 2 | 3;
 }
 
+/**
+ * World-space clipping plane `[nx, ny, nz, constant]`: keeps fragments where `dot(N, worldPos) + constant >= 0`
+ * and discards fragments where `< 0` (matches Three.js `Plane`). Needs `useClippingPlanes()`.
+ */
+export type ClipPlane = readonly [number, number, number, number];
+
+/** Distance fog applied to scene materials (Three.js `Fog` / `FogExp2`). Needs `useFog()`. */
+export type SceneFog =
+	| { readonly kind: 'linear'; readonly color: readonly [number, number, number]; readonly near: number; readonly far: number }
+	| { readonly kind: 'exp2'; readonly color: readonly [number, number, number]; readonly density: number };
+
+/** Tone-mapping operator applied to linear HDR radiance before gamma encoding. Needs `useToneMapping()` for modes other than `'aces'`. */
+/**
+ * Tone-mapping curve. `'aces'` (the default) is Narkowicz's ACES fit; `'aces-filmic'` is Three.js's
+ * `ACESFilmicToneMapping`. `'linear'`, `'reinhard'`, `'cineon'`, `'agx'` and `'neutral'` match Three.js's curves.
+ */
+export type ToneMapping = 'none' | 'linear' | 'reinhard' | 'cineon' | 'aces' | 'aces-filmic' | 'agx' | 'neutral';
+
 export interface MaterialData {
 	readonly baseColor: [number, number, number, number];
 	readonly metallic: number;
@@ -375,6 +393,22 @@ export interface MaterialData {
 	/** Dashed lines: how far into the pattern the line starts (Three.js `LineMaterial.dashOffset`). Default `0`. */
 	readonly dashOffset?: number;
 	readonly receiveShadows?: boolean;
+	/** Whether `scene.fog` affects this material (default `true`; set `false` to opt out, matching Three.js `Material.fog`). */
+	readonly fog?: boolean;
+	/** Whether renderer tone mapping applies to this material (default `true`; set `false` for raw sRGB output, matching Three.js `Material.toneMapped`). */
+	readonly toneMapped?: boolean;
+	/** Per-material world-space clipping planes (up to 6; needs `useClippingPlanes()`). */
+	readonly clippingPlanes?: readonly ClipPlane[];
+	/** With `clippingPlanes`: discard only when clipped by ALL local planes instead of ANY (Three.js `Material.clipIntersection`, default `false`). */
+	readonly clipIntersection?: boolean;
+	/** Whether clipping planes also clip this material's shadow casters (Three.js `Material.clipShadows`, default `false`). */
+	readonly clipShadows?: boolean;
+	/**
+	 * Cut caps (needs `useClippingPlanes()`): where clipping planes cut into this mesh, the inside that shows through
+	 * is drawn as a flat lid on the plane, lit and shadowed as the material's surface there, so a closed mesh looks
+	 * solid rather than hollow. The mesh draws both its sides. Not with `clipIntersection` (default `false`).
+	 */
+	readonly clipCaps?: boolean;
 	/**
 	 * Phong specular highlight color, Toon Fresnel rim tint, or (physical) a tint on the dielectric
 	 * reflectance, default `[1, 1, 1]` (linear RGB; glTF `specularColorFactor`).
@@ -505,6 +539,12 @@ export type BaseMaterialInput = Partial<
 		| 'dashOffset'
 		| 'alphaCutoff'
 		| 'receiveShadows'
+		| 'fog'
+		| 'toneMapped'
+		| 'clippingPlanes'
+		| 'clipIntersection'
+		| 'clipShadows'
+		| 'clipCaps'
 	>
 >;
 
@@ -1118,6 +1158,8 @@ export class SceneGraph implements Disposable {
 	 * none). The screen's UVs run from `(0, 0)` at its top left to `(1, 1)` at its bottom right.
 	 */
 	backgroundTransform: TextureTransform | null = null;
+	/** Distance fog (`linear` or `exp2`, linear RGB color; needs `useFog()` from `ather3d/shading`). */
+	fog: SceneFog | null = null;
 
 	constructor(registry: ResourceRegistry = new ResourceRegistry()) {
 		this.registry = registry;

@@ -1,4 +1,4 @@
-// What each opt-in feature adds to an app, as the README's Tree-shaking table gives it: the gzipped (level 9)
+// What each opt-in feature adds to an app, as the Tree-shaking table in FEATURES.md gives it: the gzipped (level 9)
 // bytes an app loads up front, bundled with esbuild code splitting (as Vite, Rollup and webpack split by
 // default), for the minimal PBR cube app with the feature, minus the cube app alone. On-demand chunks are
 // listed by name. Run: npm run audit:sizes
@@ -59,6 +59,14 @@ const features = [
 	['lightProbeFromEnvironment(), next to prefilterEnvironment()', from('prefilterEnvironment, lightProbeFromEnvironment', 'renderer'), 'prefilterEnvironment()'],
 	['Reflection-probe baking', from('bakeReflectionProbes, updateReflectionProbes', 'renderer')],
 	['Reflection-probe baking, next to prefilterEnvironment()', from('prefilterEnvironment, bakeReflectionProbes, updateReflectionProbes', 'renderer'), 'prefilterEnvironment()'],
+	['Fog (useFog())', from('useFog', 'shading')],
+	['Clipping planes (useClippingPlanes())', from('useClippingPlanes', 'shading')],
+	['Tone mapping (useToneMapping())', from('useToneMapping', 'shading')],
+	['All three effects', from('useFog, useClippingPlanes, useToneMapping', 'shading')],
+	['Render targets', from('createRenderTarget, renderToTarget', 'renderer')],
+	['Post-processing, all passes', from('PostProcessor, bloomPass, fxaaPass, vignettePass, colorGradePass, toneMapPass, shaderPass', 'postprocessing')],
+	['Post-processing, FXAA only', from('PostProcessor, fxaaPass', 'postprocessing')],
+	['WebXR', from('WebXRManager', 'xr')],
 	['Raycasting', from('MeshBVH, Raycaster', 'spatial')],
 	['Lines (lineGeometry())', from('lineGeometry', 'primitives')],
 	['Points and sprites', from('pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial', 'primitives')],

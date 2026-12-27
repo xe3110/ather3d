@@ -82,7 +82,7 @@ export interface LoadGLTFOptions {
 	readonly lights?: boolean;
 	/**
 	 * Decodes `KHR_draco_mesh_compression` data with the app's Draco decoder (ather3d bundles none; see
-	 * the README for one built on Google's `draco3d`). Without it, Draco files load from their
+	 * FEATURES.md in the ather3d repository for one built on Google's `draco3d`). Without it, Draco files load from their
 	 * uncompressed fallback if they have one, and are refused if they don't.
 	 */
 	readonly decodeDraco?: (data: Uint8Array, attributes: Readonly<Record<string, DracoAttributeRequest>>) => Promise<DracoMeshData> | DracoMeshData;
@@ -555,8 +555,8 @@ function checkExtensions(doc: GLTFDocument, options: LoadGLTFOptions, warn: (m: 
 	const required = doc.extensionsRequired ?? [];
 	for (const name of required) {
 		if (supported(name)) continue;
-		if (name === 'KHR_draco_mesh_compression') throw new Error('ather3d/gltf: this file needs KHR_draco_mesh_compression; pass a Draco decoder as options.decodeDraco (see the README)');
-		if (name === 'KHR_texture_basisu') throw new Error('ather3d/gltf: this file needs KHR_texture_basisu; pass a Basis Universal transcoder as options.transcodeBasis (see the README)');
+		if (name === 'KHR_draco_mesh_compression') throw new Error('ather3d/gltf: this file needs KHR_draco_mesh_compression; pass a Draco decoder as options.decodeDraco (see FEATURES.md in the ather3d repository)');
+		if (name === 'KHR_texture_basisu') throw new Error('ather3d/gltf: this file needs KHR_texture_basisu; pass a Basis Universal transcoder as options.transcodeBasis (see FEATURES.md in the ather3d repository)');
 		throw new Error(`ather3d/gltf: this file requires ${name}, which ather3d doesn't support`);
 	}
 	for (const name of doc.extensionsUsed ?? []) {

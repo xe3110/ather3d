@@ -73,11 +73,13 @@ export interface Stage {
 	view(camera: SceneNode | null): void;
 	/** The canvas's width over its height. */
 	aspect(): number;
+	/** Draws each frame with `fn` (post-processing, say) instead of `renderer.render()`; `null` goes back. */
+	renderWith(fn: ((camera: SceneNode, aspect: number) => void) | null): void;
 	dispose(): void;
 }
 
-export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: { radius: number; target: Vec3 }): Promise<Stage> {
-	const backend: GraphicsBackend = preferred === 'webgpu' && 'gpu' in navigator ? new WebGPUBackend(canvas) : new WebGL2Backend(canvas);
+export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: { radius: number; target: Vec3 }, options: { xrCompatible?: boolean } = {}): Promise<Stage> {
+	const backend: GraphicsBackend = preferred === 'webgpu' && 'gpu' in navigator ? new WebGPUBackend(canvas, { xrCompatible: !!options.xrCompatible }) : new WebGL2Backend(canvas);
 	const renderer = new Renderer({ backend, shadowMapSize: 1024, shadowType: 'pcf-soft' });
 	await renderer.init();
 	const scene = new SceneGraph();
@@ -111,6 +113,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 	const mixer = new AnimationMixer();
 	const callbacks: Array<(dt: number) => void> = [];
 	let viewCamera = camera;
+	let custom: ((camera: SceneNode, aspect: number) => void) | null = null;
 	let last = performance.now();
 	let raf = 0;
 	const frame = (now: number): void => {
@@ -119,7 +122,9 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		mixer.update(dt);
 		for (const fn of callbacks) fn(dt);
 		orbit.update();
-		renderer.render(scene, viewCamera, (canvas.width || 1) / (canvas.height || 1));
+		const aspect = (canvas.width || 1) / (canvas.height || 1);
+		if (custom) custom(viewCamera, aspect);
+		else renderer.render(scene, viewCamera, aspect);
 		raf = requestAnimationFrame(frame);
 	};
 	raf = requestAnimationFrame(frame);
@@ -134,6 +139,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		onFrame: (fn) => void callbacks.push(fn),
 		view: (n) => void (viewCamera = n ?? camera),
 		aspect: () => (canvas.width || 1) / (canvas.height || 1),
+		renderWith: (fn) => void (custom = fn),
 		dispose() {
 			cancelAnimationFrame(raf);
 			orbit.dispose();

@@ -174,7 +174,7 @@ ${[1, 2, 3, 4, 5, 6, 7].map((k) => `    ${d} q${k} = probeAt(o + ${k});`).join('
 			return [fn, ` + max(probeLight(N, ${P}), ${v3}(0.0))`];
 		},
 		hdr: (body, blend, encode) =>
-			body.replace(/(vec4f?)\(pow\(acesToneMap\(hdr\), vec3f?\(1\.0 \/ 2\.2\)\), ([\w.]+)\)/g, (_, v: string, a: string) => {
+			body.replace(/(vec4f?)\(srgbOut\(acesToneMap\(hdr\)\), ([\w.]+)\)/g, (_, v: string, a: string) => {
 				const v3 = v === 'vec4f' ? 'vec3f' : 'vec3';
 				return `${v}(${encode ? `sqrt(clamp(hdr * 0.25, ${v3}(0.0), ${v3}(1.0)))` : 'hdr'}, ${blend ? a : '1.0'})`;
 			}),

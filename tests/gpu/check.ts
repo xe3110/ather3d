@@ -2,15 +2,17 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData, type ToneMapping } from '../../src/core/index.ts';
+import { WebXRManager } from '../../src/xr/index.ts';
 import { WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
 import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
 import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../../src/primitives/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
-import { Renderer, bakeReflectionProbes, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
+import { Renderer, bakeReflectionProbes, createRenderTarget, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
+import { PostProcessor, bloomPass, colorGradePass, fxaaPass, toneMapPass, vignettePass } from '../../src/postprocessing/index.ts';
 import {
-	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useExtraMaps,
+	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useClippingPlanes, useExtraMaps, useFog, useToneMapping,
 	createCustomMaterial, createLambertMaterial, createMatcapMaterial, createPhongMaterial, createPhysicalMaterial, createStandardPBRMaterial, createToonMaterial, createUnlitMaterial,
 	dot, f32, lightDir, swizzle1, uv, vec3FromScalars, vec4FromVec3, worldNormal, type MaterialGraph, type ShaderSources,
 } from '../../src/shading/index.ts';
@@ -202,6 +204,10 @@ async function compileCheck(device: GPUDevice): Promise<void> {
 			],
 		}),
 	]);
+	graphs.push(['pbr/fog+clip', { ...createStandardPBRMaterial(), fog: true, globalClipCount: 2, localClipCount: 2, clipIntersection: true }]);
+	for (const tm of ['none', 'linear', 'reinhard', 'cineon', 'aces', 'aces-filmic', 'agx', 'neutral'] as const) {
+		graphs.push([`pbr/tonemap-${tm}`, { ...createStandardPBRMaterial(), toneMapping: tm }]);
+	}
 
 	const gl = document.createElement('canvas').getContext('webgl2');
 	if (!gl) throw new Error('no WebGL 2 context');
@@ -270,6 +276,10 @@ interface SceneOptions {
 	readonly bake?: (scene: SceneGraph, renderer: Renderer) => Promise<void>;
 	/** Called after the first frame with a function that renders one more frame. */
 	readonly more?: (frame: () => FrameStats, sync: () => Promise<void>, backend: GraphicsBackend) => Promise<void>;
+	/** Optional renderer overrides (toneMapping, exposure, clippingPlanes). */
+	readonly rendererOpts?: { toneMapping?: ToneMapping; toneMappingExposure?: number; clippingPlanes?: readonly ClipPlane[] };
+	/** Replaces the default `renderer.render(scene, cam, 1)` call (e.g., for PostProcessor or renderToTarget). */
+	readonly customRender?: (scene: SceneGraph, cam: SceneNode, renderer: Renderer) => void;
 }
 /** Renders frames until the GPU deformer is ready (its WebGPU pipeline builds asynchronously; meanwhile meshes deform on the CPU). */
 const untilGpuDeforms = async (frame: () => FrameStats): Promise<void> => {
@@ -300,7 +310,14 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 	} else {
 		backend = new WebGL2Backend(canvas);
 	}
-	const renderer = new Renderer({ backend, shadowMapSize: 1024, ambientIntensity: 0, ...(shadowType ? { shadowType } : {}), ...(opts.meshDeformation ? { meshDeformation: opts.meshDeformation } : {}) });
+	const renderer = new Renderer({
+		backend,
+		shadowMapSize: 1024,
+		ambientIntensity: 0,
+		...(shadowType ? { shadowType } : {}),
+		...(opts.meshDeformation ? { meshDeformation: opts.meshDeformation } : {}),
+	});
+	Object.assign(renderer, opts.rendererOpts);
 	await renderer.init();
 	deviceFormats = backend.compressedTextureFormats;
 	const scene = new SceneGraph();
@@ -325,7 +342,11 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 	scene.add(cam);
 	if (device) device.pushErrorScope('validation');
 	await opts.bake?.(scene, renderer);
-	lastStats = renderer.render(scene, cam, 1);
+	if (opts.customRender) {
+		opts.customRender(scene, cam, renderer);
+	} else {
+		lastStats = renderer.render(scene, cam, 1);
+	}
 	if (opts.more) {
 		const gl = kind === 'webgl2' ? (backend as unknown as { _gl: WebGL2RenderingContext })._gl : null;
 		const px = new Uint8Array(4);
@@ -2326,10 +2347,302 @@ async function lightChecks(kind: Backend): Promise<void> {
 		expect('a plain mesh behind it stays hidden', hr > 200 && hg > 200 && hb > 200, { hidden: [hr, hg, hb], cover: [wr, wb] });
 		expect('skeleton helper bones draw on top in their color', br < wr - 30 && bg < bb && bb >= wb - 5, { bone: [br, bg, bb], cover: [wr, wb] });
 	}
+
+	// Fog: linear fog blends a far red mesh toward green fog color, while a fog: false mesh stays pure red.
+	await render('fog linear + opt-out', (s, _add, mat, box) => {
+		s.fog = { kind: 'linear', color: [0, 1, 0], near: 10, far: 18 };
+		s.add(new SceneNode({ name: 'Fogged', position: [-3, 0, 0], scale: [4, 0.2, 4], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'NoFog', position: [3, 0, 0], scale: [4, 0.2, 4], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1], fog: false, toneMapped: false })), castShadow: false, receiveShadow: false } }));
+	});
+	{
+		const [fr, fg, fb] = rgbAt(-3, 0), [nr, ng, nb] = rgbAt(3, 0);
+		expect('linear fog blends far red mesh toward green', fg > 140 && fr < 210 && fb < 20, { fogged: [fr, fg, fb] });
+		expect('fog: false material ignores scene fog', nr > 240 && ng < 10 && nb < 10, { noFog: [nr, ng, nb] });
+	}
+
+	// Clipping planes: local plane + clipShadows cuts a blocker and its shadow in half at x >= 0 while the floor stays unclipped;
+	// global clipping plane cuts everything at z > 5.
+	await render('clipping planes + clipShadows', (s, add, mat, box) => {
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true }, [0, 10, 0.01]);
+		s.add(new SceneNode({ name: 'Floor', position: [0, 0, 0], scale: [14, 0.2, 14], attachment: { kind: 'mesh', geometry: box, material: mat(lambertMaterial({ baseColor: [0.8, 0.8, 0.8, 1] })), castShadow: false, receiveShadow: true } }));
+		// Blocker at y=3 spans x=[-5, 5]; local plane x <= 0 clips the x > 0 half away (both visually and in shadow).
+		s.add(new SceneNode({ name: 'Blocker', position: [0, 3, -2], scale: [10, 0.2, 2], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1], clippingPlanes: [[-1, 0, 0, 0]], clipShadows: true, toneMapped: false })), castShadow: true, receiveShadow: false } }));
+		// Local clipIntersection: two planes (x <= 0 and z <= 3) with intersection discard only the (+x, +z) quadrant.
+		s.add(new SceneNode({
+			name: 'LocalClip', position: [0, 2, 3], scale: [6, 0.2, 4],
+			attachment: {
+				kind: 'mesh', geometry: box,
+				material: mat(unlitMaterial({ baseColor: [0, 0, 1, 1], clippingPlanes: [[-1, 0, 0, 0], [0, 0, -1, 3]], clipIntersection: true, toneMapped: false })),
+				castShadow: false, receiveShadow: false,
+			},
+		}));
+	}, 'pcf', { rendererOpts: { clippingPlanes: [[0, 0, -1, 5]] } });
+	{
+		// Floor is at y=0, Blocker at y=3 z=-2. At x=-2.5 z=-2 blocker is visible (red); at x=+2.5 z=-2 blocker is clipped so lit floor shows!
+		// At z=+6, the global plane z <= 5 clips the floor away to the dark clear color.
+		const [lr, lg] = rgbAt(-2.5, -2), [rr, rg, rb] = rgbAt(2.5, -2), [gr, gg, gb] = rgbAt(0, 6);
+		expect('local clip plane + clipShadows discards x > 0 half and its shadow while global clip cuts z > 5', lr > 200 && lg < 20 && rr > 100 && rg > 100 && rb > 100 && gr < 40 && gg < 40 && gb < 40, { kept: [lr, lg], clippedFloor: [rr, rg, rb], globalCut: [gr, gg, gb] });
+	}
+	// Cut caps: a 3-tall box cut at y = 1.5 with clipCaps shows a lid there, lit as the top of a solid 1.5-tall box
+	// would be. The same cut without caps shows its hollow inside, and a capped box no plane reaches looks plain.
+	await render('clip caps', (s, add, mat, box) => {
+		floor(s, mat, box);
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true }, [2, 10, 4]);
+		const solid = (name: string, position: Vec3, scale: Vec3, m: MaterialData) => s.add(new SceneNode({ name, position, scale, attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: true, receiveShadow: true } }));
+		const red = (extra: Partial<MaterialData>) => lambertMaterial({ baseColor: [1, 0.2, 0.1, 1], ...extra });
+		solid('Capped', [-4, 1.5, 0], [3, 3, 3], red({ clippingPlanes: [[0, -1, 0, 1.5]], clipCaps: true }));
+		solid('Reference', [4, 0.75, 0], [3, 1.5, 3], red({}));
+		solid('Hollow', [-4, 1.5, 5], [3, 3, 3], red({ clippingPlanes: [[0, -1, 0, 1.5]] }));
+		solid('Uncut', [4, 0.75, 5], [3, 1.5, 3], red({ clippingPlanes: [[0, -1, 0, 10]], clipCaps: true }));
+	}, 'pcf');
+	{
+		// Seen from 14 units up, a point 1.5 high shows 14 / 12.5 times farther from the view's center.
+		const top = (x: number, z: number) => rgbAt(x * (14 / 12.5), z * (14 / 12.5));
+		const lid = top(-4, 0), ref = top(4, 0), hollow = top(-4, 5), uncut = top(4, 5);
+		const gap = (a: number[], b: number[]) => Math.max(...a.map((v, k) => Math.abs(v - b[k]!)));
+		expect('clipCaps: the cut shows a lid, lit as the top of a solid box at that height', gap(lid, ref) <= 3, { lid, ref });
+		expect('clipCaps: without caps the same cut shows its hollow inside', gap(hollow, ref) > 20, { hollow, ref });
+		expect('clipCaps: a capped mesh that no plane cuts draws as usual', gap(uncut, ref) <= 3, { uncut, ref });
+	}
+
+
+	// Tone mapping & exposure: AgX vs Linear with exposure 0.25 vs toneMapped: false on HDR color [4, 1, 0].
+	await render('tone mapping exposure 0.25', (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'Mapped', position: [-3, 0, 0], scale: [4, 0.2, 4], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [4, 1, 0, 1] })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'Unmapped', position: [3, 0, 0], scale: [4, 0.2, 4], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [4, 1, 0, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+	}, undefined, { rendererOpts: { toneMapping: 'agx', toneMappingExposure: 0.25 } });
+	{
+		const [mr, mg] = rgbAt(-3, 0), [ur, ug] = rgbAt(3, 0);
+		expect('AgX with exposure 0.25 darkens HDR compared to toneMapped: false', ur > 240 && ug > 240 && mr < ur - 30 && mg < ug - 80, { mapped: [mr, mg], unmapped: [ur, ug] });
+	}
+
+	// Each Three.js curve against a JS port of Three.js r188's tonemapping_pars_fragment, at exposure 0.8, on an HDR
+	// orange and a saturated violet. Columns as in the GLSL source (mat3 takes columns).
+	{
+		type V = [number, number, number];
+		const mul = (m: readonly V[], v: V): V => [0, 1, 2].map((r) => m[0]![r]! * v[0] + m[1]![r]! * v[1] + m[2]![r]! * v[2]) as V;
+		const map = (v: V, f: (c: number) => number): V => v.map(f) as V;
+		const clamp01 = (v: V): V => map(v, (c) => Math.min(1, Math.max(0, c)));
+		const REC2020: V[] = [[0.6274, 0.0691, 0.0164], [0.3293, 0.9195, 0.088], [0.0433, 0.0113, 0.8956]];
+		const SRGB: V[] = [[1.6605, -0.1246, -0.0182], [-0.5876, 1.1329, -0.1006], [-0.0728, -0.0083, 1.1187]];
+		const INSET: V[] = [[0.856627153315983, 0.137318972929847, 0.11189821299995], [0.0951212405381588, 0.761241990602591, 0.0767994186031903], [0.0482516061458583, 0.101439036467562, 0.811302368396859]];
+		const OUTSET: V[] = [[1.1271005818144368, -0.1413297634984383, -0.14132976349843826], [-0.11060664309660323, 1.157823702216272, -0.11060664309660294], [-0.016493938717834573, -0.016493938717834257, 1.2519364065950405]];
+		const ACES_IN: V[] = [[0.59719, 0.076, 0.0284], [0.35458, 0.90834, 0.13383], [0.04823, 0.01566, 0.83777]];
+		const ACES_OUT: V[] = [[1.60475, -0.10208, -0.00327], [-0.53108, 1.10813, -0.07276], [-0.07367, -0.00605, 1.07602]];
+		const three: Partial<Record<ToneMapping, (c: V) => V>> = {
+			linear: (c) => clamp01(c),
+			reinhard: (c) => clamp01(map(c, (x) => x / (1 + x))),
+			cineon: (c) => clamp01(map(c, (x) => { const t = Math.max(0, x - 0.004); return Math.pow((t * (6.2 * t + 0.5)) / (t * (6.2 * t + 1.7) + 0.06), 2.2); })),
+			'aces-filmic': (c) => {
+				const i = mul(ACES_IN, map(c, (x) => x / 0.6));
+				return clamp01(mul(ACES_OUT, map(i, (v) => (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.432951) + 0.238081))));
+			},
+			agx: (c) => {
+				let v = map(mul(INSET, mul(REC2020, c)), (x) => Math.min(1, Math.max(0, (Math.log2(Math.max(x, 1e-10)) + 12.47393) / (4.026069 + 12.47393))));
+				v = map(v, (x) => 15.5 * x ** 6 - 40.14 * x ** 5 + 31.96 * x ** 4 - 6.868 * x ** 3 + 0.4298 * x ** 2 + 0.1191 * x - 0.00232);
+				return clamp01(mul(SRGB, map(mul(OUTSET, v), (x) => Math.pow(Math.max(0, x), 2.2))));
+			},
+			neutral: (c) => {
+				const m = Math.min(...c), o = m < 0.08 ? m - 6.25 * m * m : 0.04;
+				let v = map(c, (x) => x - o);
+				const peak = Math.max(...v);
+				if (peak < 0.76) return clamp01(v);
+				const d = 0.24, np = 1 - (d * d) / (peak + d - 0.76);
+				v = map(v, (x) => (x * np) / peak);
+				const g = 1 - 1 / (0.15 * (peak - np) + 1);
+				return clamp01(map(v, (x) => x * (1 - g) + np * g));
+			},
+		};
+		const EXPOSURE = 0.8, COLORS: V[] = [[2, 0.6, 0.15], [0.3, 0.05, 0.9]];
+		// Three.js's sRGBTransferOETF: linear near black, then a 1/2.4 power.
+		const srgb = (x: number): number => (x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);
+		const encode = (v: V): V => map(v, (x) => Math.round(255 * srgb(x)));
+		for (const [tm, curve] of Object.entries(three) as [ToneMapping, (c: V) => V][]) {
+			await render(`tone mapping ${tm} vs Three.js`, (s, _add, mat, box) => {
+				COLORS.forEach((c, i) => s.add(new SceneNode({ name: `C${i}`, position: [i ? 3 : -3, 0, 0], scale: [4, 0.2, 4], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [...c, 1] })), castShadow: false, receiveShadow: false } })));
+			}, undefined, { rendererOpts: { toneMapping: tm, toneMappingExposure: EXPOSURE } });
+			const got = [rgbAt(-3, 0), rgbAt(3, 0)];
+			const want = COLORS.map((c) => encode(curve(map(c, (x) => x * EXPOSURE))));
+			const gap = Math.max(...got.flatMap((g, i) => g.map((x, k) => Math.abs(x - want[i]![k]!))));
+			expect(`tone mapping '${tm}' matches Three.js r188's curve`, gap <= 3, { got, want, gap });
+		}
+		// The display encoding is the exact sRGB curve: a plain 2.2 gamma would show these dark grays at 15, 31 and 63.
+		const DARK = [0.002, 0.01, 0.05];
+		await render('sRGB output encoding', (s, _add, mat, box) => {
+			DARK.forEach((g, i) => s.add(new SceneNode({ name: `D${i}`, position: [(i - 1) * 4, 0, 0], scale: [3, 0.2, 3], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [g, g, g, 1], toneMapped: false })), castShadow: false, receiveShadow: false } })));
+		});
+		const dark = DARK.map((_, i) => rgbAt((i - 1) * 4, 0)[1]), wantDark = DARK.map((g) => Math.round(255 * srgb(g)));
+		expect('output uses the exact sRGB curve (as Three.js), not a 2.2 gamma, in the darkest tones', dark.every((d, i) => Math.abs(d - wantDark[i]!) <= 1), { dark, wantDark });
+	}
+
+	// WebXR on a real GPU: a scripted session hands WebXRManager two eyes, as a headset does: off-axis projections
+	// converging on the origin 14 units below, eye poses 2 units apart, and left / right halves of the image. Each eye's
+	// image must land in its half with its own view, with shadows drawn once for both. WebGL 2 gets OpenGL-style [-1, 1]
+	// projections and an XRWebGLLayer; WebGPU gets [0, 1] projections and an XRGPUBinding, both side by side in one
+	// texture (depth from ather3d) and as a two-layer texture array with the layer's own depth, as headsets lay them out.
+	for (const layout of kind === 'webgl2' ? ['webgl'] : ['side-by-side', 'texture-array']) {
+		const EYES = [-1, 1], N = 0.1, F = 100, HT = N * Math.tan(Math.PI / 6), HW = HT * 0.5, gpu = kind === 'webgpu';
+		const proj = (ex: number): Float32Array => {
+			const cx = (-ex * N) / 14, l = cx - HW, r = cx + HW, m = new Float32Array(16);
+			[m[0], m[5], m[8], m[9], m[10], m[11], m[14]] = [(2 * N) / (r - l), (2 * N) / (2 * HT), (r + l) / (r - l), 0, gpu ? -F / (F - N) : -(F + N) / (F - N), -1, gpu ? (-F * N) / (F - N) : (-2 * F * N) / (F - N)];
+			return m;
+		};
+		// Looking straight down, with screen up toward -Z (as the other checks' camera).
+		const pose = (ex: number) => ({ position: { x: ex, y: 14, z: 0 }, orientation: { x: -Math.SQRT1_2, y: 0, z: 0, w: Math.SQRT1_2 }, matrix: Float32Array.from([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, ex, 14, 0, 1]) });
+		const views = EYES.map((ex, i) => ({ eye: (i ? 'right' : 'left') as 'left' | 'right', projectionMatrix: proj(ex), transform: pose(ex) }));
+		/** Where world point `w` shows on the canvas (top-down fractions) for eye `i`. */
+		const seen = (i: number, [x, y, z]: Vec3): [number, number] => {
+			const m = views[i]!.projectionMatrix, xv = x - EYES[i]!, yv = -z, zv = y - 14;
+			return [i * 0.5 + 0.25 * ((m[0]! * xv + m[8]! * zv) / -zv + 1), 0.5 * (1 - (m[5]! * yv) / -zv)];
+		};
+		const half = (v: { eye: string }) => ({ x: v.eye === 'left' ? 0 : SIZE / 2, y: 0, width: SIZE / 2, height: SIZE });
+		const layer = { framebuffer: null, framebufferWidth: SIZE, framebufferHeight: SIZE, getViewport: half };
+		const session = { renderState: { ...(gpu ? {} : { baseLayer: layer }), depthNear: N, depthFar: F }, inputSources: [], requestReferenceSpace: async () => ({}), requestAnimationFrame: () => 0, end: async () => {}, updateRenderState: () => {} };
+		const frame = { session, getViewerPose: () => ({ transform: pose(0), views }) };
+		const CLOSE: Vec3 = [-1 + 0.02, 14 - 0.15, -0.03]; // 15 cm from the left eye, inside twice the 10 cm near plane
+		const INSIDE: Vec3 = [-1 - 0.015, 14 - 0.07, 0.015]; // 7 cm from the left eye: inside the near plane, so clipped
+		const GHOST: Vec3 = [-3, 0.05, 3]; // drawn in the first frame only: a later frame must not keep it
+		let ghost: SceneNode | undefined;
+		let xr: WebXRManager | undefined, xrStats: FrameStats | undefined, arrays: { color: GPUTexture; depth: GPUTexture } | undefined, layerFormat = '';
+		const unlit = (c: Vec3) => unlitMaterial({ baseColor: [...c, 1], toneMapped: false });
+		await render(`webxr stereo (${layout})`, (s, add, mat, box) => {
+			floor(s, mat, box);
+			blocker(s, mat, box, 'Blocker', [2.5, 3, 2], [1.5, 0.5, 1.5]);
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true, shadow: { intensity: 1 } }, [0, 10, 5]);
+			s.add(new SceneNode({ name: 'Red', position: [0, 0.05, 0], scale: [1, 0.1, 1], attachment: { kind: 'mesh', geometry: box, material: mat(unlit([1, 0, 0])), castShadow: false, receiveShadow: false } }));
+			s.add(new SceneNode({ name: 'Blue', position: [-3, 0.05, -3], scale: [1, 0.1, 1], attachment: { kind: 'mesh', geometry: box, material: mat(unlit([0, 0, 1])), castShadow: false, receiveShadow: false } }));
+			s.add(new SceneNode({ name: 'Close', position: CLOSE, scale: [0.01, 0.01, 0.01], attachment: { kind: 'mesh', geometry: box, material: mat(unlit([0, 1, 0])), castShadow: false, receiveShadow: false } }));
+			s.add(new SceneNode({ name: 'Inside', position: INSIDE, scale: [0.01, 0.01, 0.01], attachment: { kind: 'mesh', geometry: box, material: mat(unlit([1, 0, 1])), castShadow: false, receiveShadow: false } }));
+			s.add((ghost = new SceneNode({ name: 'Ghost', position: GHOST, scale: [1, 0.1, 1], attachment: { kind: 'mesh', geometry: box, material: mat(unlit([1, 1, 0])), castShadow: false, receiveShadow: false } })));
+		}, undefined, {
+			bake: async (_s, renderer) => {
+				xr = new WebXRManager(renderer);
+				if (!gpu) return void (await xr.attachSession(session));
+				const b = renderer.backend as unknown as { _device: GPUDevice; _context: GPUCanvasContext; _format: GPUTextureFormat };
+				// The canvas stands in for the headset's texture; copying the array layers into it needs COPY_DST.
+				b._context.configure({ device: b._device, format: b._format, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
+				if (layout === 'texture-array') {
+					const size = { width: SIZE / 2, height: SIZE, depthOrArrayLayers: 2 };
+					arrays = { color: b._device.createTexture({ size, format: b._format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), depth: b._device.createTexture({ size, format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT }) };
+				}
+				const binding = {
+					createProjectionLayer: (init: { colorFormat: string }) => ((layerFormat = init.colorFormat), {}),
+					getViewSubImage: (_l: unknown, v: { eye: string }) =>
+						arrays
+							? { colorTexture: arrays.color, depthStencilTexture: arrays.depth, viewport: { x: 0, y: 0, width: SIZE / 2, height: SIZE }, getViewDescriptor: () => ({ dimension: '2d', baseArrayLayer: v.eye === 'left' ? 0 : 1, arrayLayerCount: 1 }) }
+							: { colorTexture: b._context.getCurrentTexture(), viewport: half(v), getViewDescriptor: () => ({}) },
+				};
+				await xr.attachSession(session, { gpuBinding: binding });
+			},
+			customRender: (s, _cam, renderer) => {
+				xr!.renderXR(s, frame);
+				ghost!.visible = false;
+				xrStats = xr!.renderXR(s, frame);
+				if (!arrays) return;
+				const b = renderer.backend as unknown as { _device: GPUDevice; _context: GPUCanvasContext };
+				const enc = b._device.createCommandEncoder(), out = b._context.getCurrentTexture();
+				for (let i = 0; i < 2; i++) enc.copyTextureToTexture({ texture: arrays.color, origin: { x: 0, y: 0, z: i } }, { texture: out, origin: { x: (i * SIZE) / 2, y: 0 } }, { width: SIZE / 2, height: SIZE });
+				b._device.queue.submit([enc.finish()]);
+			},
+		});
+		const px = (i: number, w: Vec3) => p.rgb(...seen(i, w));
+		const red = [px(0, [0, 0.1, 0]), px(1, [0, 0.1, 0])], blue = [px(0, [-3, 0.1, -3]), px(1, [-3, 0.1, -3])];
+		const naive = p.rgb(0.25 + 0.25 * (((-3 - EYES[0]!) / 14) * (N / HW)), 0.5); // where blue would be if the left eye ignored its pose
+		const tag = gpu ? ` (WebGPU, ${layout})` : '';
+		expect(`WebXR${tag}: each eye draws the scene from its own pose and off-axis projection, in its half`, red.every(([r, g, b]) => r > 200 && g < 40 && b < 40) && blue.every(([r, g, b]) => b > 200 && r < 40 && g < 40), { red, blue, naive });
+		const shade = [0, 1].map((i) => ({ shadow: px(i, [2.5, 0, 0.4])[0], lit: px(i, [2.5, 0, -3])[0] }));
+		expect(`WebXR${tag}: both eyes show the shadow, from one shadow pass`, shade.every((e) => e.lit > 80 && e.shadow < e.lit * 0.4) && xrStats?.shadowDrawCalls === 1, { shade, shadowDrawCalls: xrStats?.shadowDrawCalls });
+		const close = px(0, CLOSE);
+		expect(`WebXR${tag}: an object 15 cm from the eye (a hand-held controller) is drawn, not culled`, close[1] > 200 && close[0] < 40, { close });
+		const inside = px(0, INSIDE);
+		expect(`WebXR${tag}: an object 7 cm from the eye, inside the 10 cm near plane, is clipped`, !(inside[0] > 200 && inside[2] > 200 && inside[1] < 40), { inside });
+		const ghosts = [px(0, GHOST), px(1, GHOST)];
+		expect(`WebXR${tag}: each eye starts its frame cleared (an object removed after the first frame is gone)`, ghosts.every(([r, g, b]) => !(r > 200 && g > 200 && b < 40)), { ghosts });
+		if (gpu) expect(`WebXR${tag}: the projection layer is asked for the canvas format`, layerFormat === navigator.gpu.getPreferredCanvasFormat(), { layerFormat });
+		arrays?.color.destroy();
+		arrays?.depth.destroy();
+		xr?.dispose();
+	}
+
+	// RenderTarget: render a split red (top, z < 0) / blue (bottom, z > 0) scene into an offscreen target, then display it on a quad.
+	await render('render target offscreen + upright sampling', (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'TopRed', position: [0, 0, -4], scale: [16, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 0, 0, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'BotBlue', position: [0, 0, 4], scale: [16, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 0, 1, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+		// A mid gray (0.2 linear, 124 in sRGB): double gamma encoding would show it near 180.
+		s.add(new SceneNode({ name: 'Gray', position: [5, 0.3, 0], scale: [4, 0.2, 3], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0.2, 0.2, 0.2, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+	}, undefined, {
+		customRender: (s, cam, renderer) => {
+			using rt = createRenderTarget(s, renderer, { width: 256, height: 256, format: 'rgba8unorm', label: 'OffscreenCheck' });
+			renderToTarget(renderer, s, cam, rt, 1);
+			// Resized and drawn again: the material keeps the target's texture handle.
+			rt.resize(200, 200);
+			renderToTarget(renderer, s, cam, rt, 1);
+			using displayScene = new SceneGraph();
+			// Standard top-down UV quad: (0,0) at top-left (-8,0,-8), (1,1) at bottom-right (8,0,8).
+			using quadGeo = uploadGeometry(displayScene, renderer, 'Quad', {
+				positions: new Float32Array([-8, 0, -8, 8, 0, -8, 8, 0, 8, -8, 0, 8]),
+				normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
+				uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+				indices: new Uint16Array([0, 2, 1, 0, 3, 2]),
+				bounds: { min: [-8, -0.1, -8], max: [8, 0.1, 8] },
+			});
+			using quadMat = registerMaterial(displayScene, 'QuadMat', unlitMaterial({ baseColor: [1, 1, 1, 1], baseColorTexture: rt.texture, toneMapped: false }));
+			displayScene.add(new SceneNode({ name: 'Display', position: [0, 0, 0], attachment: { kind: 'mesh', geometry: quadGeo, material: quadMat, castShadow: false, receiveShadow: false } }));
+			const dcam = new SceneNode({
+				name: 'DCam', position: [0, 14, 0],
+				quaternion: quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -Math.PI / 2),
+				attachment: { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: true },
+			});
+			displayScene.add(dcam);
+			renderer.render(displayScene, dcam, 1);
+		},
+	});
+	{
+		const [tr, , tb] = rgbAt(0, -4), [br, , bb] = rgbAt(0, 4);
+		expect('renderToTarget samples upright (top red, bottom blue)', tr > 200 && tb < 20 && bb > 200 && br < 20, { top: [tr, tb], bottom: [br, bb] });
+		const [gr, gg, gb] = rgbAt(5, 0);
+		expect('a render target keeps mid tones (sRGB texture, encoded once)', Math.abs(gr - 124) < 14 && Math.abs(gg - 124) < 14 && Math.abs(gb - 124) < 14, { gray: [gr, gg, gb] });
+	}
+
+	// PostProcessor: HDR bloom creates a red glow halo around a bright [6, 0, 0] center square, and vignette darkens corners.
+	await render('postprocessing bloom + vignette + fxaa + colorGrade + toneMap', (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'Bright', position: [0, 0, 0], scale: [3, 0.2, 3], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [6, 0, 0, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+	}, undefined, {
+		customRender: (s, cam, renderer) => {
+			using pp = new PostProcessor(renderer, { width: SIZE, height: SIZE, hdr: true });
+			pp.addPass(bloomPass({ threshold: 1.0, strength: 1.5, radius: 4 }));
+			pp.addPass(colorGradePass({ brightness: 0, contrast: 1.0, saturation: 1.0 }));
+			pp.addPass(toneMapPass({ toneMapping: 'aces', exposure: 1.0 }));
+			pp.addPass(fxaaPass());
+			pp.addPass(vignettePass({ offset: 0.5, darkness: 0.8 }));
+			pp.render(s, cam, 1);
+		},
+	});
+	{
+		const [cr] = rgbAt(0, 0), [hr] = rgbAt(2.2, 0), [farR] = rgbAt(7, 7);
+		expect('PostProcessor bloom bleeds red halo outside the bright square', cr > 200 && hr > 20 && farR < hr, { centerR: cr, haloR: hr, cornerR: farR });
+	}	// The default bloom reaches far: a glow one unit (about 32 pixels) past the square's edge, gone five units out.
+	await render('bloom reach', (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'Bright', position: [0, 0, 0], scale: [3, 0.2, 3], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [6, 0, 0, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+	}, undefined, {
+		customRender: (s, cam, renderer) => {
+			using pp = new PostProcessor(renderer, { width: SIZE, height: SIZE, hdr: true });
+			pp.addPass(bloomPass());
+			pp.render(s, cam, 1);
+		},
+	});
+	{
+		const [near] = rgbAt(2.5, 0), [far] = rgbAt(6.5, 0);
+		expect('default bloom glows a unit (about 32 pixels) past a bright edge', near > far + 15, { near, far });
+	}
+
 }
 
 async function main(): Promise<void> {
 	useVSMShadows();
+	useFog();
+	useClippingPlanes();
+	useToneMapping();
 	await useExtraMaps();
 	try {
 		const adapter = await navigator.gpu?.requestAdapter();

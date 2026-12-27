@@ -2,6 +2,8 @@ import { computeAABBFromPositions, multiplyMat4, type Mat4, type Vec3 } from '..
 import {
 	SceneNode,
 	type CameraAttachment,
+	type ClipPlane,
+	type ToneMapping,
 	type GeometryData,
 	type LightAttachment,
 	type MaterialData,
@@ -22,7 +24,10 @@ import {
 	toonShading,
 	unlitShading,
 	registerExtraMaps,
+	useClippingPlanes,
+	useFog,
 	useShadingModel,
+	useToneMapping,
 	type MaterialTextureSlot,
 	type ShadingModel,
 	type ShadingModelDef,
@@ -338,6 +343,20 @@ export interface ThreeMaterialLike {
 	readonly anisotropyRotation?: number;
 	readonly anisotropyMap?: ThreeTextureLike | null;
 	readonly dispersion?: number;
+	readonly fog?: boolean;
+	readonly toneMapped?: boolean;
+	readonly clippingPlanes?: readonly { readonly normal: { readonly x: number; readonly y: number; readonly z: number }; readonly constant: number }[] | null;
+	readonly clipIntersection?: boolean;
+	readonly clipShadows?: boolean;
+}
+
+export interface ThreeFogLike {
+	readonly isFog?: boolean;
+	readonly isFogExp2?: boolean;
+	readonly color?: ThreeColorLike;
+	readonly near?: number;
+	readonly far?: number;
+	readonly density?: number;
 }
 
 export interface ThreeObject3DLike {
@@ -362,6 +381,8 @@ export interface ThreeObject3DLike {
 	readonly backgroundIntensity?: number;
 	readonly backgroundBlurriness?: number;
 	readonly backgroundRotation?: number | { readonly x?: number; readonly y: number; readonly z?: number };
+	/** Distance fog (Three.js `Scene.fog`: `Fog` or `FogExp2`). */
+	readonly fog?: ThreeFogLike | null;
 	/** Three.js class name, e.g. `'PointLight'`. Lights are recognised by it. */
 	readonly type?: string;
 	readonly color?: ThreeColorLike;
@@ -629,6 +650,34 @@ export interface ImportThreeOptions {
 	 * faces need Three.js's mirrored layout, which `importThreeTexture` builds.
 	 */
 	readonly resolveTexture?: (texture: ThreeTextureLike, srgb: boolean) => ResourceHandle<TextureData> | undefined;
+	/**
+	 * Whether materials' own clipping planes clip (default `true`). Three.js applies them only with
+	 * `renderer.localClippingEnabled`, which is off by default: pass that value to match. See also `importThreeRendererSettings()`.
+	 */
+	readonly localClipping?: boolean;
+}
+
+/** The Three.js `WebGLRenderer` settings `importThreeRendererSettings()` reads. */
+export interface ThreeRendererLike {
+	readonly toneMapping?: number;
+	readonly toneMappingExposure?: number;
+	readonly clippingPlanes?: readonly { readonly normal: { readonly x: number; readonly y: number; readonly z: number }; readonly constant: number }[];
+}
+
+// Three.js's tone-mapping constants, NoToneMapping (0) to NeutralToneMapping (7); CustomToneMapping (5) has no match.
+const THREE_TONE: readonly (ToneMapping | undefined)[] = ['none', 'linear', 'reinhard', 'cineon', 'aces-filmic', undefined, 'agx', 'neutral'];
+const threePlane = (p: { readonly normal: { readonly x: number; readonly y: number; readonly z: number }; readonly constant: number }): ClipPlane => [p.normal.x, p.normal.y, p.normal.z, p.constant];
+
+/**
+ * Copies a Three.js renderer's tone mapping, exposure and clipping planes to `renderer`, installing
+ * `useToneMapping()` and `useClippingPlanes()` as needed. Three.js's `ACESFilmicToneMapping` becomes `'aces-filmic'`,
+ * the same curve; every Three.js tone mapping but `CustomToneMapping` has its match.
+ */
+export function importThreeRendererSettings(three: ThreeRendererLike, renderer: Renderer): void {
+	const mode = THREE_TONE[three.toneMapping ?? 0];
+	if (mode) useToneMapping(), (renderer.toneMapping = mode);
+	if (three.toneMappingExposure !== undefined && three.toneMappingExposure !== 1) useToneMapping(), (renderer.toneMappingExposure = three.toneMappingExposure);
+	if (three.clippingPlanes?.length) useClippingPlanes(), (renderer.clippingPlanes = three.clippingPlanes.map(threePlane));
 }
 
 function mapThreeWrap(w: number | TextureWrap | undefined): TextureWrap | undefined {
@@ -765,7 +814,7 @@ function envRotationRadians(rot: number | { readonly y: number } | undefined): n
 
 export function importThreeMaterial(
 	src: ThreeMaterialLike | undefined,
-	options?: Pick<ImportThreeOptions, 'resolveTexture'>,
+	options?: Pick<ImportThreeOptions, 'resolveTexture' | 'localClipping'>,
 ): MaterialData {
 	const def = THREE_SHADING[src?.isLineMaterial ? 'LineBasicMaterial' : src?.type ?? ''];
 	if (def) useShadingModel(def);
@@ -940,6 +989,16 @@ export function importThreeMaterial(
 		...(src?.anisotropyRotation !== undefined ? { anisotropyRotation: src.anisotropyRotation } : {}),
 		...(anisotropyTexture ? { anisotropyTexture } : {}),
 		...(src?.dispersion !== undefined ? { dispersion: src.dispersion } : {}),
+		...(src?.fog === false ? { fog: false } : {}),
+		...(src?.toneMapped === false ? (useToneMapping(), { toneMapped: false }) : {}),
+		...(src?.clippingPlanes && src.clippingPlanes.length > 0 && options?.localClipping !== false
+			? (useClippingPlanes(),
+				{
+					clippingPlanes: src.clippingPlanes.map(threePlane),
+					...(src.clipIntersection ? { clipIntersection: true } : {}),
+					...(src.clipShadows ? { clipShadows: true } : {}),
+				})
+			: {}),
 	};
 }
 
@@ -1118,6 +1177,13 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 	if (root.backgroundBlurriness !== undefined) target.backgroundBlurriness = root.backgroundBlurriness;
 	const bgRot = envRotationRadians(root.backgroundRotation);
 	if (bgRot !== undefined) target.backgroundRotation = bgRot;
+	if (root.fog) {
+		useFog();
+		const fc = rgb(root.fog.color);
+		target.fog = root.fog.isFogExp2 || root.fog.density !== undefined
+			? { kind: 'exp2', color: fc, density: root.fog.density ?? 0.00025 }
+			: { kind: 'linear', color: fc, near: root.fog.near ?? 1, far: root.fog.far ?? 1000 };
+	}
 
 	const convert = (obj: ThreeObject3DLike): SceneNode => {
 		const node = new SceneNode({
@@ -1158,7 +1224,7 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 				textureSink = (...use) => void slots.push(use);
 				let mData: MaterialData;
 				try {
-					mData = importThreeMaterial(rawMat, { resolveTexture });
+					mData = importThreeMaterial(rawMat, { resolveTexture, ...(options.localClipping === false ? { localClipping: false } : {}) });
 				} finally {
 					textureSink = null;
 				}

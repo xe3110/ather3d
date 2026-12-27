@@ -1,4 +1,6 @@
-import type { MaterialData } from '../core/index.ts';
+import type { ClipPlane, MaterialData, SceneFog, ToneMapping } from '../core/index.ts';
+export type { ToneMapping } from '../core/index.ts';
+export { useFog, useClippingPlanes, useToneMapping, toneMapFunction } from './effects.ts';
 import type { ExtraMapCode, ExtraMapHelpers, createExtraMaps } from './extra-maps.ts';
 
 export type ShaderDataType = 'f32' | 'i32' | 'u32' | 'bool' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f';
@@ -311,7 +313,7 @@ export interface MaterialGraph {
 	 * Write linear HDR radiance, not tone-mapped and gamma-encoded color (and alpha 1 unless blended), for a target of
 	 * this format: reflection-probe captures. `rgba8unorm` stores √(radiance ÷ 4), so it holds light up to 4.
 	 */
-	readonly hdrOutput?: 'rgba16float' | 'rgba8unorm';
+	readonly hdrOutput?: 'rgba16float' | 'rgba8unorm' | 'srgb';
 	/**
 	 * Unlit, Lambert and Phong: blend the environment map into the shaded color the way Three.js's `combine` does
 	 * (with `u_reflectivity` and the specular map's red channel), instead of lighting with it.
@@ -330,6 +332,18 @@ export interface MaterialGraph {
 	 * in world units when positive. Needs the vertex code `usePrimitives()` (`ather3d/primitives`) registers.
 	 */
 	readonly primitive?: 'points' | 'sprite' | 'lines';
+	/** Apply distance fog (`frame.fogColor` / `frame.fogParams`) when `useFog()` is enabled. */
+	readonly fog?: boolean;
+	/** Tone-mapping operator (default `'aces'`; modes other than `'aces'` need `useToneMapping()`). */
+	readonly toneMapping?: ToneMapping;
+	/** Number of active global clipping planes (`0..6`, in `frame.clipPlanes`). Needs `useClippingPlanes()`. */
+	readonly globalClipCount?: number;
+	/** Number of active per-material local clipping planes (`0..6`, in `u_localClipPlanes`). Needs `useClippingPlanes()`. */
+	readonly localClipCount?: number;
+	/** Discard only when clipped by ALL local planes instead of ANY. */
+	readonly clipIntersection?: boolean;
+	/** Shade the inside seen through a cut as a flat lid on the clipping plane (`clipCaps`). Needs `doubleSided`. */
+	readonly clipCaps?: boolean;
 }
 
 export interface MaterialGraphBaseOptions {
@@ -626,6 +640,9 @@ export const MAX_LIGHTS = 8;
 /** Most shadow-map tiles packed into the shadow atlas per frame (1 per directional/spot light, 6 per point light). */
 export const MAX_SHADOW_TILES = 8;
 
+/** Most global (or per-material local) clipping planes evaluated per draw. */
+export const MAX_CLIP_PLANES = 6;
+
 /**
  * Float offsets into the frame uniform block (`FrameUniforms` in WGSL, `u_*` uniforms in GLSL).
  * Each light takes 4 vec4s starting at `lights + i * 16`:
@@ -671,11 +688,18 @@ export const FRAME_LAYOUT = {
 	 * and their shadow casters, drawn with the camera's `viewProj` still in the block, to cast shadows of that size.
 	 */
 	viewport: 96 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
-	/** Total floats (420 floats = 1680 bytes). */
-	size: 100 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/**
+	 * What `useFog()`, `useToneMapping()` and `useClippingPlanes()` fill in (`FrameUniforms.fx`, GLSL `u_fx`, 9 `vec4`s,
+	 * declared once one of them is installed): `[fog r, g, b, mode]` (mode 0 off, 1 linear, 2 exp2),
+	 * `[fog near, far, density, tone-mapping exposure]`, the 6 global clipping planes `[nx, ny, nz, constant]`, and
+	 * `[their count, 0, 0, 0]`.
+	 */
+	effects: 100 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** Total floats (456 floats = 1824 bytes). */
+	size: 136 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
 } as const;
 
-const FRAME_WGSL = `struct FrameUniforms {
+const frameWGSL = (): string => `struct FrameUniforms {
   viewProj: mat4x4f,
   lightViewProj: mat4x4f,
   cameraPos: vec3f,
@@ -694,7 +718,7 @@ const FRAME_WGSL = `struct FrameUniforms {
   cameraRight: vec4f,
   cameraUp: vec4f,
   probe: array<vec4f, 9>,
-  viewport: vec4f,
+  viewport: vec4f,${effects.length ? '\n  fx: array<vec4f, 9>,' : ''}
 }`;
 
 const LIGHT_HELPERS_WGSL = `// xyz: unit vector toward the light; w: distance falloff × spot cone.
@@ -777,7 +801,7 @@ const SHADOW_HELPER_WGSL = `${SHADOW_HEAD_WGSL}  let dref = local.z - tileMeta.x
   return mix(1.0 - tileMeta.w, 1.0, sum / n);
 }`;
 
-const FRAME_GLSL = `uniform mat4 u_lightViewProj;
+const frameGLSL = (): string => `uniform mat4 u_lightViewProj;
 uniform vec3 u_cameraPos;
 uniform float u_lightCount;
 uniform vec3 u_ambientColor;
@@ -793,7 +817,7 @@ uniform vec4 u_shadowRects[${MAX_SHADOW_TILES}];
 uniform vec4 u_shadowMeta[${MAX_SHADOW_TILES}];
 uniform vec4 u_cameraRight;
 uniform vec4 u_cameraUp;
-uniform vec4 u_viewport;`;
+uniform vec4 u_viewport;${effects.length ? '\nuniform vec4 u_fx[9];' : ''}`;
 
 const LIGHT_HELPERS_GLSL = `vec4 lightSample(int i, vec3 p) {
   vec4 a = u_lights[i * 4];
@@ -887,7 +911,7 @@ export interface VSMShaders {
 	readonly blur: ShaderSources;
 }
 
-const SHADOW_PASS_HEAD_WGSL = `${FRAME_WGSL}
+const shadowPassHeadWGSL = (): string => `${frameWGSL()}
 struct ObjectUniforms {
   modelMatrix: mat4x4f,
   normalMatrix: mat4x4f,
@@ -936,7 +960,7 @@ ${SHADOW_HEAD_GLSL}  vec2 m = textureLod(u_shadowMap, clamp(baseUV, uvMin, uvMax
 		// `shadowParams.w` is the tile's 1 / far (0 for orthographic tiles) during the moment pass. Casters draw
 		// their back faces (front-face culling), so a lit surface is always nearer than its own moments.
 		depth: {
-			wgsl: `${SHADOW_PASS_HEAD_WGSL}
+			wgsl: `${shadowPassHeadWGSL()}
 struct VSIn {
   @location(0) pos: vec3f,
   @location(3) inst0: vec4f,
@@ -978,7 +1002,7 @@ void main() {
 		// A fullscreen triangle through the (identity) model matrix. `shadowParams.w` is 0 for the
 		// horizontal pass and 1 for the vertical one; each tile's blur radius in texels is `shadowMeta.x`.
 		blur: {
-			wgsl: `${SHADOW_PASS_HEAD_WGSL}@group(0) @binding(1) var shadowMap: texture_2d<f32>;
+			wgsl: `${shadowPassHeadWGSL()}@group(0) @binding(1) var shadowMap: texture_2d<f32>;
 @group(0) @binding(2) var shadowSampler: sampler;
 @vertex
 fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
@@ -1012,7 +1036,7 @@ void main() {
 }`,
 			glslFragment: `#version 300 es
 precision highp float;
-${FRAME_GLSL}
+${frameGLSL()}
 uniform sampler2D u_shadowMap;
 out vec4 fragColor;
 void main() {
@@ -1124,7 +1148,7 @@ fn filtered(fc: vec2f) -> vec4f {
 			.replaceAll('textureSampleLevel(shadowMap, shadowSampler, ', 'textureLod(u_shadowMap, ')
 			.replaceAll('frame.', 'u_');
 	return {
-		wgsl: `${SHADOW_PASS_HEAD_WGSL}@group(0) @binding(1) var shadowMap: texture_cube<f32>;
+		wgsl: `${shadowPassHeadWGSL()}@group(0) @binding(1) var shadowMap: texture_cube<f32>;
 @group(0) @binding(2) var shadowSampler: sampler;
 @vertex
 fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
@@ -1145,7 +1169,7 @@ void main() {
 }`,
 		glslFragment: `#version 300 es
 precision highp float;
-${FRAME_GLSL}
+${frameGLSL()}
 uniform samplerCube u_shadowMap;
 out vec4 fragColor;
 float radicalInverse(uint b) {
@@ -1489,7 +1513,7 @@ ${LOOP_W}
   }
   ${hasEnv ? extraMaps!.ibl(true) : ''}
   let hdr = albedo.rgb * indirect + direct${hasEnv ? ' + ibl' : ''} + emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph, shadowBlock) => {
 		const hasEnv = resolveGraphTextures(graph, pbrShading).bySlot.has('envMap');
@@ -1517,7 +1541,7 @@ ${LOOP_G}
   }
   ${hasEnv ? extraMaps!.ibl(false) : ''}
   vec3 hdr = albedo.rgb * indirect + direct${hasEnv ? ' + ibl' : ''} + emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -1541,14 +1565,14 @@ export const unlitShading: ShadingModelDef = {
 		if (hasEnv && graph.envCombine) {
 			return `  var hdr = albedo.rgb + emissive;
   ${extraMaps!.combine(graph, true, 'normalize(in.normal) * fd', specStrength(tex, true))}
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 		}
 		return hasEnv
 			? `  let envC = sampleEnv(reflect(-normalize(frame.cameraPos - in.worldPos), normalize(in.normal) * fd), 0.0);
   let hdr = albedo.rgb * mix(vec3f(1.0), envC, mat.u_envMapIntensity) + emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`
 			: `  let hdr = albedo.rgb + emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph) => {
 		const tex = resolveGraphTextures(graph, unlitShading);
@@ -1556,14 +1580,14 @@ export const unlitShading: ShadingModelDef = {
 		if (hasEnv && graph.envCombine) {
 			return `  vec3 hdr = albedo.rgb + emissive;
   ${extraMaps!.combine(graph, false, 'normalize(v_normal) * fd', specStrength(tex, false))}
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 		}
 		return hasEnv
 			? `  vec3 envC = sampleEnv(reflect(-normalize(u_cameraPos - v_worldPos), normalize(v_normal) * fd), 0.0);
   vec3 hdr = albedo.rgb * mix(vec3(1.0), envC, u_envMapIntensity) + emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`
 			: `  vec3 hdr = albedo.rgb + emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -1596,7 +1620,7 @@ ${LOOP_W}
   }
   ${cl ? 'var' : 'let'} hdr = albedo.rgb * (indirect${hasEnv && !cl ? ' + envDiffuse(N) * ao * mat.u_envMapIntensity' : ''}) + direct + emissive;
   ${cl}
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph, shadowBlock) => {
 		const tex = resolveGraphTextures(graph, lambertShading);
@@ -1609,7 +1633,7 @@ ${LOOP_G}
   }
   vec3 hdr = albedo.rgb * (indirect${hasEnv && !cl ? ' + envDiffuse(N) * ao * u_envMapIntensity' : ''}) + direct + emissive;
   ${cl}
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -1652,7 +1676,7 @@ ${LOOP_W}
   ${ibl ? 'let phongRough = sqrt(clamp(2.0 / (shininess + 2.0), 0.0, 1.0));\n  let ibl = (albedo.rgb * envDiffuse(N) * ao + sampleEnv(reflect(-V, N), phongRough) * mat.u_specularColor * specMask) * mat.u_envMapIntensity;' : ''}
   ${cl ? 'var' : 'let'} hdr = albedo.rgb * indirect + direct${ibl ? ' + ibl' : ''} + emissive;
   ${cl}
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph, shadowBlock) => {
 		const tex = resolveGraphTextures(graph, phongShading);
@@ -1675,7 +1699,7 @@ ${LOOP_G}
   ${ibl ? 'float phongRough = sqrt(clamp(2.0 / (shininess + 2.0), 0.0, 1.0));\n  vec3 ibl = (albedo.rgb * envDiffuse(N) * ao + sampleEnv(reflect(-V, N), phongRough) * u_specularColor * specMask) * u_envMapIntensity;' : ''}
   vec3 hdr = albedo.rgb * indirect + direct${ibl ? ' + ibl' : ''} + emissive;
   ${cl}
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -1715,7 +1739,7 @@ ${LOOP_W}
     direct = direct + albedo.rgb * band * lightColor + mat.u_specularColor * rim * radiance;
   }
   let hdr = albedo.rgb * (indirect${hasEnv ? ' + envDiffuse(N) * ao * mat.u_envMapIntensity' : ''}) + direct + emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph, shadowBlock) => {
 		const tex = resolveGraphTextures(graph, toonShading);
@@ -1731,7 +1755,7 @@ ${LOOP_G}
     direct += albedo.rgb * band * lightColor + u_specularColor * rim * radiance;
   }
   vec3 hdr = albedo.rgb * (indirect${hasEnv ? ' + envDiffuse(N) * ao * u_envMapIntensity' : ''}) + direct + emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -1769,7 +1793,7 @@ export const matcapShading: ShadingModelDef = {
   let mcUV = vec2f(dot(mx, Nc), dot(my, Nc)) * 0.495 + 0.5;
   let mcColor = ${mc ? `textureSample(${mc}Tex, ${mc}Sampler, vec2f(mcUV.x, 1.0 - mcUV.y)).rgb` : 'vec3f(mix(0.2, 0.8, mcUV.y))'};
   let hdr = albedo.rgb * mcColor + emissive;
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), albedo.a);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 	glsl: (graph) => {
 		const mc = resolveGraphTextures(graph, matcapShading).bySlot.get('matcap')?.source.slot;
@@ -1784,7 +1808,7 @@ export const matcapShading: ShadingModelDef = {
   vec2 mcUV = vec2(dot(mx, Nc), dot(my, Nc)) * 0.495 + 0.5;
   vec3 mcColor = ${mc ? `texture(u_${mc}Tex, vec2(mcUV.x, 1.0 - mcUV.y)).rgb` : 'vec3(mix(0.2, 0.8, mcUV.y))'};
   vec3 hdr = albedo.rgb * mcColor + emissive;
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), albedo.a);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), albedo.a);`;
 	},
 };
 
@@ -2010,7 +2034,7 @@ ${LOOP_W}
   let hlVec = direct + emissive${has('envMap') ? ' + envRefl' : ''};
   let hlAlpha = clamp(max(hlVec.r, max(hlVec.g, hlVec.b)), 0.0, 1.0);
   let outAlpha = albedo.a * mix(1.0, max(mix(fresnelA, 1.0, absorb), hlAlpha), transWeight);
-  return vec4f(pow(acesToneMap(hdr), vec3f(1.0 / 2.2)), outAlpha);`;
+  return vec4f(srgbOut(acesToneMap(hdr)), outAlpha);`;
 	},
 	glsl: (graph, shadowBlock) => {
 		const tex = resolveGraphTextures(graph, physicalShading);
@@ -2174,7 +2198,7 @@ ${LOOP_G}
   vec3 hlVec = direct + emissive${has('envMap') ? ' + envRefl' : ''};
   float hlAlpha = clamp(max(hlVec.r, max(hlVec.g, hlVec.b)), 0.0, 1.0);
   float outAlpha = albedo.a * mix(1.0, max(mix(fresnelA, 1.0, absorb), hlAlpha), transWeight);
-  fragColor = vec4(pow(acesToneMap(hdr), vec3(1.0 / 2.2)), outAlpha);`;
+  fragColor = vec4(srgbOut(acesToneMap(hdr)), outAlpha);`;
 	},
 };
 
@@ -2226,10 +2250,10 @@ export function packModelUniforms(def: ShadingModelDef, material: MaterialData, 
  * With `vsm` (from `createVSMShaders`), shadow receivers sample variance shadow maps instead of PCF.
  */
 /** Material uniform block, its binding and the material's texture bindings (WGSL group 1). */
-function materialDeclsWGSL(tex: ResolvedTextures): string {
+function materialDeclsWGSL(tex: ResolvedTextures, localClipCount = 0): string {
 	const uvCount = tex.uvTransformCount;
 	return `struct MaterialUniforms {
-${[...MATERIAL_UNIFORMS].map(([n, t]) => `  ${n}: ${t},`).join('\n')}${uvCount > 0 ? `\n  u_uvTransforms: array<vec4f, ${uvCount * 2}>,` : ''}
+${[...MATERIAL_UNIFORMS].map(([n, t]) => `  ${n}: ${t},`).join('\n')}${uvCount > 0 ? `\n  u_uvTransforms: array<vec4f, ${uvCount * 2}>,` : ''}${localClipCount > 0 ? `\n  u_localClipPlanes: array<vec4f, ${localClipCount}>,` : ''}
 }
 @group(1) @binding(0) var<uniform> mat: MaterialUniforms;
 ${tex.declared
@@ -2239,9 +2263,10 @@ ${uvCount > 0 ? UV_XFORM_WGSL : ''}`;
 }
 
 /** Material uniforms and samplers (GLSL fragment stage). */
-function materialDeclsGLSL(tex: ResolvedTextures): string {
-	const uvCount = tex.uvTransformCount;
-	return `${[...MATERIAL_UNIFORMS].map(([n, t]) => `uniform ${t === 'f32' ? 'float' : t.slice(0, 4)} ${n};`).join('\n')}${uvCount > 0 ? `\nuniform vec4 u_uvTransforms[${uvCount * 2}];` : ''}
+function materialDeclsGLSL(tex: ResolvedTextures, localClipCount = 0): string {
+	// The local clipping planes follow the UV transforms in the one array the backend uploads past the named uniforms.
+	const vec4s = tex.uvTransformCount * 2 + localClipCount;
+	return `${[...MATERIAL_UNIFORMS].map(([n, t]) => `uniform ${t === 'f32' ? 'float' : t.slice(0, 4)} ${n};`).join('\n')}${vec4s > 0 ? `\nuniform vec4 u_uvTransforms[${vec4s}];` : ''}
 ${tex.declared.map((m) => `uniform sampler${tex.bySlot.get(m.slot)?.cube ? 'Cube' : '2D'} u_${m.slot}Tex;`).join('\n')}`;
 }
 
@@ -2294,8 +2319,82 @@ const primitiveCode = (graph: MaterialGraph, wgsl: boolean, tex: ResolvedTexture
 	return code(wgsl, shadow, tex.vertexColors);
 };
 
-/** With `hdrOutput` (made only while reflection probes bake, so the extra-map code is loaded): linear HDR output. */
-const hdrBody = (body: string, graph: MaterialGraph): string => (graph.hdrOutput ? extraMaps!.hdr(body, graph.alphaMode === 'blend', graph.hdrOutput === 'rgba8unorm') : body);
+/** Opt-in shader code from `useFog()`, `useClippingPlanes()` and `useToneMapping()` (./effects.ts). */
+type FogShaderFn = (body: string, wgsl: boolean) => string;
+/** The fragment lines that discard what `graph`'s planes clip at `worldPos` ('' for none); `localBase`: where the local planes start in GLSL's `u_uvTransforms`. */
+type ClipShaderFn = (graph: MaterialGraph, wgsl: boolean, worldPos: string, localBase: number) => string;
+type ToneMapShaderFn = (mode: ToneMapping, wgsl: boolean) => string;
+
+/** @internal An opt-in effect's part in each frame and draw (`useFog()`, `useClippingPlanes()`, `useToneMapping()`). */
+export interface RenderEffect {
+	/** The fog shader code, clipping code or tone-mapping curves. */
+	readonly fog?: FogShaderFn;
+	readonly clip?: ClipShaderFn;
+	readonly tone?: ToneMapShaderFn;
+	/** With `clipCaps`: turns a compiled fragment shader's inside surface into the lid on the cut. */
+	readonly caps?: (fragment: string, wgsl: boolean) => string;
+	/** Fills its values in the frame block (`FRAME_LAYOUT.effects`) for a frame of `scene`. */
+	frame(fu: Float32Array, scene: { readonly fog: SceneFog | null }, settings: EffectSettings): void;
+	/** A draw of `mat` (a shadow caster, or linear HDR output): its part of the pipeline key and the graph fields it sets. */
+	draw(mat: MaterialData, caster: boolean, hdr: boolean): readonly [string, Partial<MaterialGraph>] | null;
+	/** Packs `mat`'s values after its UV transforms, from `end`; returns the new end. */
+	pack?(mat: MaterialData, mu: Float32Array, end: number): number;
+}
+
+/** @internal The renderer's settings the effects read (`renderer.toneMapping`, `toneMappingExposure`, `clippingPlanes`). */
+export interface EffectSettings {
+	readonly toneMapping?: ToneMapping | undefined;
+	readonly toneMappingExposure?: number | undefined;
+	readonly clippingPlanes?: readonly ClipPlane[] | undefined;
+}
+
+/** @internal The installed effects, in the order installed. */
+export const effects: RenderEffect[] = [];
+const effect = <K extends 'fog' | 'clip' | 'tone'>(k: K): RenderEffect[K] | undefined => effects.find((e) => e[k])?.[k];
+
+/**
+ * @internal Render targets' output (`createRenderTarget()`): linear HDR before the extra-map code loads, or with `srgb`
+ * tone-mapped linear color, which an sRGB target encodes.
+ */
+let hdrFallback: ((body: string, wgsl: boolean, toneMapped: boolean) => string) | undefined;
+/** @internal */
+export function registerHdrOutput(fn: (body: string, wgsl: boolean, toneMapped: boolean) => string): void {
+	hdrFallback = fn;
+}
+
+/**
+ * @internal The display encoding: the exact sRGB transfer curve (linear below 0.0031308, then a 1/2.4 power), as
+ * sRGB textures and Three.js use, rather than a plain 2.2 gamma, which lifts the darkest tones.
+ */
+export const SRGB_OUT_WGSL = `fn srgbOut(x: vec3f) -> vec3f {
+  let c = max(x, vec3f(0.0));
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}`;
+/** @internal */
+export const SRGB_OUT_GLSL = `vec3 srgbOut(vec3 x) {
+  vec3 c = max(x, vec3(0.0));
+  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308))));
+}`;
+
+const DEFAULT_TONEMAP_WGSL = `fn acesToneMap(x: vec3f) -> vec3f {
+  let a = 2.51;
+  let b = 0.03;
+  let c = 2.43;
+  let d = 0.59;
+  let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3f(0.0), vec3f(1.0));
+}`;
+const DEFAULT_TONEMAP_GLSL = `vec3 acesToneMap(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}`;
+
+/** With `fog`: fogged. With `hdrOutput` (reflection-probe captures, HDR render targets): linear HDR output. */
+const hdrBody = (body: string, graph: MaterialGraph, wgsl: boolean): string => {
+	const fog = graph.fog && effect('fog');
+	const out = fog ? fog(body, wgsl) : body;
+	const h = graph.hdrOutput;
+	return !h ? out : h === 'srgb' || !extraMaps ? hdrFallback!(out, wgsl, h === 'srgb') : extraMaps.hdr(out, graph.alphaMode === 'blend', h === 'rgba8unorm');
+};
 
 /** `albedo` from the base color, `baseColorTexture` and the alpha map's green channel. */
 function albedoLines(graph: MaterialGraph, tex: ResolvedTextures, wgsl: boolean): string {
@@ -2307,6 +2406,12 @@ function albedoLines(graph: MaterialGraph, tex: ResolvedTextures, wgsl: boolean)
 const discardLine = (wgsl: boolean): string => (wgsl ? 'if (albedo.a < mat.u_alphaCutoff) { discard; }' : 'if (albedo.a < u_alphaCutoff) discard;');
 
 export function compileToWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
+	const src = mainWGSL(graph, vsm);
+	const caps = graph.clipCaps ? effects.find((e) => e.caps)?.caps : undefined;
+	return caps ? caps(src, true) : src;
+}
+
+function mainWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
 	assertMaterialUniforms(graph);
 
 	const def = getShadingModel(graph.shadingModel ?? 'pbr');
@@ -2343,13 +2448,15 @@ export function compileToWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
 			: 'let N = Ng;';
 
 	const rawBody = def.wgsl(graph, '');
-	const body = hdrBody(usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, in.worldPos, Ng)', '1.0'), graph);
+	const body = hdrBody(usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, in.worldPos, Ng)', '1.0'), graph, true);
 	const plainHelpers = extraMaps?.helpers(tex, true, def.metallicRoughness) ?? '';
 	const localTable = def.lit && !!graph.lightProbe && !!graph.localProbes;
 	const reflected = graph.reflectionProbes ? extraMaps?.reflect(plainHelpers, body, true, !localTable) : undefined;
 	const reflect = reflected !== undefined;
+	const clipBlockW = effect('clip')?.(graph, true, 'in.worldPos', 0);
+	const toneFnW = effect('tone')?.(graph.toneMapping ?? 'aces', true) ?? DEFAULT_TONEMAP_WGSL;
 
-	return `${FRAME_WGSL}
+	return `${frameWGSL()}
 struct ObjectUniforms {
   modelMatrix: mat4x4f,
   normalMatrix: mat4x4f,${graph.localProbes || reflect ? '\n  probe: vec4f,' : ''}
@@ -2357,7 +2464,7 @@ struct ObjectUniforms {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 ${usesShadows && !vsmShadows ? '@group(0) @binding(1) var shadowMap: texture_depth_2d;\n@group(0) @binding(2) var shadowSampler: sampler_comparison;' : ''}
 @group(2) @binding(0) var<uniform> obj: ObjectUniforms;
-${materialDeclsWGSL(tex)}
+${materialDeclsWGSL(tex, graph.localClipCount)}
 ${vsInWGSL(tex)}
 struct VSOut {
   @builtin(position) clipPos: vec4f,
@@ -2379,14 +2486,8 @@ fn vs_main(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   return out;
 }
 
-fn acesToneMap(x: vec3f) -> vec3f {
-  let a = 2.51;
-  let b = 0.03;
-  let c = 2.43;
-  let d = 0.59;
-  let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3f(0.0), vec3f(1.0));
-}
+${toneFnW}
+${SRGB_OUT_WGSL}
 
 ${LIGHT_HELPERS_WGSL}
 ${vsmShadows?.wgsl ?? (usesShadows ? SHADOW_HELPER_WGSL : '')}
@@ -2394,7 +2495,7 @@ ${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_WGSL : ''}
 ${reflected?.[0] ?? plainHelpers}${def.lit && graph.lightProbe ? extraMaps?.probe(true, graph.localProbes)[0] ?? '' : ''}${reflected?.[1] ?? ''}
 
 @fragment
-fn fs_main(in: VSOut${graph.doubleSided ? ', @builtin(front_facing) ff: bool' : ''}) -> @location(0) vec4f {
+fn fs_main(in: VSOut${graph.doubleSided ? ', @builtin(front_facing) ff: bool' : ''}) -> @location(0) vec4f {${clipBlockW ? `\n  ${clipBlockW}` : ''}
   let fd = ${graph.doubleSided ? 'select(-1.0, 1.0, ff)' : '1.0'};${reflect ? '\n  reflP = in.worldPos;' : ''}${prim?.fragment ?? ''}
 ${albedoLines(graph, tex, true)}
   ${usesN ? 'let Ng = normalize(in.normal) * fd;' : ''}
@@ -2409,7 +2510,7 @@ ${body}
 
 /** Compiles the dedicated depth-only directional shadow pass shader to WGSL. */
 export function compileShadowToWGSL(): string {
-	return `${SHADOW_PASS_HEAD_WGSL}
+	return `${shadowPassHeadWGSL()}
 struct VSIn {
   @location(0) pos: vec3f,
   @location(3) inst0: vec4f,
@@ -2427,6 +2528,12 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4f {
 
 /** Compiles the exact same typed `MaterialGraph` AST to GLSL 300 es for every shading model. */
 export function compileToGLSL300(graph: MaterialGraph, vsm?: VSMShaders): { vertex: string; fragment: string } {
+	const out = mainGLSL(graph, vsm);
+	const caps = graph.clipCaps ? effects.find((e) => e.caps)?.caps : undefined;
+	return caps ? { vertex: out.vertex, fragment: caps(out.fragment, false) } : out;
+}
+
+function mainGLSL(graph: MaterialGraph, vsm?: VSMShaders): { vertex: string; fragment: string } {
 	assertMaterialUniforms(graph);
 
 	const def = getShadingModel(graph.shadingModel ?? 'pbr');
@@ -2481,10 +2588,12 @@ void main() {
 			: 'vec3 N = Ng;';
 
 	const rawBody = def.glsl(graph, '');
-	const body = hdrBody(usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, v_worldPos, Ng)', '1.0'), graph);
+	const body = hdrBody(usesShadows ? rawBody : rawBody.replaceAll('shadowFactor(li, v_worldPos, Ng)', '1.0'), graph, false);
 	const plainHelpers = extraMaps?.helpers(tex, false, def.metallicRoughness) ?? '';
 	const localTable = def.lit && !!graph.lightProbe && !!graph.localProbes;
 	const reflected = graph.reflectionProbes ? extraMaps?.reflect(plainHelpers, body, false, !localTable) : undefined;
+	const clipBlockG = effect('clip')?.(graph, false, 'v_worldPos', tex.uvTransformCount * 2);
+	const toneFnG = effect('tone')?.(graph.toneMapping ?? 'aces', false) ?? DEFAULT_TONEMAP_GLSL;
 
 	const fragment = `#version 300 es
 precision highp float;
@@ -2492,20 +2601,19 @@ precision highp sampler2DShadow;
 in vec3 v_worldPos;
 in vec3 v_normal;
 in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}${tex.vertexColors ? '\nin vec4 v_color;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
-${FRAME_GLSL}
+${frameGLSL()}
 uniform mat4 u_modelMatrix;
-${materialDeclsGLSL(tex)}
+${materialDeclsGLSL(tex, graph.localClipCount)}
 ${usesShadows && !vsmShadows ? 'uniform sampler2DShadow u_shadowMap;' : ''}
 out vec4 fragColor;
-vec3 acesToneMap(vec3 x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
+${toneFnG}
+${SRGB_OUT_GLSL}
 ${LIGHT_HELPERS_GLSL}
 ${vsmShadows?.glsl ?? (usesShadows ? SHADOW_HELPER_GLSL : '')}
 ${uvCount > 0 ? UV_XFORM_GLSL : ''}
 ${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_GLSL : ''}
 ${reflected?.[0] ?? plainHelpers}${def.lit && graph.lightProbe ? extraMaps?.probe(false, graph.localProbes)[0] ?? '' : ''}${reflected?.[1] ?? ''}
-void main() {
+void main() {${clipBlockG ? `\n  ${clipBlockG}` : ''}
   float fd = ${graph.doubleSided ? 'gl_FrontFacing ? 1.0 : -1.0' : '1.0'};${prim?.fragment ?? ''}
 ${albedoLines(graph, tex, false)}
   ${usesN ? 'vec3 Ng = normalize(v_normal) * fd;' : ''}
@@ -2533,26 +2641,30 @@ export function compileShadowCasterToWGSL(graph: MaterialGraph, moments: boolean
 	const tex = resolveGraphTextures(graph, getShadingModel(graph.shadingModel ?? 'pbr'));
 	const mask = graph.alphaMode === 'mask';
 	const prim = primitiveCode(graph, true, tex, true);
-	return `${SHADOW_PASS_HEAD_WGSL}${materialDeclsWGSL(tex)}
+	// Casters clip with their material's own planes only (see useClippingPlanes()).
+	const clipBlockW = effect('clip')?.(graph, true, 'in.worldPos', 0);
+	const hasClip = !!clipBlockW;
+	return `${shadowPassHeadWGSL()}${materialDeclsWGSL(tex, graph.localClipCount)}
 ${vsInWGSL(tex)}
 struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) d: f32,
-  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${prim?.varyings ?? ''}
+  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${hasClip ? '\n  @location(1) worldPos: vec3f,' : ''}${prim?.varyings ?? ''}
 }
 @vertex
 fn vs_shadow(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   var out: VSOut;
   let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
   out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}
-  ${prim ? `let worldMat = obj.modelMatrix * instMat;\n  ${prim.body}` : `let c = frame.lightViewProj * (obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0)));`}
+  ${prim ? `let worldMat = obj.modelMatrix * instMat;\n  ${prim.body}` : `let worldP = obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0));\n  let c = frame.lightViewProj * worldP;`}
+  ${hasClip ? `out.worldPos = ${prim ? '(worldMat * vec4f(in.pos, 1.0)).xyz' : 'worldP.xyz'};` : ''}
   out.clipPos = c;
   let k = frame.shadowParams.w;
   out.d = select(c.z, c.w * k, k > 0.0);
   return out;
 }
 @fragment
-fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {${prim?.fragment ?? ''}${mask || prim ? '' : '\n  _ = mat.u_baseColor;'}
+fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {${clipBlockW ? `\n${clipBlockW}` : ''}${prim?.fragment ?? ''}${mask || prim || graph.localClipCount ? '' : '\n  _ = mat.u_baseColor;'}
 ${mask ? `${albedoLines(graph, tex, true)}\n  ${discardLine(true)}\n` : ''}${moments ? '  return vec4f(in.d, in.d * in.d, 0.0, 1.0);\n' : ''}}`;
 }
 
@@ -2562,6 +2674,8 @@ export function compileShadowCasterToGLSL300(graph: MaterialGraph, moments: bool
 	const [dispDecl, localPos] = extraMaps?.disp(tex, false, tex.uvTransformCount) ?? ['', 'a_pos'];
 	const mask = graph.alphaMode === 'mask';
 	const prim = primitiveCode(graph, false, tex, true);
+	const clipBlockG = effect('clip')?.(graph, false, 'v_worldPos', tex.uvTransformCount * 2);
+	const hasClip = !!clipBlockG;
 	return {
 		vertex: `#version 300 es
 precision highp float;
@@ -2570,21 +2684,22 @@ uniform mat4 u_lightViewProj;
 uniform mat4 u_modelMatrix;
 uniform vec4 u_shadowParams;${dispDecl}${prim?.decl ?? ''}
 out float v_d;
-out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${prim?.varyings ?? ''}
+out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${hasClip ? '\nout vec3 v_worldPos;' : ''}${prim?.varyings ?? ''}
 void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
   v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}
-  ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 c = u_lightViewProj * (u_modelMatrix * (instMat * vec4(${localPos}, 1.0)));`}
+  ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 worldP = u_modelMatrix * (instMat * vec4(${localPos}, 1.0));\n  vec4 c = u_lightViewProj * worldP;`}
+  ${hasClip ? `v_worldPos = ${prim ? '(worldMat * vec4(a_pos, 1.0)).xyz' : 'worldP.xyz'};` : ''}
   gl_Position = c;
   v_d = u_shadowParams.w > 0.0 ? c.w * u_shadowParams.w : c.z;
 }`,
 		fragment: `#version 300 es
 precision highp float;
 in float v_d;
-in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
-${materialDeclsGLSL(tex)}
+in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${hasClip ? '\nin vec3 v_worldPos;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
+${materialDeclsGLSL(tex, graph.localClipCount)}
 ${tex.uvTransformCount > 0 ? UV_XFORM_GLSL : ''}
-${moments ? 'out vec4 fragColor;\n' : ''}void main() {${prim?.fragment ?? ''}
+${moments ? 'out vec4 fragColor;\n' : ''}void main() {${clipBlockG ? `\n${clipBlockG}` : ''}${prim?.fragment ?? ''}
 ${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${moments ? '  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);\n' : ''}}`,
 	};
 }
@@ -2643,7 +2758,7 @@ export function createBackgroundShaders(mode: 'sky' | 'cube' | 'screen'): Shader
 				`${w ? 'let' : 'vec3'} c = ${sampleSlotAt(tex, 'baseColor', `uvXform(${w ? 'vec2f(in.ndc.x, -in.ndc.y)' : 'vec2(v_ndc.x, -v_ndc.y)'} * 0.5 + 0.5, 0${w ? 'u' : ''})`, w ? 'wgsl' : 'glsl')}.rgb * ${w ? 'mat.' : ''}u_envMapIntensity + d * 0.0;`
 			: `${w ? 'let' : 'vec3'} c = bgSky(d) * ${w ? 'mat.' : ''}u_envMapIntensity;`;
 	return {
-		wgsl: `${FRAME_WGSL}
+		wgsl: `${frameWGSL()}
 struct ObjectUniforms {
   modelMatrix: mat4x4f,
   normalMatrix: mat4x4f,
@@ -2666,12 +2781,13 @@ fn vs_main(in: VSIn) -> VSOut {
 fn acesToneMap(x: vec3f) -> vec3f {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
 }
+${SRGB_OUT_WGSL}
 ${screen ? '' : `${env!.envWGSL('envMap', false, mode === 'cube')}\n${blur(true)}`}
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4f {
   ${ray(true)}
   ${color(true)}
-  return vec4f(pow(select(c, acesToneMap(c), mat.u_metallic > 0.5), vec3f(1.0 / 2.2)), 1.0);
+  return vec4f(srgbOut(select(c, acesToneMap(c), mat.u_metallic > 0.5)), 1.0);
 }`,
 		glslVertex: `#version 300 es
 precision highp float;
@@ -2684,18 +2800,19 @@ void main() {
 		glslFragment: `#version 300 es
 precision highp float;
 in vec2 v_ndc;
-${FRAME_GLSL}
+${frameGLSL()}
 uniform mat4 u_modelMatrix;
 ${materialDeclsGLSL(tex)}
 out vec4 fragColor;
 vec3 acesToneMap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
+${SRGB_OUT_GLSL}
 ${screen ? UV_XFORM_GLSL : `${env!.envGLSL('envMap', false, mode === 'cube')}\n${blur(false)}`}
 void main() {
   ${ray(false)}
   ${color(false)}
-  fragColor = vec4(pow(u_metallic > 0.5 ? acesToneMap(c) : c, vec3(1.0 / 2.2)), 1.0);
+  fragColor = vec4(srgbOut(u_metallic > 0.5 ? acesToneMap(c) : c), 1.0);
 }`,
 	};
 }

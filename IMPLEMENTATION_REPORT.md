@@ -3,7 +3,7 @@
 > Consolidated engineering evidence for both tracks: **Track 1 (5 Upstream Three.js PRs on `fix/audit-top-5`)** and **Track 2 (`ather3d` v0.2.0 clean-slate TypeScript engine)**.  
 > Environment: macOS, Node `v26.12.0`, npm `11.20.0`, git `2.52.0`.
 >
-> **Dated report.** This records the engine as it was at `v0.2.0`; only the bundle sizes and the head-to-head benchmark figures are kept up to date (last measured 2026-12-26). Much of what it lists as missing or planned has shipped since: skins, animations, morph targets, glTF extensions, and the KTX2 and meshopt decoders. For what ather3d supports today, see the [README](README.md) and its "Not supported yet" list.
+> **Dated report.** This records the engine as it was at `v0.2.0`; only the bundle sizes and the head-to-head benchmark figures are kept up to date (last measured 2026-12-26). Much of what it lists as missing or planned has shipped since: skins, animations, morph targets, glTF extensions, and the KTX2 and meshopt decoders. For what ather3d supports today, see [FEATURES.md](FEATURES.md) and its "Not supported yet" list.
 
 ---
 

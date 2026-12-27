@@ -51,7 +51,11 @@ import {
 	MAX_LIGHTS,
 	createVSMShaders,
 	createBackgroundShaders,
+	useClippingPlanes,
 	useExtraMaps,
+	useFog,
+	useToneMapping,
+	type ToneMapping,
 	dot,
 	f32,
 	mix,
@@ -73,6 +77,8 @@ import {
 	updateReflectionProbes,
 	createBoxGeometry,
 	createCheckerTexture,
+	createRenderTarget,
+	renderToTarget,
 	createSphereGeometry,
 	decodeEXR,
 	useEXRHTJ2K,
@@ -141,8 +147,10 @@ import { B44, B44A, DWAA, DWAB, NONE, PIZ, PXR24, RLE, ZIP, ZIPS, ZSTD, halfBits
 import { ht256EXR, ht32EXR, htYCEXR, lj2kEXR, lj2kFloatEXR, lj2kLegacyEXR } from './fixtures/exr.ts';
 import { lineGeometry, lineIndices, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial, usePrimitives } from '../src/primitives/index.ts';
 import { raycastSprite } from '../src/spatial/index.ts';
-import { importThreeAnimations, importThreeGeometry, importThreeLight, importThreeMaterial, importThreeScene, importThreeTexture, threeFovRad, whenThreeImagesReady } from '../src/interop-three/index.ts';
+import { importThreeAnimations, importThreeGeometry, importThreeLight, importThreeMaterial, importThreeRendererSettings, importThreeScene, importThreeTexture, threeFovRad, whenThreeImagesReady } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
+import { PostProcessor, bloomPass, colorGradePass, fxaaPass, shaderPass, toneMapPass, vignettePass } from '../src/postprocessing/index.ts';
+import { WebXRManager, xrProjectionToClipSpace, type XRFrameLike, type XRSessionLike } from '../src/xr/index.ts';
 import type { ThreeAnimationClipLike, ThreeGeometryLike, ThreeKeyframeTrackLike, ThreeMaterialLike, ThreeObject3DLike, ThreeTextureLike } from '../src/interop-three/index.ts';
 import type { GPUPipelineRef } from '../src/hal/index.ts';
 
@@ -1574,7 +1582,7 @@ test('Lit shaders loop over lights and sample shadows in the fragment shader on 
 	const noShadow = compileToWGSL(createLambertMaterial({ receiveShadows: false }));
 	assert.ok(!/fn shadowFactor|shadowMap/.test(noShadow), 'no shadow code when shadows are off');
 	assert.match(compileToWGSL(createStandardPBRMaterial()), new RegExp(`lights: array<vec4f, ${MAX_LIGHTS * 4}>`));
-	assert.equal(FRAME_LAYOUT.size * 4, 1680, 'frame uniform block is 1680 bytes');
+	assert.equal(FRAME_LAYOUT.size * 4, 1824, 'frame uniform block is 1824 bytes');
 });
 
 test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube faces + extra casters with per-pass WebGPU frame slots', async () => {
@@ -1590,7 +1598,7 @@ test('Multi-shadow atlas and omnidirectional point-light shadows render 6 cube f
 		createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
 		createBindGroup: ({ entries }) => {
 			const e0 = entries[0]?.resource as { offset?: number; size?: number } | undefined;
-			if (e0 && e0.size === 1680 && e0.offset !== undefined) frameOffsets.push(e0.offset);
+			if (e0 && e0.size === FRAME_LAYOUT.size * 4 && e0.offset !== undefined) frameOffsets.push(e0.offset);
 			return {};
 		},
 		createCommandEncoder: () => ({
@@ -4242,7 +4250,7 @@ test('scene.background: a color clears the view; textures draw first through a b
 	assert.deepEqual(clear, [0.06, 0.08, 0.11, 1], 'the default background');
 	scene.background = [0.5, 0, 2];
 	renderer.render(scene, cam, 1);
-	assert.deepEqual(clear.map((c) => +c.toFixed(4)), [+(0.5 ** (1 / 2.2)).toFixed(4), 0, 1, 1], 'linear color, gamma-encoded and clamped');
+	assert.deepEqual(clear.map((c) => +c.toFixed(4)), [+(1.055 * 0.5 ** (1 / 2.4) - 0.055).toFixed(4), 0, 1, 1], 'linear color, sRGB-encoded and clamped');
 	assert.ok(!bound.some((p) => p.label.startsWith('Background')), 'colors draw nothing');
 
 	assert.equal(sky.refCount, 1);
@@ -4559,7 +4567,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 	const g = createMatcapMaterial({ textures: [{ slot: 'matcap' }, { slot: 'normal' }, { slot: 'bump' }, { slot: 'occlusion' }, { slot: 'lightMap' }, { slot: 'envMap' }] });
 	const w = compileToWGSL(g);
 	const gl = compileToGLSL300(g);
-	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n  probe: array<vec4f, 9>,\n  viewport: vec4f,\n\}/, 'the camera basis, the light probe, then the viewport close the frame struct');
+	assert.match(w, /cameraRight: vec4f,\n  cameraUp: vec4f,\n  probe: array<vec4f, 9>,\n  viewport: vec4f,(\n  fx: array<vec4f, 9>,)?\n\}/, 'frame struct ends with camera basis, probe, viewport (and the effects\' values once one is installed)');
 	assert.match(w, /@group\(1\) @binding\(51\) var matcapTex: texture_2d<f32>;/);
 	assert.match(w, /let camB = cross\(camR, camU\);/);
 	assert.match(w, /let mx = normalize\(vec3f\(Vc\.z, 0\.0, -Vc\.x\)\);\n  let my = cross\(Vc, mx\);/);
@@ -4579,7 +4587,7 @@ test('Matcap: view-space normal lookup, gray ramp fallback, normal and bump maps
 	assert.match(compileToGLSL300(createMatcapMaterial()).fragment, /vec3 mcColor = vec3\(mix\(0\.2, 0\.8, mcUV\.y\)\);/);
 	assert.ok(!compileToWGSL(createUnlitMaterial({ textures: [{ slot: 'normal' }, { slot: 'matcap' }] })).includes('perturbNormal'), 'unlit still skips normal maps');
 
-	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.probe, FRAME_LAYOUT.viewport, FRAME_LAYOUT.size], [372, 376, 380, 416, 420]);
+	assert.deepEqual([FRAME_LAYOUT.cameraRight, FRAME_LAYOUT.cameraUp, FRAME_LAYOUT.probe, FRAME_LAYOUT.viewport, FRAME_LAYOUT.size], [372, 376, 380, 416, 456]);
 	const backend = new HeadlessMockBackend();
 	using renderer = new Renderer({ backend });
 	await renderer.init();
@@ -7188,7 +7196,7 @@ test('Points with a positive size shrink with distance; 1 pixel wide WebGPU poin
 	webgl.dispose();
 });
 
-test('Demo site routes: the showcase, /primitives/ and /animation/<id>/, by path on the built site and by ?demo= in examples/', async () => {
+test('Demo site routes: the showcase, /primitives/, /rendering/ and /animation/<id>/, by path on the built site and by ?demo= in examples/', async () => {
 	const { currentRoute } = await import('../examples/demo-site.ts');
 	const at = (pathname: string, search = '') => currentRoute({ pathname, search }, true);
 	const root = at('/ather3d/');
@@ -7202,6 +7210,11 @@ test('Demo site routes: the showcase, /primitives/ and /animation/<id>/, by path
 	assert.equal(at('/ather3d/animation/smooth/').href('primitives'), '/ather3d/primitives/');
 	assert.equal(at('/ather3d/animation/primitives/').id, undefined, 'primitives is not an animation route');
 	assert.equal(at('/ather3d/animation/nope/').id, undefined);
+	const rend = at('/ather3d/rendering/');
+	assert.equal(rend.id, 'rendering');
+	assert.equal(rend.href('primitives'), '/ather3d/primitives/');
+	assert.equal(at('/ather3d/animation/smooth/').href('rendering'), '/ather3d/rendering/');
+	assert.equal(at('/ather3d/animation/rendering/').id, undefined, 'rendering is not an animation route');
 	const local = currentRoute({ pathname: '/examples/browser-demo.html', search: '?demo=primitives' }, false);
 	assert.equal(local.id, 'primitives');
 	assert.equal(local.href('smooth'), '/examples/browser-demo.html?demo=smooth');
@@ -7766,4 +7779,366 @@ test('importThreeScene: LineBasicMaterial.linewidth draws wide lines, and Line2 
 	assert.deepEqual([dm('d2').dashSize, dm('d2').gapSize, dm('d2').dashScale, dm('d2').dashOffset, dm('d2').lineWidth], [0.5, 1, 1, 0.2, 3]);
 	assert.deepEqual([...dg('d2').lineDistances!], [0, 1, 1, 3], 'each segment\'s start and end distance');
 	assert.equal(dm('solid').dashSize, undefined, 'a LineMaterial is solid unless dashed');
+});
+
+test('Fog, clipping planes, and selectable tone mapping: opt-in warnings, WGSL/GLSL codegen, uniform packing, and Three.js interop', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	renderer.toneMapping = 'agx';
+	renderer.toneMappingExposure = 1.5;
+	renderer.clippingPlanes = [[1, 0, 0, 0]];
+	await renderer.init();
+	using scene = new SceneGraph();
+	scene.fog = { kind: 'linear', color: [0.2, 0.3, 0.4], near: 5, far: 25 };
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const mat = registerMaterial(scene, 'Clipped', pbrMaterial({
+		clippingPlanes: [[0, 1, 0, 0.5], [0, 0, 1, -0.2]],
+		clipIntersection: true,
+		clipShadows: true,
+	}));
+	scene.add(new SceneNode({ name: 'B', attachment: { kind: 'mesh', geometry: box, material: mat, castShadow: true, receiveShadow: true } }));
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true } }));
+
+	// Before opt-in hooks: warns once each and renders safely. First a material's toneMapped: false alone.
+	const warn = console.warn;
+	const warnings: string[] = [];
+	console.warn = (m: string) => void warnings.push(m);
+	try {
+		using plainScene = new SceneGraph();
+		using raw = registerMaterial(plainScene, 'Raw', unlitMaterial({ toneMapped: false }));
+		using plain = new Renderer({ backend: new HeadlessMockBackend() });
+		await plain.init();
+		using plainBox = uploadGeometry(plainScene, plain, 'Box', createBoxGeometry(1));
+		const plainCam = new SceneNode({ name: 'Cam2', position: [0, 0, 8], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+		plainScene.add(plainCam);
+		plainScene.add(new SceneNode({ name: 'R', attachment: { kind: 'mesh', geometry: plainBox, material: raw, castShadow: false, receiveShadow: false } }));
+		plain.render(plainScene, plainCam, 1);
+		assert.deepEqual(warnings, ["ather3d: tone mapping options need useToneMapping() from 'ather3d/shading'"], 'toneMapped: false without useToneMapping()');
+		warnings.length = 0;
+		renderer.render(scene, cam, 1);
+		renderer.render(scene, cam, 1);
+	} finally {
+		console.warn = warn;
+	}
+	assert.equal(warnings.length, 2, 'one warning each for fog and clipping planes (tone mapping has warned)');
+	assert.ok(warnings.some((w) => w.includes('useFog()')));
+	assert.ok(warnings.some((w) => w.includes('useClippingPlanes()')));
+
+	// Enable all three opt-in hooks.
+	useFog();
+	useClippingPlanes();
+	useToneMapping();
+	renderer.render(scene, cam, 1);
+
+	const fu = backend.lastFrameUniforms!;
+	const fx = FRAME_LAYOUT.effects;
+	assert.deepEqual([...fu.subarray(fx, fx + 8)].map((v) => Math.round(v * 10) / 10), [0.2, 0.3, 0.4, 1, 5, 25, 0, 1.5], 'fog color and mode, near, far, density, exposure');
+	assert.deepEqual([...fu.subarray(fx + 8, fx + 12)], [1, 0, 0, 0]);
+	assert.equal(fu[fx + 32], 1, 'one global plane');
+
+	// Local clipping planes pack right after u_uvTransforms (at offset MATERIAL_UNIFORM_FLOATS).
+	const mu = backend.lastMaterialUniforms!;
+	assert.equal(mu.length, MATERIAL_UNIFORM_FLOATS + 8, '2 local clipping planes = 8 floats');
+	assert.deepEqual([...mu.subarray(MATERIAL_UNIFORM_FLOATS, MATERIAL_UNIFORM_FLOATS + 4)], [0, 1, 0, 0.5]);
+
+	const shaders = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()];
+	const mainShader = shaders.find((s) => s.wgsl.includes('smoothstep(frame.fx[1].x, frame.fx[1].y, fogD)'))!;
+	assert.ok(mainShader, 'linear fog ramps by smoothstep, as Three.js does, over the distance to the camera');
+	assert.match(mainShader.wgsl, /fx: array<vec4f, 9>/);
+	assert.match(mainShader.wgsl, /dot\(in\.worldPos, frame\.fx\[2u \+ ci\]\.xyz\)/);
+	assert.match(mainShader.wgsl, /mat\.u_localClipPlanes\[li\]/);
+	assert.match(mainShader.wgsl, /kept = true/, 'clipIntersection: kept unless every plane clips');
+	assert.match(mainShader.wgsl, /0\.8566272/, 'AgX inset matrix (Three.js r188) emitted in WGSL');
+	assert.match(mainShader.glslFragment, /smoothstep\(u_fx\[1\]\.x, u_fx\[1\]\.y, fogD\)/);
+	assert.match(mainShader.glslFragment, /uniform vec4 u_uvTransforms\[2\];/, 'GLSL: the local planes in the array the backend uploads');
+	assert.match(mainShader.glslFragment, /u_uvTransforms\[0 \+ li\]/);
+	assert.match(mainShader.glslFragment, /0\.8566272/, 'AgX inset matrix (Three.js r188) emitted in GLSL');
+
+	// Shadows: clipShadows clips them with the material's planes; the renderer's planes never do (as in Three.js).
+	const casterShader = shaders.find((s) => s.label.startsWith('caster:') && s.wgsl.includes('u_localClipPlanes'))!;
+	assert.ok(casterShader, 'clipShadows emits clipping into shadow caster shader');
+	assert.ok(!casterShader.wgsl.includes('frame.fx'));
+	// clipCaps: a capped material draws both faces; its inside faces past a plane shade as the lid, with its depth.
+	using capped = registerMaterial(scene, 'Capped', pbrMaterial({ clippingPlanes: [[0, -1, 0, 1]], clipCaps: true }));
+	scene.add(new SceneNode({ name: 'Capped', attachment: { kind: 'mesh', geometry: box, material: capped, castShadow: false, receiveShadow: false } }));
+	renderer.render(scene, cam, 1);
+	const capShaders = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()].filter((s) => s.wgsl.includes('capShade'));
+	assert.equal(capShaders.length, 1, 'one capped shader');
+	assert.match(capShaders[0]!.wgsl, /@builtin\(frag_depth\) depth: f32/);
+	assert.match(capShaders[0]!.wgsl, /let Ng = select\(normalize\(in\.normal\) \* fd, normalize\(capN\), isCap\);/);
+	assert.ok(!capShaders[0]!.wgsl.slice(capShaders[0]!.wgsl.indexOf('/*caps*/')).includes('in.worldPos'), 'shaded at the lid point');
+	assert.match(capShaders[0]!.glslFragment, /gl_FragDepth = gl_FragCoord\.z/);
+	assert.match(capShaders[0]!.glslFragment, /uniform mat4 u_viewProj;/);
+	assert.ok(!mainShader.wgsl.includes('capShade'), 'uncapped materials pay nothing');
+	// The Khronos PBR Neutral curve compresses from 0.8 - 0.04.
+	const neutral = compileToGLSL300({ ...createStandardPBRMaterial(), toneMapping: 'neutral' }).fragment;
+	assert.match(neutral, /if \(p < 0\.76\) return/);
+	assert.match(neutral, /float d = 0\.24;/);
+	assert.match(compileToWGSL({ ...createStandardPBRMaterial(), toneMapping: 'neutral' }), /if \(p < 0\.76\) \{ return clamp\(v, vec3f\(0\.0\), vec3f\(1\.0\)\); \}\n  let d = 0\.24;/);
+
+	// Verify all 8 tone mapping modes compile cleanly to both WGSL and GLSL.
+	for (const tm of ['none', 'linear', 'reinhard', 'cineon', 'aces', 'aces-filmic', 'agx', 'neutral'] as ToneMapping[]) {
+		const g = { ...createStandardPBRMaterial(), toneMapping: tm };
+		assert.match(compileToWGSL(g), /fn acesToneMap/);
+		assert.match(compileToGLSL300(g).fragment, /vec3 acesToneMap/);
+	}
+
+	// Exp2 fog + material.fog: false + material.toneMapped: false + Three.js interop.
+	const threeScene = new SceneGraph();
+	const imported = importThreeScene(
+		{
+			name: 'FogScene',
+			...xform(),
+			fog: { isFogExp2: true, color: { r: 0.5, g: 0.6, b: 0.7 }, density: 0.05 },
+			children: [
+				{
+					name: 'M',
+					...xform(),
+					children: [],
+					geometry: boxLikeGeometry(1),
+					material: {
+						type: 'MeshStandardMaterial',
+						fog: false,
+						toneMapped: false,
+						clippingPlanes: [{ normal: { x: 0, y: 1, z: 0 }, constant: 1 }],
+						clipIntersection: true,
+						clipShadows: true,
+					},
+				},
+			],
+		},
+		threeScene,
+	);
+	assert.deepEqual(threeScene.fog, { kind: 'exp2', color: [0.5, 0.6, 0.7], density: 0.05 });
+	const impMat = (imported.children[0]!.attachment as { material: { value: MaterialData } }).material.value;
+	assert.equal(impMat.fog, false);
+	assert.equal(impMat.toneMapped, false);
+	assert.deepEqual(impMat.clippingPlanes, [[0, 1, 0, 1]]);
+	assert.equal(impMat.clipIntersection, true);
+	assert.equal(impMat.clipShadows, true);
+	// Three.js applies a material's planes only with renderer.localClippingEnabled: localClipping: false matches that.
+	assert.equal(importThreeMaterial({ type: 'MeshStandardMaterial', clippingPlanes: [{ normal: { x: 0, y: 1, z: 0 }, constant: 1 }] }, { localClipping: false }).clippingPlanes, undefined);
+	// The Three.js renderer's tone mapping (AgX = 6), exposure and planes.
+	using other = new Renderer({ backend: new HeadlessMockBackend() });
+	importThreeRendererSettings({ toneMapping: 6, toneMappingExposure: 0.8, clippingPlanes: [{ normal: { x: 0, y: 0, z: -1 }, constant: 2 }] }, other);
+	assert.deepEqual([other.toneMapping, other.toneMappingExposure, other.clippingPlanes], ['agx', 0.8, [[0, 0, -1, 2]]]);
+	importThreeRendererSettings({ toneMapping: 4 }, other);
+	assert.equal(other.toneMapping, 'aces-filmic', "Three.js's ACESFilmicToneMapping is the same curve, not ather3d's 'aces'");
+	mat.release();
+	threeScene.dispose();
+});
+
+test('RenderTarget and PostProcessor (bloom, FXAA, vignette, colorGrade, toneMap, custom shaderPass): resize and 0-byte disposal', async () => {
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	const scene = new SceneGraph();
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mat = registerMaterial(scene, 'M', unlitMaterial({ baseColor: [2, 0.5, 0.2, 1] }));
+	scene.add(new SceneNode({ name: 'Box', attachment: { kind: 'mesh', geometry: box, material: mat, castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+
+	// 1. Standalone RenderTarget (render-to-texture)
+	const rt = createRenderTarget(scene, renderer, { width: 128, height: 64, format: 'rgba8unorm' });
+	assert.equal(rt.width, 128);
+	assert.equal(rt.height, 64);
+	assert.equal(rt.format, 'rgba8unorm');
+	const stats = renderToTarget(renderer, scene, cam, rt);
+	assert.equal(stats.drawCalls, 1);
+	// 8-bit targets are sRGB textures holding tone-mapped linear color, so materials sample them as color textures.
+	assert.equal(rt.texture.value.format, 'rgba8unorm-srgb');
+	const targetShader = [...(backend as unknown as { _shaders: Map<number, ShaderDescriptor> })._shaders.values()].find((d) => d.label.includes('hdrsrgb'))!;
+	assert.match(targetShader.wgsl, /return vec4f\(acesToneMap\(hdr\), albedo\.a\)/, 'tone-mapped, no gamma');
+	// Bind rt.texture onto a material and draw to screen.
+	const screenMat = registerMaterial(scene, 'TV', unlitMaterial({ baseColorTexture: rt.texture }));
+	const tvNode = new SceneNode({ name: 'TV', position: [2, 0, 0], attachment: { kind: 'mesh', geometry: box, material: screenMat, castShadow: false, receiveShadow: false } });
+	scene.add(tvNode);
+	assert.equal(renderer.render(scene, cam, 1).drawCalls, 2);
+	const handle = rt.texture;
+	const before = rt.gpuTexture;
+	rt.resize(256, 128);
+	assert.equal(rt.width, 256);
+	assert.equal(rt.height, 128);
+	assert.equal(rt.texture, handle, 'the same handle, so materials using it keep working');
+	assert.ok(rt.gpuTexture !== before);
+	assert.deepEqual([handle.value.width, handle.value.height], [256, 128]);
+	type TexRef = typeof before;
+	const bound: TexRef[] = [];
+	const setMat = backend.setMaterialUniforms.bind(backend);
+	backend.setMaterialUniforms = (d, ...t) => (bound.push(...t.filter((x): x is TexRef => !!x)), setMat(d, ...t));
+	renderer.render(scene, cam, 1);
+	assert.ok(bound.includes(rt.gpuTexture) && !bound.includes(before), 'the material samples the resized texture');
+	backend.setMaterialUniforms = setMat;
+	scene.root.remove(tvNode);
+	screenMat.release();
+	rt.dispose();
+
+	// 2. HDR PostProcessor with every built-in pass + custom pass
+	backend.clearRecordedPasses();
+	const post = new PostProcessor(renderer, { width: 128, height: 128, hdr: true, toneMapping: 'neutral', exposure: 1.2 });
+	const bloom = bloomPass({ threshold: 0.8, strength: 0.7, radius: 2 });
+	const grade = colorGradePass({ brightness: 0.05, contrast: 1.1, saturation: 1.2, tint: [1, 0.95, 0.9] });
+	const vig = vignettePass({ offset: 1.1, darkness: 0.8 });
+	const custom = shaderPass({
+		key: 'invert',
+		wgslBody: `  let c = textureSample(baseColorTex, baseColorSampler, uv); return vec4f(vec3f(1.0) - c.rgb, c.a);`,
+		glslBody: `  vec4 c = texture(u_baseColorTex, uv); fragColor = vec4(vec3(1.0) - c.rgb, c.a);`,
+	});
+	const tm = toneMapPass({ toneMapping: 'agx', exposure: 1.1 });
+	const fxaa = fxaaPass();
+	post.addPass(bloom).addPass(grade).addPass(vig).addPass(custom).addPass(tm).addPass(fxaa);
+	post.render(scene, cam);
+	const labels = backend.recordedPasses.map((p) => p.label);
+	assert.ok(labels.includes('RenderTargetPass'), 'renders scene into HDR target');
+	assert.ok(labels.includes('Post:bloom:down') && labels.includes('Post:bloom:blur') && labels.includes('Post:bloom:add') && labels.includes('Post:bloom:composite'));
+	assert.ok(labels.includes('Post:colorGrade') && labels.includes('Post:vignette') && labels.includes('Post:invert') && labels.includes('Post:tonemap:agx') && labels.includes('Post:fxaa'));
+
+	post.resize(256, 256);
+	assert.equal(post.width, 256);
+	assert.equal(post.removePass(custom), true);
+	post.dispose();
+	box.release();
+	mat.release();
+	scene.dispose();
+	renderer.dispose();
+	assert.equal(backend.allocatedBytes, 0, 'RenderTarget and PostProcessor release all GPU memory to 0 bytes');
+});
+
+test('WebXRManager: asymmetric projection conversion, stereo multi-view renderXR, controller poses, and session lifecycle', async () => {
+	// 1. Verify OpenGL [-1, 1] -> WebGPU [0, 1] and reverse-Z [1, 0] projection conversion on asymmetric stereo frustum.
+	const glProj = new Float32Array([
+		1.2, 0, 0, 0,
+		0, 1.5, 0, 0,
+		0.15, -0.05, -(100 + 0.1) / (100 - 0.1), -1,
+		0, 0, -(2 * 100 * 0.1) / (100 - 0.1), 0,
+	]);
+	const std = xrProjectionToClipSpace(createMat4(), glProj, false);
+	const rev = xrProjectionToClipSpace(createMat4(), glProj, true);
+	// Near point (0, 0, -0.1, 1) -> z_ndc = 0 (std) and 1 (rev); Far point (0, 0, -100, 1) -> z_ndc = 1 (std) and 0 (rev).
+	const projectZ = (m: Float32Array, z: number) => (m[10]! * z + m[14]!) / (m[11]! * z + m[15]!);
+	assert.ok(Math.abs(projectZ(std, -0.1) - 0) < 1e-5 && Math.abs(projectZ(std, -100) - 1) < 1e-5);
+	assert.ok(Math.abs(projectZ(rev, -0.1) - 1) < 1e-5 && Math.abs(projectZ(rev, -100) - 0) < 1e-5);
+	assert.ok(Math.abs(std[8]! - 0.15) < 1e-6, 'asymmetric horizontal shift preserved');
+	// A WebGPU session's [0, 1] projection: kept as is, or flipped for reverse-Z.
+	const zoProj = Float32Array.from(glProj);
+	zoProj[10] = -100 / (100 - 0.1);
+	zoProj[14] = -(100 * 0.1) / (100 - 0.1);
+	const zoStd = xrProjectionToClipSpace(createMat4(), zoProj, false, true);
+	const zoRev = xrProjectionToClipSpace(createMat4(), zoProj, true, true);
+	assert.ok(Math.abs(projectZ(zoStd, -0.1)) < 1e-5 && Math.abs(projectZ(zoStd, -100) - 1) < 1e-5, '[0, 1] projection kept');
+	assert.ok(Math.abs(projectZ(zoRev, -0.1) - 1) < 1e-5 && Math.abs(projectZ(zoRev, -100)) < 1e-5, '[0, 1] projection to reverse-Z');
+
+	// 2. Stereo 2-eye XR render + controller tracking + events
+	const backend = new HeadlessMockBackend();
+	const passDescs: Array<{ label: string; viewport?: readonly [number, number, number, number]; clearDepth?: boolean }> = [];
+	const origBegin = backend.beginPass.bind(backend);
+	backend.beginPass = (d) => {
+		passDescs.push({ label: d.label, ...(d.viewport ? { viewport: d.viewport } : {}), ...(d.clearDepth !== undefined ? { clearDepth: d.clearDepth } : {}) });
+		origBegin(d);
+	};
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using mat = registerMaterial(scene, 'M', unlitMaterial({ baseColor: [0.3, 0.8, 0.5, 1] }));
+	scene.add(new SceneNode({ name: 'Cube', position: [0, 0, -3], attachment: { kind: 'mesh', geometry: box, material: mat, castShadow: true, receiveShadow: false } }));
+	scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+
+	const listeners = new Map<string, (e: unknown) => void>();
+	let ended = false;
+	const mockSession: XRSessionLike = {
+		inputSources: [{ handedness: 'right', targetRayMode: 'tracked-pointer', targetRaySpace: 'rayR', gripSpace: 'gripR' }],
+		requestReferenceSpace: async () => ({ id: 'local-floor' }),
+		requestAnimationFrame: () => 1,
+		addEventListener: (t, fn) => void listeners.set(t, fn),
+		removeEventListener: (t) => void listeners.delete(t),
+		end: async () => { ended = true; },
+	};
+	const mockXR = {
+		isSessionSupported: async (m: string) => m === 'immersive-vr',
+		requestSession: async () => mockSession,
+	};
+
+	// WebGPU without the WebXR/WebGPU binding (XRGPUBinding): no support, and a session is ended and refused.
+	const gpuLike = new HeadlessMockBackend();
+	Object.defineProperty(gpuLike, 'kind', { value: 'webgpu' });
+	using gpuXR = new WebXRManager(new Renderer({ backend: gpuLike }));
+	assert.equal(await gpuXR.isSupported('immersive-vr', mockXR), false);
+	await assert.rejects(() => gpuXR.attachSession(mockSession), /no WebXR\/WebGPU binding/);
+	assert.equal(ended, true);
+	ended = false;
+	// With one: supported, and the session asks for the 'webgpu' feature and gets a projection layer in the canvas format.
+	const g = globalThis as { XRGPUBinding?: unknown };
+	g.XRGPUBinding = class {};
+	try {
+		assert.equal(await gpuXR.isSupported('immersive-vr', mockXR), true);
+	} finally {
+		delete g.XRGPUBinding;
+	}
+	let asked: string[] | undefined, layerInit: unknown, layers: unknown;
+	const gpuSession = { ...mockSession, updateRenderState: (st: { layers?: unknown[] }) => void (layers = st.layers) };
+	const gpuLayer = {};
+	await gpuXR.enterSession('immersive-vr', { gpuBinding: { createProjectionLayer: (init) => ((layerInit = init), gpuLayer), getViewSubImage: () => { throw new Error('unused'); } } }, {
+		isSessionSupported: async () => true,
+		requestSession: async (_m, init) => ((asked = init?.requiredFeatures), gpuSession),
+	});
+	assert.deepEqual(asked, ['webgpu']);
+	assert.deepEqual(layerInit, { colorFormat: 'bgra8unorm', depthStencilFormat: 'depth32float' });
+	assert.deepEqual(layers, [gpuLayer]);
+	await gpuXR.exitSession();
+	ended = false;
+
+	using xr = new WebXRManager(renderer);
+	assert.equal(await xr.isSupported('immersive-vr', mockXR), true);
+	assert.equal(await xr.isSupported('immersive-ar', mockXR), false);
+	let started = false;
+	let selected = false;
+	xr.on('sessionstart', () => { started = true; });
+	xr.on('select', () => { selected = true; });
+	await xr.enterSession('immersive-vr', {
+		baseLayer: {
+			framebuffer: null,
+			framebufferWidth: 2000,
+			framebufferHeight: 1000,
+			getViewport: (v) => (v.eye === 'left' ? { x: 0, y: 0, width: 1000, height: 1000 } : { x: 1000, y: 0, width: 1000, height: 1000 }),
+		},
+	}, mockXR);
+	assert.equal(started, true);
+	assert.equal(xr.isPresenting, true);
+	listeners.get('select')?.({});
+	assert.equal(selected, true);
+
+	const eyeMat = (x: number) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 1.6, 0, 1]);
+	const mockFrame: XRFrameLike = {
+		session: mockSession,
+		getViewerPose: () => ({
+			transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 }, matrix: eyeMat(0) },
+			views: [
+				{ eye: 'left', projectionMatrix: glProj, transform: { position: { x: -0.032, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 }, matrix: eyeMat(-0.032) } },
+				{ eye: 'right', projectionMatrix: glProj, transform: { position: { x: 0.032, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 }, matrix: eyeMat(0.032) } },
+			],
+		}),
+		getPose: (space) =>
+			space === 'gripR'
+				? { transform: { position: { x: 0.3, y: 1.2, z: -0.4 }, orientation: { x: 0, y: 0, z: 0, w: 1 }, matrix: eyeMat(0.3) } }
+				: null,
+	};
+
+	const stats = xr.renderXR(scene, mockFrame);
+	assert.equal(stats.drawCalls, 2, 'renders both left and right stereo views');
+	assert.equal(stats.shadowDrawCalls, 1, 'the right eye reuses the left eye\'s shadow map');
+	const views = passDescs.filter((d) => d.label.startsWith('XRView'));
+	assert.deepEqual(passDescs.map((d) => d.label.startsWith('XRView') ? d.label : 'shadow'), ['shadow', 'XRView:left:0', 'XRView:right:1']);
+	assert.deepEqual(views[0], { label: 'XRView:left:0', viewport: [0, 0, 1000, 1000], clearDepth: true });
+	assert.deepEqual(views[1], { label: 'XRView:right:1', viewport: [1000, 0, 1000, 1000], clearDepth: false });
+	const rightCtrl = xr.controllers.get('right');
+	assert.ok(rightCtrl, 'right controller node created and synced');
+	assert.deepEqual([...rightCtrl!.position], [0.3, 1.2, -0.4]);
+
+	await xr.exitSession();
+	assert.equal(ended, true);
+	assert.equal(xr.isPresenting, false);
 });
