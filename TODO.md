@@ -8,14 +8,12 @@ The device test page (`/device-test/`) passes in desktop Chrome, Safari and Fire
 - [ ] **Real Android phone.** The emulator (Android 14, Chrome 154) only covers part of this:
   - WebGL 2 with software graphics (`-gpu swangle`): 231 of 232 checks pass.
   - WebGL 2 with the Mac's GPU (`-gpu host`): Chrome's GPU process crashes, so most checks can't run. Cause not confirmed.
+  - One check failed there, anisotropic filtering, which the emulator's driver doesn't have. The check now depends on what the device supports; it hasn't been re-run on the emulator.
 - [ ] **WebGPU on Android.** With `-gpu swangle` and Chrome's `--enable-unsafe-webgpu` flag, the emulator offers a WebGPU adapter. The checks haven't been run on it.
-- [x] **Anisotropic filtering check.** The one failure above: the emulator's driver has no anisotropic filtering, and the check expected a sharper picture anyway. It now depends on what the device supports; not yet re-run on the emulator.
 - [ ] **Windows.** Needs a Windows PC or a virtual machine; there are no results yet.
 
 ## Post-processing
 
-- [x] **Reflections of what is off screen.** Where a ray finds nothing on screen, a surface shows the environment or the reflection probes, as its material does by itself. What was wrong was the opposite: they also showed through the things on screen that a surface mirrors. `ssrPass()` now takes them away there.
-- [x] **Environment behind reflections in glass.** Things on screen now hide it in glass (with `useRefraction()`) and in blended materials that write depth.
 - [ ] **Reflections on see-through materials that write no depth.** Glass without `useRefraction()`, and blended materials without `depthWrite: true`, mirror only the environment and the reflection probes, not what is on screen.
 - [ ] **More kinds of maps in the passes that draw meshes** (reflections, outlines, motion blur, temporal antialiasing). They skip maps on a second or later UV set, cube textures and object-space normal maps.
 - [ ] **SMAA at 45°.** Edge pixels are off by 0.15 on average, against 0.22 without it; 0.12 is the least a filter that sees only the picture can reach. A search for diagonal patterns, as in the original, would close part of that gap. It should be a module of its own, so that `smaaPass()` stays at 0.8 KB.
