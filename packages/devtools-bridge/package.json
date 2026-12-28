@@ -1,6 +1,6 @@
 {
   "name": "@ather3d/devtools-bridge",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Development-only, tree-shakeable bridge that exposes a live ather3d scene to @ather3d/mcp over WebSocket. Never import from production paths.",
   "keywords": [
     "ather3d",

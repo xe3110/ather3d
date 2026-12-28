@@ -1,6 +1,6 @@
 {
   "name": "@ather3d/mcp",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Model Context Protocol server (stdio + Streamable HTTP) for inspecting, profiling and mutating live ather3d scenes via the dev-only WebSocket bridge.",
   "keywords": [
     "ather3d",
