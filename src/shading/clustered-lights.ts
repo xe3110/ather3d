@@ -7,7 +7,7 @@
 import type { ClusterBuilder } from './cluster-compute.ts';
 import { effects, FRAME_LAYOUT, type RenderEffect } from './index.ts';
 
-const LIT = ['pbr', 'physical', 'phong', 'lambert', 'toon'];
+const LIT = ['pbr', 'physical', 'skin', 'phong', 'lambert', 'toon'];
 
 /**
  * The grid's 6 header texels, from `lightTable.z`: the camera's view-projection rows 0 to 3, `[tiles x, tiles y,

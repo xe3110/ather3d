@@ -69,3 +69,10 @@ function bleed(png) {
 	execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${size}x${size}`, '-i', '-', '-frames:v', '1', png], { input: raw });
 }
 process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
+
+/** An image file of `size`×`size` RGBA pixels, for `webp()`. */
+export function pixels(data, size, name) {
+	const file = path.join(tmp, `${name}.pam`);
+	writeFileSync(file, Buffer.concat([Buffer.from(`P7\nWIDTH ${size}\nHEIGHT ${size}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n`), data]));
+	return file;
+}

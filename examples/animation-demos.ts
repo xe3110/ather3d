@@ -22,7 +22,7 @@ import {
 	type SkeletonHelper,
 } from '../src/animation/index.ts';
 import { importThreeAnimations, importThreeScene, type ThreeAnimationClipLike, type ThreeObject3DLike } from '../src/interop-three/index.ts';
-import { PEOPLE, addPerson, loadMotions, opening, peopleFile, routineClip, upperBody, type Person } from './people.ts';
+import { PEOPLE, addPerson, loadMotions, fromPhase, opening, peopleFile, routineClip, upperBody, type Person } from './people.ts';
 import { createStage, type DemoUI, type Stage, type StageView } from './stage.ts';
 import type { AnimationDemoId } from './routes.ts';
 
@@ -48,7 +48,7 @@ async function threeScene(stage: Stage): Promise<ThreeObject3DLike> {
 		children: [],
 		...extra,
 	});
-	// A person, as Three.js would hold one: a Bone hierarchy, and one SkinnedMesh per material (body, head, hair)
+	// A person, as Three.js would hold one: a Bone hierarchy, and one SkinnedMesh per material (body, head, hair, eyes, lashes)
 	// sharing its Skeleton, with 8-bit normalized weights and image textures, at x = -0.45.
 	const X0 = -0.45;
 	const shelf = new SceneGraph(), file = await loadGLB(await peopleFile(PEOPLE[2]), shelf, stage.renderer), skin = file.skins[0]!;
@@ -80,10 +80,10 @@ async function threeScene(stage: Stage): Promise<ThreeObject3DLike> {
 					},
 					index: { array: g.indices, itemSize: 1 },
 				},
-				material: { type: 'MeshStandardMaterial', color: { r: 1, g: 1, b: 1 }, roughness: m.roughness, metalness: 0, map: map(m.baseColorTexture), normalMap: map(m.normalTexture), roughnessMap: map(m.metallicRoughnessTexture), ...(m.alphaMode === 'mask' ? { alphaTest: 0.35, side: 2 } : {}) },
+				material: { type: 'MeshStandardMaterial', color: { r: 1, g: 1, b: 1 }, roughness: m.roughness, metalness: m.metallic, map: map(m.baseColorTexture), normalMap: map(m.normalTexture), roughnessMap: map(m.metallicRoughnessTexture), ...(m.alphaMode === 'mask' ? { alphaTest: 0.35, side: 2 } : m.alphaMode === 'blend' ? { transparent: true, depthWrite: false, side: 2 } : {}) },
 				skeleton,
 				bindMatrix: { elements: translation(0, 0, 0) },
-				castShadow: true,
+				castShadow: m.alphaMode !== 'blend',
 				receiveShadow: true,
 			}),
 		);
@@ -349,23 +349,26 @@ async function objectGroupDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	let solo: AnimationAction | null = null;
 	// They walk in a wide ring, each as far along it as the clip's steps carry them, so that no foot slides.
 	const RING = 1.9;
-	let way = 0;
+	let way = 0, clock = 0;
 	const layout = (): void =>
 		rigs.forEach((r, i) => {
 			const a = (way + (i / rigs.length) * Math.PI * 2 * RING) / RING;
-			r.root.setPosition(Math.sin(a) * RING, 0, Math.cos(a) * RING);
+			// Nobody walks along a drawn line.
+			const b = a + (walking ? 0.05 * Math.sin(clock * 0.31 + i * 2.1) : 0), out = RING + 0.09 * Math.sin(clock * 0.23 + i * 4.7) + 0.05 * Math.sin(i * 9.1);
+			r.root.setPosition(Math.sin(b) * out, 0, Math.cos(b) * out);
 			// Along the ring when they walk; otherwise toward the middle of it, as a group that has stopped to talk.
 			const facing = a + (walking ? Math.PI / 2 : Math.PI);
 			r.root.setQuaternion(0, Math.sin(facing / 2), 0, Math.cos(facing / 2));
 		});
 	stage.onFrame((dt) => {
-		if (walking && action && !action.paused) way += dt * motions.speed('Walk') * action.timeScale * action.getEffectiveWeight();
+		if (walking && action && !action.paused) clock += dt * action.timeScale, way += dt * motions.speed('Walk') * action.timeScale * action.getEffectiveWeight();
 		layout();
 	});
 	const regroup = (): void => {
 		const time = action?.time ?? 0, scale = action?.timeScale ?? 1, paused = action?.paused ?? false;
 		if (group) stage.mixer.uncacheClip(group);
-		group = groupClip(motion, source, rigs.map((r) => r.root), `Crowd of ${rigs.length}`);
+		// Each begins at another moment, or they would march.
+		group = { ...motion, name: `Crowd of ${rigs.length}`, tracks: rigs.flatMap((r, i) => groupClip(fromPhase(motion, i * 0.618), source, [r.root]).tracks) };
 		action = stage.mixer.clipAction(group).play();
 		action.time = time;
 		action.timeScale = scale;
@@ -428,7 +431,7 @@ async function objectGroupDemo(stage: Stage, ui: DemoUI): Promise<void> {
 		`<p>Every person walks with one clip through <b>one action</b>, made by <code>groupClip()</code>, the counterpart of Three.js\u2019s <code>AnimationObjectGroup</code>. ` +
 			`Pausing, speed and fades apply to the whole crowd at once. Adding or removing a character rebuilds the group clip, and the crowd keeps its place in time.</p>` +
 			`<p><code>retargetClip()</code> moves a clip made for one skeleton onto another. Here one person waves on their own, as a second action, cut down to the arm and the head, blended over the group\u2019s.</p>` +
-			`<p>The people are avatars with one skin each, and the clips are motion capture; each walks the way its steps carry it.</p>`,
+			`<p>They share the clip but not the body. <code>embody(root, { seed })</code> gives each a weight, an age, energy, posture and habits, made from one number out of four billion: how far the arms swing, how late the hands follow, how the back is held. No two steps come out alike, and feet stay where they land.</p>`,
 	);
 }
 
@@ -453,9 +456,9 @@ function keysOnlyCut(clip: AnimationClip, start: number, end: number): Animation
 }
 
 async function subclipDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const [ours, theirs] = await Promise.all([addPerson(stage, 1, -0.55), addPerson(stage, 0, 0.55)]);
-	// A three-second routine: a twist, a side bend, then an arm up in a stretch. Its keys fall between the cut points below.
-	const routine = routineClip(ours.joints);
+	const [ours, theirs, motions] = await Promise.all([addPerson(stage, 1, -0.55), addPerson(stage, 0, 0.55), loadMotions(stage)]);
+	// A three-second wave with few keys, which fall between the cut points below.
+	const routine = retargetClip(routineClip(motions), motions.source, ours.root);
 	const cuts: Array<[string, number, number]> = [['Whole clip', 0, 3], ['Cut 0.4–1.4 s', 0.4, 1.4], ['Cut 1.1–2.6 s', 1.1, 2.6], ['Cut 2.0–2.9 s', 2.0, 2.9]];
 	let playing: AnimationAction[] = [];
 	let current: [number, number] = [0, 3];
@@ -493,6 +496,7 @@ async function subclipDemo(stage: Stage, ui: DemoUI): Promise<void> {
 
 async function skeletonHelperDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	const [rig, plain, motions] = await Promise.all([addPerson(stage, 3, -0.5), addPerson(stage, 4, 0.5), loadMotions(stage)]);
+	stage.onFrame(() => void ((waving.timeScale = rig.body.tempo), (talking.timeScale = plain.body.tempo)));
 	const waving = play(stage.mixer, retargetClip(motions.clip('Wave'), motions.source, rig.root));
 	const talking = play(stage.mixer, retargetClip(motions.clip('Talk 2'), motions.source, plain.root));
 	const colors: Array<[string, [number, number, number]]> = [['blue', [0.35, 0.65, 1]], ['green', [0.3, 1, 0.45]], ['magenta', [1, 0.3, 0.85]], ['yellow', [1, 0.9, 0.2]]];

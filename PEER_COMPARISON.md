@@ -6,18 +6,27 @@ This file collects how ather3d compares with other engines, mostly Three.js r188
 
 | | Three.js r188 | ather3d |
 | --- | ---: | ---: |
-| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **85.7 KB** |
-| Same bundle, gzip level 9 | 125.6 KB | **28.9 KB** |
+| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **86.6 KB** |
+| Same bundle, gzip level 9 | 125.6 KB | **29.1 KB** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. `three-mesh-bvh`; both SAH BVHs)* | ~1.1 µs | **~0.9 µs** |
 | BVH build for a 100k-triangle mesh *(vs. `three-mesh-bvh`)* | ~57 ms | **~43 ms** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. the core `Raycaster`, which has no BVH)* | ~4.5 ms | **~0.9 µs** |
 | Update a 10,001-node scene with 10 moved nodes *(vs. `updateMatrixWorld`)* | ~0.26 ms | **~0.004 ms** |
+
+Drawing 5,000 separate boxes that all turn, main-thread milliseconds per frame (Chrome on a Mac, 1280×720, one directional light, 5,000 draw calls):
+
+| | Three.js, WebGL 2 | ather3d, WebGL 2 | Three.js, WebGPU | ather3d, WebGPU |
+| --- | ---: | ---: | ---: | ---: |
+| 50 materials | 2.4 | **2.2** | 10.0 | **2.4** |
+| 50 materials, with shadows | 4.6 | **2.9** | 11.5 | **3.8** |
+| A material for each box | **4.6** | 6.0 | 10.5 | **7.9** |
 
 How to read these numbers:
 - **Bundle size:** ather3d is smaller largely because it does less (see [Not supported yet](FEATURES.md#not-supported-yet)). The comparison is the same scene, not the same feature set.
 - **Raycasting:** against `three-mesh-bvh`, which is what most production Three.js apps use, ather3d is about 1.2–2.1× faster per ray and about 1.3× faster to build. Both report the same nearest hit on all 1,001 test rays. The core `Raycaster` row is included because it is Three.js's default, but it scans every triangle.
 - **Picking lines and points:** ather3d picks them through the same BVH as triangles, in O(log n) per ray. Three.js tests every segment or point of each object whose bounding sphere the ray meets, so each ray that reaches a 100,000-point cloud there tests all 100,000 points.
 - **Scene updates:** ather3d only visits the path from each moved node to the root (12 nodes here). `updateMatrixWorld()` visits all 10,001 by design.
+- **Drawing:** Three.js uses `WebGLRenderer` and `WebGPURenderer`. With a different material on every mesh, ather3d is still slower than `WebGLRenderer`. These three rows are not part of `audit:bench-vs-three`.
 - **Variance:** timings are medians and vary by roughly ±20% between runs.
 
 To reproduce them:

@@ -3,11 +3,13 @@
 //   node scripts/bake-people.mjs <folder with one folder per avatar (.fbx + .tga) and anim/*.fbx>
 // Needs ffmpeg and cwebp. Every person gets the same joints, unrotated at rest with the arms down, so that any clip
 // fits any person; the shape itself is the avatar's own (its inverse bind matrices take up the difference).
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
-import { glb, webp } from './bake-glb.mjs';
+import { IRISES, eyePicture, lashPicture, makeEye } from './bake-eyes.mjs';
+import { glb, pixels, webp } from './bake-glb.mjs';
 
 const src = process.argv[2];
 if (!src) throw new Error('usage: node scripts/bake-people.mjs <source folder> [person …]');
@@ -174,6 +176,23 @@ function rigged() {
 
 // ---------------------------------------------------------------- people
 
+/** Where a color map shows skin (white) and where hair, cloth or lips' and eyes' darkness (black): by the color of the face's middle. */
+function skinMask(id, tga) {
+	const N = 512, read = (part) => execFileSync('ffmpeg', ['-v', 'error', '-i', tga(part, 'color'), '-vf', `scale=${N}:${N}:flags=area`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 1 << 24 });
+	const face = read('head'), look = (d, i) => { const [r, g, b] = [d[i], d[i + 1], d[i + 2]].map((v) => v + 4); return [Math.log(r / g), Math.log(b / g), Math.log(g / 255)]; };
+	const middle = [];
+	for (let y = N * 0.35; y < N * 0.65; y += 3) for (let x = N * 0.35; x < N * 0.65; x += 3) middle.push(look(face, (Math.floor(y) * N + Math.floor(x)) * 3));
+	const skin = [0, 1, 2].map((k) => middle.map((m) => m[k]).sort((a, b) => a - b)[middle.length >> 1]);
+	return (part) => {
+		const d = part === 'head' ? face : read(part), out = Buffer.alloc(N * N * 4, 255);
+		for (let i = 0; i < N * N; i++) {
+			const c = look(d, i * 3), off = Math.hypot((c[0] - skin[0]) / 0.2, (c[1] - skin[1]) / 0.24, Math.min(0, c[2] - skin[2]) / 0.75, Math.max(0, c[2] - skin[2]) / 0.6);
+			out.fill(255 * Math.min(1, Math.max(0, (1.35 - off) / 0.6)), i * 4, i * 4 + 3);
+		}
+		return pixels(out, N, `${id}-${part}-skin`);
+	};
+}
+
 function person(id, rest) {
 	const dir = path.join(src, id), files = readdirSync(dir), fbx = loadFBX(path.join(dir, files.find((f) => f.endsWith('.fbx'))));
 	const skeleton = readBind(fbx), place = restPlaces(skeleton, rest);
@@ -192,6 +211,13 @@ function person(id, rest) {
 		place0 ??= mul(Array.from(kid(c.n, 'TransformLink').p[0]), mul(Array.from(kid(c.n, 'Transform').p[0]), offset));
 		idx.forEach((v, i) => weights[v].set(j, (weights[v].get(j) ?? 0) + w[i]));
 	}
+	// The lids' joints hold their edges by two thirds, the brows' bones the rest: give them all of it, so that eyes can shut.
+	for (const lid of [jointOf.get('Bip01 LEyeBlinkTop'), jointOf.get('Bip01 REyeBlinkTop')]) for (const w of weights) {
+		const held = w.get(lid), sum = [...w.values()].reduce((a, b) => a + b, 0);
+		if (!held) continue;
+		const now = Math.min(1, held / sum / 0.6);
+		for (const [j, v] of w) w.set(j, j === lid ? now : held < sum ? (v / (sum - held)) * (1 - now) : 0);
+	}
 	const layer = (name, values, index) => {
 		const l = kid(mesh, name), data = kid(l, values).p[0], ix = kid(l, index)?.p[0], size = name === 'LayerElementUV' ? 2 : 3;
 		if (kid(l, 'MappingInformationType').p[0] !== 'ByPolygonVertex') throw new Error(`${id}: ${name} is not per corner`);
@@ -200,13 +226,31 @@ function person(id, rest) {
 	const normal = layer('LayerElementNormal', 'Normals', 'NormalsIndex'), uv = layer('LayerElementUV', 'UV', 'UVIndex');
 	const poly = kid(mesh, 'PolygonVertexIndex').p[0], matOf = kid(kid(mesh, 'LayerElementMaterial'), 'Materials').p[0];
 	const model = fbx.of('Model').find((m) => fbx.children(m.id, 'Geometry').length), materials = fbx.children(model.id, 'Material').map((m) => m.label.split('_')[1]);
-	const eye = [jointOf.get('Bip01 LEye'), jointOf.get('Bip01 REye')], eyeUV = [1, 1, 0, 0];
+	const eye = [jointOf.get('Bip01 LEye'), jointOf.get('Bip01 REye')], balls = [[], []], skins = [];
+	/** Adds a vertex's four heaviest joints. */
+	const bind = (prim, w) => {
+		const top = [...w].sort((a, b) => b[1] - a[1]).slice(0, 4), sum = top.reduce((s, x) => s + x[1], 0), bytes = top.map((x) => Math.round((x[1] / sum) * 255));
+		bytes[0] += 255 - bytes.reduce((a, b) => a + b, 0);
+		for (let k = 0; k < 4; k++) prim.joints.push(top[k]?.[0] ?? 0), prim.weights.push(bytes[k] ?? 0);
+	};
 	const prims = materials.map(() => ({ seen: new Map(), index: [], position: [], normal: [], uv: [], joints: [], weights: [] }));
 	for (let c = 0, face = [], f = 0; c < poly.length; c++) {
 		face.push(c);
 		if (poly[c] >= 0) continue;
 		const prim = prims[matOf.length > 1 ? matOf[f] : matOf[0]];
 		f++;
+		const corners = face.map((corner) => {
+			const v = poly[corner] < 0 ? ~poly[corner] : poly[corner];
+			return { p: at(place0, points.subarray(v * 3, v * 3 + 3)).map((x) => x / 100), w: weights[v] };
+		});
+		// The avatar's own eyeballs make way for better ones.
+		const ball = eye.findIndex((j) => corners.every(({ w }) => (w.get(j) ?? 0) > 0.95));
+		if (ball >= 0) {
+			balls[ball].push(...corners.map(({ p }) => p));
+			face = [];
+			continue;
+		}
+		if (prim === prims[materials.indexOf('head')]) for (let k = 1; k < corners.length - 1; k++) skins.push([corners[0], corners[k], corners[k + 1]]);
 		const ids = face.map((corner) => {
 			const v = poly[corner] < 0 ? ~poly[corner] : poly[corner], n = normal(corner), t = uv(corner);
 			const key = [v, ...Array.from(n, (x) => Math.round(x * 60)), ...Array.from(t, (x) => Math.round(x * 8192))].join();
@@ -216,15 +260,34 @@ function person(id, rest) {
 			prim.position.push(...at(place0, points.subarray(v * 3, v * 3 + 3)).map((x) => x / 100));
 			prim.normal.push(...unit(at(only3(place0), n)));
 			prim.uv.push(t[0], 1 - t[1]);
-			const top = [...weights[v]].sort((a, b) => b[1] - a[1]).slice(0, 4), sum = top.reduce((s, x) => s + x[1], 0);
-			if (eye.includes(top[0][0])) [0, 1].forEach((a) => { const x = a ? 1 - t[1] : t[0]; eyeUV[a] = Math.min(eyeUV[a], x); eyeUV[a + 2] = Math.max(eyeUV[a + 2], x); });
-			const bytes = top.map((x) => Math.round((x[1] / sum) * 255));
-			bytes[0] += 255 - bytes.reduce((a, b) => a + b, 0);
-			for (let k = 0; k < 4; k++) prim.joints.push(top[k]?.[0] ?? 0), prim.weights.push(bytes[k] ?? 0);
+			bind(prim, weights[v]);
 			return i;
 		});
 		for (let k = 1; k < ids.length - 1; k++) prim.index.push(ids[0], ids[k], ids[k + 1]);
 		face = [];
+	}
+
+	const eyes = balls.map((ball, i) => makeEye({ ball, skin: skins, side: i ? -1 : 1, joint: eye[i], long: id.startsWith('f') ? 1.35 : 1 }));
+	// Their own lashes, coarse cut-outs, go too: what of the loose hair lies this close around an eye.
+	const loose = prims[materials.indexOf('opacity')];
+	if (loose) {
+		const middle = balls.map((b) => [0, 1, 2].map((k) => (Math.min(...b.map((p) => p[k])) + Math.max(...b.map((p) => p[k]))) / 2)), close = (i) => middle.some((m) => Math.hypot(...m.map((v, k) => loose.position[i * 3 + k] - v)) < 0.027);
+		const before = loose.index.length;
+		loose.index = loose.index.filter((_, i, all) => { const t = i - (i % 3); return ![0, 1, 2].every((k) => close(all[t + k])); });
+		console.log(id, (before - loose.index.length) / 3, 'lash triangles replaced');
+	};
+	for (const [name, part] of [['eyes', 'eyeball'], ['lashes', 'strips']]) {
+		const prim = { seen: new Map(), index: [], position: [], normal: [], uv: [], joints: [], weights: [] };
+		for (const e of eyes) {
+			const from = prim.seen.size;
+			for (const { p, n, t, w } of e[part].points) {
+				prim.seen.set(prim.seen.size, 0);
+				prim.position.push(...p), prim.normal.push(...n), prim.uv.push(...t);
+				bind(prim, w);
+			}
+			prim.index.push(...e[part].index.map((k) => k + from));
+		}
+		materials.push(name), prims.push(prim);
 	}
 
 	// Positions as 16-bit fractions of a box, which the mesh nodes would have to undo; so the inverse bind matrices do.
@@ -235,9 +298,9 @@ function person(id, rest) {
 	});
 	json.skins = [{ joints: NAMES.map((n) => joints.get(n)), inverseBindMatrices: accessor(Float32Array.from(inverses), 'MAT4'), skeleton: joints.get('Hips') }];
 
-	// Textures: colour and normals, and roughness made from the specular maps, with wet eyes.
+	// Textures: colour and normals, and roughness made from the specular maps.
 	const tga = (part, map) => path.join(dir, files.find((f) => f.endsWith(`_${part}_${map}.tga`)));
-	const images = [];
+	const images = [], skinAt = skinMask(id, tga);
 	const texture = (bytes) => {
 		json.images = images;
 		images.push({ bufferView: view(bytes), mimeType: 'image/webp' });
@@ -246,9 +309,10 @@ function person(id, rest) {
 	};
 	json.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }];
 	json.extensionsUsed = json.extensionsRequired = ['KHR_mesh_quantization', 'EXT_texture_webp'];
-	const box = eyeUV.map((v) => Math.round(v * 512)), wet = `drawbox=x=${box[0]}:y=${box[1]}:w=${box[2] - box[0]}:h=${box[3] - box[1]}:color=0x003000:t=fill`;
 	json.materials = materials.map((m) => {
 		if (m === 'opacity') return { name: 'Hair', alphaMode: 'MASK', alphaCutoff: 0.35, doubleSided: true, pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.6, baseColorTexture: texture(webp([tga(m, 'color')], 'scale=1024:1024:flags=area', 76, `${id}-${m}`, true)) } };
+		if (m === 'eyes') return { name: 'Eyes', pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.06, baseColorTexture: texture(webp([pixels(eyePicture(512, IRISES[id], eyes[0].iris, id.charCodeAt(2) + 7), 512, `${id}-eye`)], 'null', 84, `${id}-eye`)) } };
+		if (m === 'lashes') return { name: 'Lashes', alphaMode: 'BLEND', doubleSided: true, pbrMetallicRoughness: { metallicFactor: 1, roughnessFactor: 0.9, baseColorTexture: texture(webp([pixels(lashPicture(512), 512, `${id}-lash`)], 'null', 70, `${id}-lash`, true)) } };
 		const head = m === 'head', rough = head ? '235-val*1.15' : '245-val*0.9';
 		return {
 			name: head ? 'Head' : 'Body',
@@ -256,20 +320,20 @@ function person(id, rest) {
 			pbrMetallicRoughness: {
 				metallicFactor: 0,
 				baseColorTexture: texture(webp([tga(m, 'color')], `scale=${head ? '2048:2048' : '1536:1536'}:flags=lanczos`, 74, `${id}-${m}-c`)),
-				metallicRoughnessTexture: texture(webp([tga(m, 'specular')], `scale=512:512:flags=area,format=rgb24,lutrgb=r=0:b=0:g='clip(${rough},60,245)'${head ? `,${wet}` : ''}`, 60, `${id}-${m}-r`)),
+				metallicRoughnessTexture: texture(webp([tga(m, 'specular'), skinAt(m)], `[0]scale=512:512:flags=area,format=gray,lutyuv=y='clip(${rough},60,245)',format=gbrp[g];[1]format=gray,gblur=sigma=2,format=gbrp[r];[g][r]mergeplanes=0x000112:gbrp,lutrgb=b=0`, 70, `${id}-${m}-r`)),
 			},
 		};
 	});
 	json.meshes = [{ name: 'Person', primitives: prims.map((p, material) => {
-		const count = p.position.length / 3, position = new Int16Array(count * 4), normals = new Int8Array(count * 4);
-		for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) (position[i * 4 + k] = Math.round((p.position[i * 3 + k] / S) * 32767)), (normals[i * 4 + k] = Math.round(p.normal[i * 3 + k] * 127));
+		const count = p.position.length / 3, position = new Int16Array(count * 4), eyes = materials[material] === 'eyes', normals = new (eyes ? Int16Array : Int8Array)(count * 4);
+		for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) (position[i * 4 + k] = Math.round((p.position[i * 3 + k] / S) * 32767)), (normals[i * 4 + k] = Math.round(p.normal[i * 3 + k] * (eyes ? 32767 : 127)));
 		const bounds = (f) => [0, 1, 2].map((k) => { let b = position[k]; for (let i = 0; i < count; i++) b = f(b, position[i * 4 + k]); return b; });
 		return {
 			material,
 			indices: accessor(Uint16Array.from(p.index), 'SCALAR'),
 			attributes: {
 				POSITION: accessor(position, 'VEC3', { normalized: true, min: bounds(Math.min), max: bounds(Math.max) }, { byteStride: 8 }),
-				NORMAL: accessor(normals, 'VEC3', { normalized: true }, { byteStride: 4 }),
+				NORMAL: accessor(normals, 'VEC3', { normalized: true }, { byteStride: eyes ? 8 : 4 }),
 				TEXCOORD_0: accessor(Uint16Array.from(p.uv, (v) => Math.round(Math.min(1, Math.max(0, v)) * 65535)), 'VEC2', { normalized: true }),
 				JOINTS_0: accessor(Uint8Array.from(p.joints), 'VEC4'),
 				WEIGHTS_0: accessor(Uint8Array.from(p.weights), 'VEC4', { normalized: true }),
@@ -278,7 +342,7 @@ function person(id, rest) {
 	}) }];
 	json.scenes[0].nodes.push(json.nodes.length);
 	json.nodes.push({ name: 'Person', mesh: 0, skin: 0 });
-	console.log(id, 'height', (S * 1).toFixed(3), 'hips', place.get('Hips')[1].toFixed(3), 'triangles', prims.reduce((n, p) => n + p.index.length / 3, 0), 'vertices', prims.reduce((n, p) => n + p.seen.size, 0), materials.join());
+	console.log(id, 'height', (S * 1).toFixed(3), 'hips', place.get('Hips')[1].toFixed(3), 'triangles', prims.reduce((n, p) => n + p.index.length / 3, 0), 'vertices', prims.reduce((n, p) => n + p.seen.size, 0), materials.join(), 'eye opening', eyes.map((e) => (e.width * 1000).toFixed(1)).join('/'), 'mm');
 	write(path.join(out, `${id}.glb`));
 }
 

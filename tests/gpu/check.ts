@@ -3,7 +3,7 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, type LightShadowOptions, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type RectAreaLightAttachment, type ResourceHandle, type SpotLightAttachment, type TextureData, type ToneMapping } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, type LightShadowOptions, lambertMaterial, matcapMaterial, pbrMaterial, skinMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type RectAreaLightAttachment, type ResourceHandle, type SpotLightAttachment, type TextureData, type ToneMapping } from '../../src/core/index.ts';
 import { WebXRManager } from '../../src/xr/index.ts';
 import { HeadlessMockBackend, WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
 import { createClusterBuilder } from '../../src/shading/cluster-compute.ts';
@@ -1156,6 +1156,46 @@ async function lightChecks(kind: Backend): Promise<void> {
 		s.add(new SceneNode({ name: 'EmissiveQuad', position: [0, 0, 0], scale: [8, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [0, 0, 0, 1], emissiveTexture: emTex })), castShadow: false, receiveShadow: false } }));
 	});
 	expect('emissive map glows with zero lights', at(-2, 0) > 150 && at(2, 0) < 5, { glowingHalf: at(-2, 0), darkHalf: at(2, 0) });
+
+	// Draws share what they can: neighbors of other materials, textures, shapes and instances must not take each other's.
+	{
+		const seen = new Map<string, number[]>();
+		await render('shared draw setup', (s, _add, mat, box, upload, tex) => {
+			const ball = upload('SharedBall', createSphereGeometry(0.5));
+			const colors: Vec3[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+			const mats = [
+				...colors.map((c) => mat(unlitMaterial({ baseColor: [...c, 1] }))),
+				...colors.map((c, i) => mat(unlitMaterial({ baseColor: [1, 1, 1, 1], baseColorTexture: tex(`Shared${i}`, solidTex([...c.map((v) => v * 255), 255] as [number, number, number, number], 'rgba8unorm')) }))),
+			];
+			for (let i = 0; i < 36; i++) {
+				const at: Vec3 = [(i % 6) * 2 - 5, 0, Math.floor(i / 6) * 2 - 5];
+				const instances = i % 5 === 0 ? new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]) : undefined;
+				s.add(new SceneNode({ position: at, scale: i % 7 === 0 ? [-1, 1, 1] : [1, 1, 1], attachment: { kind: 'mesh', geometry: i % 4 < 2 ? box : ball, material: mats[(i * 5 + Math.floor(i / 6)) % 6]!, ...(instances ? { instances } : {}), castShadow: i % 2 === 0, receiveShadow: false } }));
+				seen.set(at.join(), colors[((i * 5 + Math.floor(i / 6)) % 6) % 3]!);
+			}
+			s.add(new SceneNode({ position: [3, 10, 3], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+		});
+		const wrong = [...seen].filter(([k, c]) => { const [x, , z] = k.split(',').map(Number); return rgbAt(x!, z!).some((v, i) => (c[i] ? v < 150 : v > 100)); }).map(([k]) => k);
+		expect('draws that share setup keep their own materials, textures, shapes and instances', wrong.length === 0, { wrong });
+	}
+
+	// Skin: where light only grazes it, it is brighter and redder than PBR, unless its texture says that it isn't skin.
+	{
+		const seen: number[][] = [];
+		for (const material of [
+			() => pbrMaterial({ baseColor: [0.6, 0.6, 0.6, 1], roughness: 1 }),
+			(tex: (n: string, d: TextureData) => ResourceHandle<TextureData>) => skinMaterial({ baseColor: [0.6, 0.6, 0.6, 1], roughness: 1, metallicRoughnessTexture: tex('IsSkin', solidTex([255, 255, 0, 255], 'rgba8unorm')) }),
+			(tex: (n: string, d: TextureData) => ResourceHandle<TextureData>) => skinMaterial({ baseColor: [0.6, 0.6, 0.6, 1], roughness: 1, metallicRoughnessTexture: tex('IsCloth', solidTex([0, 255, 0, 255], 'rgba8unorm')) }),
+		]) {
+			await render('skin', (s, _add, mat, box, _upload, tex) => {
+				s.add(new SceneNode({ name: 'Cheek', scale: [8, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(material(tex)), castShadow: false, receiveShadow: false } }));
+				s.add(new SceneNode({ name: 'Grazing', position: [-20, 1.5, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 6, castShadow: false } }));
+			});
+			seen.push(rgbAt(0, 0));
+		}
+		const [plain, skin, cloth] = seen as [number[], number[], number[]];
+		expect('skin scatters grazing light, red the most, and only where its texture says so', skin[0]! > skin[1]! + 15 && skin[1]! > skin[2]! && skin[2]! > plain[2]! && cloth.every((v, i) => Math.abs(v - plain[i]!) < 2), { plain, skin, cloth });
+	}
 
 	// Physical extension maps: clearcoatTexture (R channel) gates mirror clearcoat reflection, and sheenColorTexture tints grazing sheen.
 	await render('physical extension maps', (s, add, mat, box, _upload, tex) => {
@@ -3371,6 +3411,18 @@ async function postChecks(kind: Backend): Promise<void> {
 		}, undefined, { ...o, customRender: post(() => [taaPass()], 24, (i, _cam, s) => void (s.root.children.find((n) => n.name === 'Mover')!.setPosition(Math.max(0, i - 8) * 0.25 - 2, 0, 0))) });
 		const trail = [-2.5, -1, 0].map((x) => world(p, x, 0)[1]), on = world(p, 1.75, 0)[1];
 		check(`temporal antialiasing leaves no trail behind what moves (${name})`, trail.every((v) => Math.abs(v - 124) < 5) && on > 250, { trail, on });
+	}
+
+	// Bars of dark and light: the range of colors between them holds red, though nothing there is red.
+	{
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.01), [0, -0.3, 0], [40, 0.2, 40]);
+			for (let i = 0; i < 90; i++) thing(s, mat, box, flat(0.7), [0, -0.25, i * 0.1 - 4.5], [40, 0.2, 0.05]);
+			thing(s, mat, box, flat(0.6, 0.01, 0.01), [0, 0, 0], [3, 0.2, 3]).name = 'Mover';
+		}, undefined, { customRender: post(() => [taaPass()], 14, (i, _cam, s) => void (s.root.children.find((n) => n.name === 'Mover')!.setPosition(Math.max(0, i - 8) * 0.5 - 2, 0, 0))) });
+		let red = 0;
+		for (const x of [-3, -2.5, -2, -1.5]) for (let z = -1; z <= 1; z += 0.05) { const c = world(p, x, z); red = Math.max(red, c[0]! - c[1]!); }
+		check('temporal antialiasing leaves no color behind over fine detail', red < 12 && world(p, 0.5, 0)[0] > 150, { red, mover: world(p, 0.5, 0) });
 	}
 
 	// All of them together, on float and 8-bit targets, resized in between: every shader compiles and the picture survives.

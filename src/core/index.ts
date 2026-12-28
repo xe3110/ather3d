@@ -13,6 +13,7 @@ import {
 	matcapShading,
 	phongShading,
 	physicalShading,
+	skinShading,
 	toonShading,
 	unlitShading,
 	useShadingModel,
@@ -469,6 +470,8 @@ export interface MaterialData {
 	readonly sheen?: number;
 	/** Physical sheen tint (linear RGB, default `[1, 1, 1]`). */
 	readonly sheenColor?: [number, number, number];
+	/** Skin: how far light spreads under the surface, per color channel, from 0 (none) to 1. Default `[0.28, 0.1, 0.06]`. */
+	readonly scatterColor?: [number, number, number];
 	/** Physical sheen color map (RGB, sRGB; `KHR_materials_sheen`). */
 	readonly sheenColorTexture?: ResourceHandle<TextureData>;
 	/** Physical sheen roughness (`0.04..1`, default `0.5`). */
@@ -662,6 +665,18 @@ export function pbrMaterial(
 		roughness: options.roughness ?? 0.5,
 		castsShadow: options.castsShadow ?? true,
 	};
+}
+
+/**
+ * Creates a skin material: PBR whose direct light softens and reddens where it fades, as it does in skin. In a
+ * `metallicRoughnessTexture`, red says how much of the surface is skin (1) or something else, such as hair or cloth (0).
+ */
+export function skinMaterial(
+	options: BaseMaterialInput &
+		Partial<Pick<MaterialData, 'metallic' | 'roughness' | 'metallicRoughnessTexture' | 'roughnessTexture' | 'metalnessTexture' | 'normalTexture' | 'scatterColor'>> = {},
+): MaterialData {
+	useShadingModel(skinShading);
+	return { ...pbrMaterial(options), shading: 'skin' };
 }
 
 /** Creates a Physical PBR material supporting clearcoat, sheen, dielectric IOR, specular, iridescence, transmission, volume, anisotropy, and dispersion. */

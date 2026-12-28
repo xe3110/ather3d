@@ -30,10 +30,11 @@ The people, animals, plants and places are in `assets/`, and load only on the pa
 - **Fast scene updates.** Changes mark only the path from the edited node up to the root. Updating the scene costs time proportional to what changed, not to the size of the scene.
 - **64-bit layer masks.** Layers are `bigint` values, so they don't wrap around at bit 32.
 - **Fast raycasting built in.** A flat-array SAH BVH gives sub-millisecond raycasts against 100k-triangle meshes, and it is instance-aware.
-- **One material & shader system, two outputs.** Unlit, Lambert, Blinn-Phong, Toon (quantized steps or a gradient map, plus a Fresnel rim), Matcap, PBR, Physical (clearcoat, sheen, IOR, dielectric specular, iridescence, anisotropy, transmission, Beer-Lambert volume absorption, and chromatic dispersion, with all 12 extension texture maps), and typed custom shader graphs all compile to both WGSL and GLSL 300 es. Custom graphs take per-material values through one `vec4` (`customParams()`). Transmissive materials show the scene behind them bent, tinted and blurred ([refraction](#refraction)); iridescence is an angle- and thickness-dependent color tint rather than a full thin-film matrix.
+- **One material & shader system, two outputs.** Unlit, Lambert, Blinn-Phong, Toon (quantized steps or a gradient map, plus a Fresnel rim), Matcap, PBR, Physical (clearcoat, sheen, IOR, dielectric specular, iridescence, anisotropy, transmission, Beer-Lambert volume absorption, and chromatic dispersion, with all 12 extension texture maps), Skin (PBR whose direct light softens and reddens where it fades, with a mask for hair and cloth), and typed custom shader graphs all compile to both WGSL and GLSL 300 es. Custom graphs take per-material values through one `vec4` (`customParams()`). Transmissive materials show the scene behind them bent, tinted and blurred ([refraction](#refraction)); iridescence is an angle- and thickness-dependent color tint rather than a full thin-film matrix.
 - **Eight kinds of light.** Directional, point, spot, rect area, ambient and hemisphere lights, light probes (scene-wide, or local ones blended per pixel by distance) and box-projected reflection probes, with no cap on how many directional, point, spot and rect area lights a frame shades or how many of them cast shadows. Directional, spot, point and rect area lights can all cast shadows, several at once, with `basic`, `pcf`, `pcf-soft` or `vsm` (variance shadow map) filtering. Spot, directional and point lights can project a picture (a cookie). With clustered lighting, each pixel shades only the lights that reach it, and with deferred lighting each pixel is lit once, not once for every surface drawn there.
 - **Image-based lighting without a dependency.** Equirectangular or cube environments, prefiltered into GGX reflection mips and spherical-harmonic irradiance on the GPU (with a CPU fallback), light probes made from them, reflection probes captured from the scene itself, and built-in `.hdr` and OpenEXR (`.exr`) decoders.
 - **GPU instancing.** One draw call per pass renders N copies of a mesh.
+- **Shared draw setup.** Opaque meshes draw grouped by shader and material, so each material is set once a frame however many meshes use it. Share materials between meshes where you can.
 - **Skinning, morph targets and animation.** glTF skins, morph targets (positions, normals and vertex colors) and animation clips load and play through an `AnimationMixer` with step, linear and cubic-spline keyframes. Apps that never animate don't bundle any of it.
 - **Explicit backends.** You choose `webgpu`, `webgl2` or `headless`. There are no silent fallbacks. Both GPU backends rebuild their resources automatically after a device or context loss.
 - **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`. They read lights, the common material extensions, quantized and meshopt-compressed meshes, and Draco meshes and KTX2 / Basis Universal textures, with built-in decoders that load on demand and can run in Web Workers. It works in Node too, PNG, JPEG, WebP and AVIF textures included.
@@ -169,6 +170,7 @@ registerMaterial(scene, 'Matte', lambertMaterial({ baseColor: [0.8, 0.3, 0.2, 1]
 registerMaterial(scene, 'Glossy', phongMaterial({ baseColor: [0.1, 0.6, 0.4, 1], shininess: 96 }));
 registerMaterial(scene, 'Cel', toonMaterial({ baseColor: [1, 0.5, 0.4, 1], toonSteps: 4, rimStrength: 0.5 }));
 registerMaterial(scene, 'Clay', matcapMaterial({ matcapTexture: clayMatcap })); // no lights: color by view-space normal
+registerMaterial(scene, 'Face', skinMaterial({ baseColorTexture: face, roughness: 0.5 })); // light spreads under the surface and reddens where it fades
 registerMaterial(scene, 'Glass', physicalMaterial({ roughness: 0.05, transmission: 0.9, clearcoat: 1 }));
 
 // A custom shader graph compiles to both WGSL and GLSL. customParams() reads the material's 4 values.
@@ -576,6 +578,31 @@ const { clip: old } = clipFromJSON(clipJSONFromLegacy(model.animation, model.bon
 - **`clipToJSON(clip, root)`** writes the JSON Three.js's `AnimationClip.toJSON()` writes and `AnimationClip.parse()` reads: tracks named by their node's name under `root` (`'Arm.position'`, `'.scale'` for the root itself), Three.js's interpolation codes and `blendMode`. Cubic-spline tracks are kept exactly, marked `'CUBICSPLINE'` (Three.js can't read them), or written as linear keys with `{ cubic: 'resample', fps }`, which it can. Nodes Three.js couldn't find by name (no name, a character track names reserve, or another node of that name found first) are left out and listed in `skipped`, as are property tracks unless `nameProperty` names them (a node's `visible`, `name` and one morph weight, and its mesh's `castShadow` and `receiveShadow`, are named for you). True/false and text tracks are written as Three.js writes them, and tracks with your own `Interpolant` as linear keys. **`clipFromJSON(json, root)`** reads it back, or reads Three.js's own JSON: node transforms, morph weights (all, or one by index), `visible`, `name`, a mesh's `castShadow` and `receiveShadow`, and bone tracks, with every interpolation (`smoothEnding` for smooth ones; Bezier ones with their handles). Material, light and texture tracks need what `importThreeAnimations()` knows about an imported scene, so they are listed in `skipped`.
 - **`createSkeletonHelper(scene, renderer, source, { color, onTop })`** draws a tapered bone from each joint to each child joint, for a skin or for every skinned mesh under a node. The bones are nodes under the joints, so they follow every pose with no update call. They draw over the character unless `onTop: false`. They have thickness, which shows a bone's direction.
 
+### Every body moves its own way
+
+A clip played twice moves twice the same, and a crowd on one clip marches. `embody()` works over the pose the mixer set, and makes the motion that of one body: 2³² of them, by `seed`, each the same every time, and none repeating itself.
+
+```ts
+import { embody } from 'ather3d/animation';
+
+const body = embody(person.root, {
+	seed: 42, // who it is; weight, age and energy (each 0 to 1) follow from it unless given
+	age: 0.8,
+	legs: [[leftThigh, leftShin, leftFoot], [rightThigh, rightShin, rightFoot]],
+	joints: skin.joints.filter((j) => !/Eye/.test(j.name)), // leave out what other code moves
+});
+// each frame
+walk.timeScale = body.tempo; // its own pace, never quite even; move the root by the same factor
+mixer.update(dt);
+person.root.setPosition(x, 0, z);
+body.update(dt);
+```
+
+- Weight, age and energy set the pace, how far limbs swing, how late they follow, the stoop and the breathing. Leg length sets the pace too, as it does for a pendulum.
+- With `legs`, the ball of each foot stays where it lands while it carries weight, each step lands a little elsewhere, and a standing body shifts from one leg to the other.
+- Without `legs` it suits any skeleton, or part of one: a horse's neck, ears and tail, say.
+- It assumes that `root` stands along its +Y and faces +Z, on level ground.
+
 ## Lines, points and sprites
 
 A geometry's `topology` says what it draws: `'triangles'` (the default), `'lines'` (index pairs, `lineWidth` pixels wide), `'points'` (each vertex a square facing the camera) or `'sprite'` (a quad that turns to face the camera). `ather3d/primitives` builds them:
@@ -752,11 +779,12 @@ Cross-origin images need `crossOrigin = 'anonymous'` and CORS headers, or their 
 
 ## Tree-shaking
 
-The core bundle, a lit, shadowed PBR scene with orbit controls, is 28.8 KB gzipped. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
+The core bundle, a lit, shadowed PBR scene with orbit controls, is 29.1 KB gzipped. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
 
 | Feature | How you get it | Adds (gzipped) |
 | --- | --- | ---: |
 | Unlit, Lambert, Phong, Toon or Matcap shading | Create that kind of material | 0.3–0.5 KB each |
+| Skin shading | Call `skinMaterial()` | 0.5 KB |
 | Physical shading (clearcoat, sheen, transmission, …) | `physicalMaterial()` | 3.7 KB |
 | Custom shader graphs | `customMaterial()` | 0.1 KB plus your graph |
 | Bump, displacement, light, environment and object-space normal maps, `scene.environment`, environment blending, light and reflection probes | Use one of those maps or add a probe (no call; the code loads on demand) | 4.9 KB, on demand |
@@ -800,6 +828,7 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 28.8 KB gzipp
 | Clips from morph target names | `createMorphSequenceClips()` | 0.7 KB, next to animation |
 | Clips as Three.js JSON | `clipToJSON()`, `clipFromJSON()` | 3.0 KB, next to animation |
 | Three.js's old JSON animations | `clipJSONFromLegacy()` | 0.3 KB, next to `clipFromJSON()` |
+| Motion of its own for every body | `embody()` | 2.5 KB, next to animation |
 | Skeleton helper | `createSkeletonHelper()` | 1.1 KB, next to animation |
 | glTF loading | `loadGLB()`, `loadGLTF()` (decoders and the code for points and refraction load on demand) | 24.5 KB, and on demand 6.7 KB (Draco), 10.5 KB (KTX2), 2.8 KB (meshopt), 3.1 KB (transmission), 1.7 KB (points), 3.7 KB (PNG and JPEG outside the browser), 8.0 KB (WebP outside the browser) and 38.3 KB (AVIF outside the browser, plus 11.7 KB for files with layers or without a still picture, 8.0 KB for quantizer matrices, 4.8 KB for film grain or super-resolution and 1.9 KB for HDR and wide-gamut colors) |
 | KTX2 video | `createKTX2Video()` | 0.9 KB, next to glTF loading |
@@ -819,14 +848,14 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/math` | `Vec3`/`Quat`/`Mat4`, `[0, 1]` and reverse-Z projections, AABB, frustum, `composeInstanceMatrices` |
 | `ather3d/core` | `ResourceRegistry`, `ResourceHandle`, `SceneNode`, `SceneGraph`, light attachments, material factories (`lambertMaterial`, `phongMaterial`, `toonMaterial`, `matcapMaterial`, `physicalMaterial`, `customMaterial`, …) |
 | `ather3d/hal` | `GraphicsBackend` contract (including `compressedTextureFormats`), `WebGPUBackend`, `WebGL2Backend`, `HeadlessMockBackend` |
-| `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, `sampleTexture`, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useRectAreaLights`, `useCubeMaps`, `useExtraMaps` (optional: awaits the on-demand map code) |
+| `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, `sampleTexture`, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical / Skin shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useRectAreaLights`, `useCubeMaps`, `useExtraMaps` (optional: awaits the on-demand map code) |
 | `ather3d/spatial` | `MeshBVH`, `Raycaster` (triangles, lines, points and sprites), `raycastSprite` |
 | `ather3d/primitives` | `lineGeometry`, `lineIndices`, `pointsGeometry`, `spriteGeometry`, `lineMaterial`, `pointsMaterial`, `spriteMaterial`, `usePrimitives`, `useWideLines` |
 | `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, any number of lights and shadows (optional `maxLights` and `maxShadowTiles` budgets), `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useShadowMapSizes` (per-light `shadow.mapSize`, with `packShadowTiles`), `useCascadedShadows` (`shadow.cascades`), `useDeferredLighting`, `useBackgroundTextures`, `useRefraction`, `createLiveTexture`, `createAnimatedAVIF`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
 | `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `ssaoPass`, `ssrPass`, `depthOfFieldPass`, `motionBlurPass`, `taaPass`, `outlinePass`, `bloomPass`, `toneMapPass`, `smaaPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `shaderPass`; `drawDepthQuad` for your own |
 | `ather3d/xr` | `WebXRManager` (stereo multi-view `renderXR`, session & input events, controller `SceneNode` pose sync), `xrProjectionToClipSpace` |
 | `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`) |
-| `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
+| `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `embody` (a body's own way of moving), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
 | `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights and the extensions above, with `decodeDraco` / `transcodeBasis` hooks and the `createDracoDecoder` / `createBasisTranscoder` helpers that fill them), `createKTX2Video` and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
 | `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes (`uv` to `uv3`), textures and `CubeTexture`s, from pixel data or from images (`<img>`, `ImageBitmap`, canvas or `VideoFrame`, read back through a 2D canvas, and playing `<video>`s; `await whenThreeImagesReady(scene)` first so they have loaded), honoring `flipY` and `anisotropy` (`importThreeTexture`; a custom `resolveTexture` returns images as decoded and the importer flips their UVs for `flipY`), the Basic / Lambert / Phong / Toon / Matcap / Standard / Physical materials (including `alphaMap`, `lightMap`, `bumpMap`, `displacementMap`, separate `roughnessMap`/`metalnessMap`, `specularMap`, `specularIntensityMap`/`specularColorMap`, `gradientMap`, `matcap`, `envMap`, physical maps, UV transforms (`offset`, `repeat`, `rotation`, `center`, or the explicit `matrix` Three.js's glTF loader sets) and `channel`s, `normalMapType`, and Basic / Lambert / Phong `combine`, `reflectivity`, `refractionRatio` and refraction-mapped `envMap`s; it installs the map shader code at once, so imported maps show from the first frame), `Scene.environment`, `Scene.background` (a color, a texture or a cube texture, with `backgroundIntensity`, `backgroundBlurriness`, `backgroundRotation`, and a screen image's UV transform and orientation), the five light kinds, a `SpotLight`'s `map` (`importThreeScene()`, installing `useLightCookies()`), `RectAreaLight`s (installing `useRectAreaLights()`), `LightProbe`s, perspective and orthographic cameras, vertex colors, skinned meshes (attached or detached) and morph targets (whole-shape or offset, with vertex colors and names), `Scene.fog` and materials' clipping and tone-mapping settings, and, through `importThreeAnimations()`, animation clips; `importThreeRendererSettings()` copies a `WebGLRenderer`'s tone mapping, exposure and clipping planes. It uses structural typing only and never imports `three`. |
 
@@ -836,7 +865,8 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 
 | | ather3d |
 | --- | ---: |
-| Shadowed PBR cube bundle | 85.7 KB minified, 28.9 KB gzipped |
+| Shadowed PBR cube bundle | 86.6 KB minified, 29.1 KB gzipped |
+| Draw 5,000 separate moving meshes with 50 materials, main-thread time per frame | ~2.2 ms (WebGL 2), ~2.4 ms (WebGPU) |
 | Raycast on a 100k-triangle mesh (SAH BVH), per ray | ~0.9 µs |
 | BVH build for a 100k-triangle mesh | ~43 ms |
 | Update a 10,001-node scene with 10 moved nodes (12 nodes visited) | ~0.004 ms |

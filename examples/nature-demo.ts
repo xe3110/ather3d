@@ -1,7 +1,7 @@
 // The demo site's nature route (/nature/): a photographed meadow, with grass, flowers and a rock standing in it and moving in the
 // wind, and animals that walk, graze and look around. The models are made by scripts/bake-nature.mjs.
 import { SceneNode, type GeometryData, type MaterialData, type ResourceHandle } from '../src/core/index.ts';
-import type { AnimationAction, AnimationClip } from '../src/animation/index.ts';
+import { embody, type AnimationAction, type AnimationClip } from '../src/animation/index.ts';
 import { composeInstanceMatrices, quatFromAxisAngle, type Quat } from '../src/math/index.ts';
 import { loadGLB } from '../src/gltf/index.ts';
 import { addPerson, loadMotions } from './people.ts';
@@ -35,7 +35,9 @@ async function plant(stage: Stage): Promise<{ blow(time: number, strength: numbe
 	// plants are turned around, and bend the other way about themselves, to the same side.
 	const sow = (kind: string, amount: number, size: readonly [number, number], reach: number, give: number, clump: number, wide = 1): void => {
 		const { geometry, material } = kinds.get(kind)!, spots = Array.from({ length: clump }, () => [(random() - 0.5) * 2 * reach, (random() - 0.5) * 2 * reach] as const);
-		const parts = Array.from({ length: STRIPS * 2 }, (): Array<{ position: Vec3; quaternion: Quat; scale: Vec3 }> => []);
+		// Sunlit blades glow, the more of them one looks through; from afar the photo's grass is all glow.
+		const [near, far] = [1.3, 2.1].map((k) => stage.material(kind, { ...material.value, baseColor: [k, k * 0.98, k * 0.85, 1] })) as [ResourceHandle<MaterialData>, ResourceHandle<MaterialData>];
+		const parts = Array.from({ length: STRIPS * 4 }, (): Array<{ position: Vec3; quaternion: Quat; scale: Vec3 }> => []);
 		for (let i = 0; i < amount * share; i++) {
 			// Thinner toward the edge, where the photo takes over.
 			let x: number, z: number;
@@ -46,15 +48,15 @@ async function plant(stage: Stage): Promise<{ blow(time: number, strength: numbe
 				const r = reach * random() ** 0.72, a = random() * Math.PI * 2;
 				(x = Math.cos(a) * r), (z = Math.sin(a) * r);
 			}
-			const back = random() < 0.5, k = (size[0] + (size[1] - size[0]) * random()) * (1 - 0.75 * Math.min(1, Math.hypot(x, z) / reach) ** 3), q: Quat = [0, 0, 0, 1], strip = Math.min(STRIPS - 1, Math.max(0, Math.floor(((x + REACH) / (2 * REACH)) * STRIPS)));
+			const back = random() < 0.5, k = (size[0] + (size[1] - size[0]) * random()) * (1 - 0.6 * Math.min(1, Math.hypot(x, z) / reach) ** 3), q: Quat = [0, 0, 0, 1], strip = Math.min(STRIPS - 1, Math.max(0, Math.floor(((x + REACH) / (2 * REACH)) * STRIPS)));
 			quatFromAxisAngle(q, [0, 1, 0], (back ? Math.PI : 0) + (random() - 0.5) * 1.4);
-			parts[strip * 2 + +back]!.push({ position: [x, -0.005, z], quaternion: q, scale: [k * wide * (0.8 + random() * 0.5), k, k * wide * (0.8 + random() * 0.5)] });
+			parts[(Math.hypot(x, z) > 5.5 ? STRIPS * 2 : 0) + strip * 2 + +back]!.push({ position: [x, -0.005, z], quaternion: q, scale: [k * wide * (0.8 + random() * 0.5), k, k * wide * (0.8 + random() * 0.5)] });
 		}
 		parts.forEach((p, i) => {
 			if (!p.length) return;
 			const weights = new Float32Array(1);
-			stage.scene.add(new SceneNode({ name: `${kind} ${i}`, attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: true, instances: composeInstanceMatrices(p), morphWeights: weights } }));
-			patches.push({ weights, x: ((i >> 1) / STRIPS) * 2 * REACH, sign: i % 2 ? -1 : 1, give });
+			stage.scene.add(new SceneNode({ name: `${kind} ${i}`, attachment: { kind: 'mesh', geometry, material: i < STRIPS * 2 ? near : far, castShadow: false, receiveShadow: true, instances: composeInstanceMatrices(p), morphWeights: weights } }));
+			patches.push({ weights, x: (((i >> 1) % STRIPS) / STRIPS) * 2 * REACH, sign: i % 2 ? -1 : 1, give });
 			count += p.length;
 		});
 	};
@@ -87,8 +89,23 @@ async function addAnimal(stage: Stage, id: string, position: Vec3, heading: numb
 	const { root, animations, dispose } = await loadGLB(await asset(`nature/${id}.glb`), stage.scene, stage.renderer, { castShadow: true, receiveShadow: true }).then((f) => ({ root: f.root, animations: f.animations, dispose: () => f.dispose() }));
 	stage.keep(dispose);
 	root.setScale(scale, scale, scale);
+	// Their pictures show the coat's hairs apart, with the dark between them; light the whole the way a coat is.
+	const coats = new Map<MaterialData, ResourceHandle<MaterialData>>(), dress = (n: SceneNode): void => {
+		const m = n.attachment?.kind === 'mesh' ? n.attachment.material.value : undefined;
+		if (n.attachment?.kind === 'mesh' && m?.baseColorTexture) {
+			if (!coats.has(m)) coats.set(m, stage.material('Coat', { ...m, baseColor: [1.7, 1.65, 1.6, 1] }));
+			n.attachment = { ...n.attachment, material: coats.get(m)! };
+		}
+		n.children.forEach(dress);
+	};
+	dress(root);
 	const actions = new Map<string, AnimationAction>(animations.map((c: AnimationClip) => [c.name, stage.mixer.clipAction(c)]));
-	let step = 0, left = life[0]![1], speed = 0, now = actions.get(life[0]![0])!, [x, , z] = position;
+	// Its neck, ears and tail are its own to move; the legs and the back belong to the clip, which has the hooves on the ground.
+	const joints: SceneNode[] = [], find = (n: SceneNode): void => (/^(Neck|Head|Ear|Tail)/.test(n.name) && joints.push(n), n.children.forEach(find));
+	find(root);
+	const seed = Math.round(position[0] * 991 + position[2] * 7919), body = embody(root, { seed, joints }), random = dice(seed);
+	stage.onPose((dt) => body.update(dt));
+	let step = 0, left = life[0]![1] * (0.5 + random()), speed = 0, now = actions.get(life[0]![0])!, [x, , z] = position;
 	now.play();
 	const change = (name: string): void => {
 		const next = actions.get(name) ?? now;
@@ -99,10 +116,13 @@ async function addAnimal(stage: Stage, id: string, position: Vec3, heading: numb
 	};
 	return {
 		update(dt) {
+			// It walks as fast as it steps, by its own clock.
+			dt *= now.timeScale = body.tempo;
 			left -= dt;
 			if (left <= 0) {
 				step = (step + 1) % life.length;
-				left = life[step]![1];
+				// A walk has to come full circle; everything else lasts as long as it likes.
+				left = life[step]![1] * (life[step]![2] ? 1 : 0.5 + random() * 1.1);
 				change(life[step]![0]);
 			}
 			const [, , want = 0, turn = 0] = life[step]!;
@@ -126,15 +146,15 @@ export async function mountNatureDemo(canvas: HTMLCanvasElement, preferred: 'web
 		plant(stage),
 		addPerson(stage, 4, 1.75),
 		loadMotions(stage),
-		// Walking a circle takes 2π ÷ turn seconds, so each comes back to where it grazes.
-		addAnimal(stage, 'draft-horse', [-0.2, 0, -1.9], 1.2, [['Eating', 12], ['Idle', 6.6], ['Walk', full / 0.33, 1.15, 0.33]]),
+		// They go as fast as their steps push back, so that no foot slides. Walking a circle takes 2π ÷ turn seconds, so each comes back to where it grazes.
+		addAnimal(stage, 'draft-horse', [-0.2, 0, -1.9], 1.2, [['Eating', 12], ['Idle', 6.6], ['Walk', full / 0.33, 1.27, 0.33]]),
 		addAnimal(stage, 'red-deer', [-3.8, 0, -4.6], 0.9, [['Idle', 6.6], ['Eating', 12], ['Idle_2', 6.6]]),
-		addAnimal(stage, 'farm-dog', [1.15, 0, 0.75], 0.5, [['Idle', 10], ['Walk', full / 0.62, 0.8, -0.62], ['Idle_2', 6.6]]),
-		addAnimal(stage, 'crow', [-2.3, 0, 1.1], 2.2, [['Eating', 8], ['Walk', full / 0.9, 0.22, 0.9], ['Idle', 6]]),
-		addAnimal(stage, 'crow', [-1.75, 0, 1.8], -0.8, [['Idle', 3], ['Eating', 8], ['Walk', full / 1.1, 0.22, -1.1]], 0.94),
+		addAnimal(stage, 'farm-dog', [1.15, 0, 0.75], 0.5, [['Idle', 10], ['Walk', full / 0.62, 0.7, -0.62], ['Idle_2', 6.6]]),
+		addAnimal(stage, 'crow', [-2.3, 0, 1.1], 2.2, [['Eating', 8], ['Walk', full / 0.9, 0.3, 0.9], ['Idle', 6]]),
+		addAnimal(stage, 'crow', [-1.75, 0, 1.8], -0.8, [['Idle', 3], ['Eating', 8], ['Walk', full / 1.1, 0.3, -1.1]], 0.94),
 	]);
 	const { retargetClip } = await import('../src/animation/index.ts');
-	stage.mixer.clipAction(retargetClip(motions.clip('Idle 2'), motions.source, person.root)).play();
+	const standing = stage.mixer.clipAction(retargetClip(motions.clip('Idle 2'), motions.source, person.root)).play();
 	person.root.setPosition(1.75, 0, 0.2);
 	person.root.setQuaternion(0, Math.sin(-0.35), 0, Math.cos(-0.35));
 	const winds = [1, 0.25, 2.2];
@@ -145,6 +165,7 @@ export async function mountNatureDemo(canvas: HTMLCanvasElement, preferred: 'web
 		time += dt;
 		strength += (wind - strength) * Math.min(1, dt * 1.5);
 		meadow.blow(time, strength);
+		standing.timeScale = person.body.tempo;
 		for (const a of animals) a.update(dt);
 	});
 	ui.status(`${meadow.count.toLocaleString('en')} plants · ${animals.length} animals · 1 person`);

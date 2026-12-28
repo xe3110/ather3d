@@ -457,6 +457,8 @@ function slotTexture(
 interface MaterialDrawPlan {
 	readonly pipeline: GPUPipelineRef;
 	readonly transforms: readonly TextureTransform[];
+	/** The texture of each slot it samples, by the slot's index. */
+	readonly textures: ReadonlyArray<readonly [number, TextureData]>;
 	/** Slots that sample a merged texture (to fit the device's texture units): their index and its GPU texture. */
 	readonly packed?: ReadonlyArray<readonly [number, GPUTextureRef]>;
 	/** Bit k: reads `TEXCOORD_k` (k = 1..3); bit 5: one past 3. */
@@ -466,6 +468,8 @@ interface MaterialDrawPlan {
 	readonly localProbes?: boolean;
 	/** The shader blends reflection probes into its environment lookups: each draw passes the ones near it too. */
 	readonly reflections?: boolean;
+	/** Its place among the frame's plans, which draws with one pipeline are grouped by: a material is set once. */
+	order?: number;
 	/** Lines drawn as a quad a segment (`segment-quads`), from their segment geometry (see `QuadGeometry`). */
 	readonly segments?: boolean;
 	/** Points or segments whose quads' corners are vertices: an instanced mesh in one draw. */
@@ -1080,6 +1084,7 @@ export class Renderer implements Disposable {
 		return {
 			pipeline,
 			transforms,
+			textures: entries.map((e) => [e.meta.index, e.texData] as const),
 			...(packed.length ? { packed } : {}),
 			uvSets,
 			def,
@@ -1104,7 +1109,6 @@ export class Renderer implements Disposable {
 		return this._buildMaterialPlan(mat, false, false, undefined, sceneEnv, moments ? 'moments' : 'depth', mirrored);
 	}
 
-	/** Uploads a material's uniforms (with `transforms` as its UV-transform list) and textures for the next draws. */
 	/** The GPU texture of `t`, merged from `from`: made the first time, and freed once one of them is. */
 	private _packedTexture(t: TextureData, from: readonly TextureData[]): GPUTextureRef {
 		let p = this._packed.get(t);
@@ -1112,7 +1116,8 @@ export class Renderer implements Disposable {
 		return p[1];
 	}
 
-	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null, lines = false, packed?: MaterialDrawPlan['packed']): void {
+	/** Uploads a material's uniforms and textures, as its plan has them, and `more` textures, for the next draws. */
+	private _setMaterial(scene: SceneGraph, mat: MaterialData, { def, transforms, textures, packed = [] }: MaterialDrawPlan, sceneEnv: ResourceHandle<TextureData> | null, lines = false, more: NonNullable<MaterialDrawPlan['packed']> = []): void {
 		const mu = this._matUniforms;
 		mu[0] = mat.baseColor[0];
 		mu[1] = mat.baseColor[1];
@@ -1162,11 +1167,8 @@ export class Renderer implements Disposable {
 
 		const texRefs = this._matTexRefs;
 		texRefs.fill(null);
-		for (const meta of textureSlotsOf(def)) {
-			const h = slotTexture(mat, meta.slot, def, sceneEnv);
-			if (h) texRefs[meta.index] = _uploadedTextures.get(h.value) ?? null;
-		}
-		for (const [i, g] of packed ?? []) texRefs[i] = g;
+		for (const [i, t] of textures) texRefs[i] = _uploadedTextures.get(t) ?? null;
+		for (const [i, g] of [...packed, ...more]) texRefs[i] = g;
 		this.backend.setMaterialUniforms(mu.subarray(0, end), ...texRefs);
 	}
 
@@ -1190,14 +1192,14 @@ export class Renderer implements Disposable {
 	/**
 	 * @internal Binds a mesh's geometry for `plan` (none: the shared shadow pipeline, which reads only positions, or `noExtras`)
 	 * and draws it: its indices once an instance; points and segments a quad's 6 indices once each, or, with their
-	 * quads' corners as vertices (instanced meshes), all their quads once an instance.
+	 * quads' corners as vertices (instanced meshes), all their quads once an instance. `bound`: the last draw bound it already.
 	 */
-	_drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, buffers: (GPUBufferRef | null)[] = []): void {
+	_drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, buffers: (GPUBufferRef | null)[] = [], bound = false): void {
 		const geom = this._drawn(attachment);
 		const uploaded = _uploadedGeometries.get(geom);
-		const instBuf = attachment.instances ? this._getOrCreateInstanceBuffer(attachment.instances) : null;
-		const d = deformed.get(node);
-		if (uploaded) {
+		if (uploaded && !bound) {
+			const instBuf = attachment.instances ? this._getOrCreateInstanceBuffer(attachment.instances) : null;
+			const d = deformed.get(node);
 			const vBuf = d?.vertexBuffer ?? uploaded.vertexBuffer;
 			const extras: (GPUBufferRef | null)[] = !plan ? buffers : this._uvBuffersFor(uploaded, geom, plan.uvSets, d?.colors?.buffer);
 			if (plan?.segments) extras[4] = uploaded.distBuffer ?? null;
@@ -1725,6 +1727,27 @@ export class Renderer implements Disposable {
 		}
 		const deformed = this._deformedBuffers;
 
+		// Meshes of one material draw alike, so its plan is made once a frame: [main, shadow] pass, by what else shapes it.
+		const plans = new Map<MaterialData, (MaterialDrawPlan | null)[]>();
+		let planCount = 0;
+		const planOf = (mat: MaterialData, at: number, make: () => MaterialDrawPlan | null): MaterialDrawPlan | null => {
+			let list = plans.get(mat);
+			if (!list) plans.set(mat, (list = []));
+			let p = list[at];
+			if (p === undefined) {
+				p = list[at] = make();
+				if (p) p.order = ++planCount;
+			}
+			return p;
+		};
+		/** The geometry the last draw bound, if another draw can go on with it: shared and undeformed, not instanced. */
+		let boundGeometry: GeometryData | null = null;
+		const isBound = ({ node, attachment }: { node: SceneNode; attachment: MeshAttachment }, fresh: boolean): boolean => {
+			const geom = attachment.geometry.value, last = fresh ? null : boundGeometry;
+			boundGeometry = attachment.instances || geom.topology === 'lines' || deformed.has(node) ? null : geom;
+			return boundGeometry !== null && boundGeometry === last;
+		};
+
 		let shadowDrawCalls = behind?.[1].shadowDrawCalls ?? 0;
 		const hasShadowLight = tilePasses.length > 0;
 		if (hasShadowLight && this._shadowPipelines !== null) {
@@ -1751,6 +1774,7 @@ export class Renderer implements Disposable {
 				});
 				const shared = vsm?.depth ?? this._shadowPipelines;
 				let bound: GPUPipelineRef | null = null;
+				let set: MaterialDrawPlan | null = null;
 				for (let i = 0; i < casters.length; i++) {
 					const entry = casters[i]!;
 					if (!entry.attachment.castShadow) continue;
@@ -1763,14 +1787,17 @@ export class Renderer implements Disposable {
 
 					const mat = entry.attachment.material.value;
 					const mirrored = isMirrored(entry.node.worldMatrix);
-					const caster = this._casterPlan(mat, !!vsm, sceneEnv, mirrored, topo, cornersOf(entry.attachment));
+					const plan = (): MaterialDrawPlan | null => this._casterPlan(mat, !!vsm, sceneEnv, mirrored, topo, cornersOf(entry.attachment));
+					const caster = topo ? plan() : planOf(mat, mirrored ? 5 : 4, plan);
 					// The shadow pass draws back faces; double-sided meshes draw both, as Three.js's shadowSide does.
 					const pipe = caster?.pipeline ?? shared[mat.doubleSided || tp.both ? 1 : mirrored ? 2 : 0];
-					if (pipe !== bound) this.backend.bindPipeline((bound = pipe));
-					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv, topo === 'lines', caster.packed);
+					const fresh = pipe !== bound;
+					if (fresh) this.backend.bindPipeline((bound = pipe));
+					if (caster && (fresh || caster !== set)) this._setMaterial(scene, mat, caster, sceneEnv, topo === 'lines');
+					set = caster;
 					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
-					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed);
+					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed, undefined, isBound(entry, fresh));
 					shadowDrawCalls += 1;
 				}
 				this.backend.endPass();
@@ -1836,7 +1863,8 @@ export class Renderer implements Disposable {
 			if (glass === null) continue;
 			for (const rewrite of (glass && [glass.rewrite]) || (!blend && deferred?.mesh(mat, receiveSh, topology)) || [undefined]) {
 				const geometry = rewrite?.geometry;
-				const plan = this._buildMaterialPlan(mat, receiveSh && !geometry, useReverseZ, geometry ? undefined : vsmShaders, sceneEnv, undefined, isMirrored(entry.node.worldMatrix) !== !!target?.flip, {
+				const mirrored = isMirrored(entry.node.worldMatrix) !== !!target?.flip;
+				const make = (): MaterialDrawPlan => this._buildMaterialPlan(mat, receiveSh && !geometry, useReverseZ, geometry ? undefined : vsmShaders, sceneEnv, undefined, mirrored, {
 					probe,
 					localProbes,
 					reflections: !!refl,
@@ -1845,6 +1873,7 @@ export class Renderer implements Disposable {
 					topology,
 					corners: cornersOf(entry.attachment),
 				});
+				const plan = rewrite || topology ? make() : planOf(mat, +receiveSh + 2 * +mirrored, make)!;
 				const wx = entry.node.worldMatrix[12]!;
 				const wy = entry.node.worldMatrix[13]!;
 				const wz = entry.node.worldMatrix[14]!;
@@ -1876,8 +1905,8 @@ export class Renderer implements Disposable {
 			this.backend.setLightProbes(table, refl?.atlas);
 		}
 
-		// Minimize GPU pipeline switches for opaque; back-to-front for transparent
-		for (const l of [opaqueList, deferredList]) l.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id);
+		// Minimize GPU pipeline and material switches for opaque; back-to-front for transparent
+		for (const l of [opaqueList, deferredList]) l.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id || (a.plan.order ?? 0) - (b.plan.order ?? 0));
 		transparentList.sort((a, b) => a.viewDepth - b.viewDepth);
 		overlayList.sort((a, b) => a.viewDepth - b.viewDepth);
 
@@ -1886,19 +1915,23 @@ export class Renderer implements Disposable {
 		let lastPipelineId = -1;
 
 		const drawList = (list: readonly DrawItem[]): void => {
+			let set: MaterialDrawPlan | undefined;
+			boundGeometry = null;
 			for (let i = 0; i < list.length; i++) {
 				const item = list[i]!;
-				const { pipeline, transforms, def, packed } = item.plan;
-				if (pipeline.id !== lastPipelineId) {
+				const { pipeline } = item.plan;
+				const fresh = pipeline.id !== lastPipelineId;
+				if (fresh) {
 					this.backend.bindPipeline(pipeline);
 					lastPipelineId = pipeline.id;
 				}
 				const geom = item.attachment.geometry.value;
-				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv, geom.topology === 'lines', [...(packed ?? []), ...gbuffer, ...(item.glass?.seen ?? [])]);
+				if (fresh || item.plan !== set || item.glass) this._setMaterial(scene, item.attachment.material.value, item.plan, sceneEnv, geom.topology === 'lines', [...gbuffer, ...(item.glass?.seen ?? [])]);
+				set = item.glass ? undefined : item.plan;
 
 				normalMatrixFromMat4(this._normalMat, item.node.worldMatrix);
 				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat, item.probes);
-				this._drawGeometry(item.node, item.attachment, item.plan, item.instanceCount, deformed);
+				this._drawGeometry(item.node, item.attachment, item.plan, item.instanceCount, deformed, undefined, isBound(item, fresh));
 				drawCalls += 1;
 				if (!geom.topology || geom.topology === 'triangles') triangles += (geom.indices.length / 3) * item.instanceCount;
 			}
@@ -1930,10 +1963,10 @@ export class Renderer implements Disposable {
 
 		if (deferredList.length) {
 			deferred!.light(this._viewProj, (mat, rewrite) => {
-				const { pipeline, def } = this._buildMaterialPlan(mat, hasShadowLight, useReverseZ, vsmShaders, null, undefined, false, { ...output, rewrite });
-				this.backend.bindPipeline(pipeline);
-				lastPipelineId = pipeline.id;
-				this._setMaterial(scene, mat, def, [], null, false, gbuffer);
+				const plan = this._buildMaterialPlan(mat, hasShadowLight, useReverseZ, vsmShaders, null, undefined, false, { ...output, rewrite });
+				this.backend.bindPipeline(plan.pipeline);
+				lastPipelineId = plan.pipeline.id;
+				this._setMaterial(scene, mat, plan, null, false, gbuffer);
 			});
 			drawCalls++;
 		}

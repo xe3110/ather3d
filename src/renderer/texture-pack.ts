@@ -44,7 +44,7 @@ const CHANNELS: Record<string, number> = {
 	occlusion: 1, mr: 6, roughness: 2, metalness: 4, alpha: 2,
 	clearcoat: 1, clearcoatRoughness: 2, sheenRoughness: 8, transmission: 1, thickness: 2, iridescence: 1, iridescenceThickness: 2,
 };
-const maskOf = (slot: string, model: string): number => (slot === 'specular' ? (model === 'physical' ? 8 : 1) : CHANNELS[slot] ?? 15);
+const maskOf = (slot: string, model: string): number => (slot === 'mr' && model === 'skin' ? 7 : slot === 'specular' ? (model === 'physical' ? 8 : 1) : CHANNELS[slot] ?? 15);
 
 interface Group {
 	readonly members: number[];

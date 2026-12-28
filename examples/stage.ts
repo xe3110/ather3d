@@ -41,6 +41,8 @@ export interface Stage {
 	material(label: string, data: MaterialData): ResourceHandle<MaterialData>;
 	geometry(label: string, data: GeometryData): ResourceHandle<GeometryData>;
 	onFrame(fn: (dt: number) => void): void;
+	/** Runs after every `onFrame()`, when all stand where they should: for `embody()`. */
+	onPose(fn: (dt: number) => void): void;
 	/** Looks through `camera` (a node with a camera attachment), or back through the orbiting one with `null`. */
 	view(camera: SceneNode | null): void;
 	/** The canvas's width over its height. */
@@ -88,9 +90,10 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		});
 		scene.add(floor).add(hemi).add(sun);
 	}
+	const finish = options.place ? (await import('./finish.ts')).createFinish(renderer, canvas) : null;
 	const orbit = new OrbitController(camera, canvas, { radius: view.radius, minRadius: 0.6, theta: view.theta ?? 0.3, phi: view.phi ?? (limits ? 1.4 : 1.2), target: view.target, ...(limits ? { maxRadius: limits.maxRadius } : {}) });
 	const mixer = new AnimationMixer();
-	const callbacks: Array<(dt: number) => void> = [];
+	const callbacks: Array<(dt: number) => void> = [], poses: Array<(dt: number) => void> = [];
 	let viewCamera = camera;
 	let custom: ((camera: SceneNode, aspect: number) => void) | null = null;
 	let last = performance.now();
@@ -100,12 +103,13 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		last = now;
 		mixer.update(dt);
 		for (const fn of callbacks) fn(dt);
+		for (const fn of poses) fn(dt);
 		// In a place, the camera stays above its ground.
 		if (limits) orbit.phi = Math.min(orbit.phi, Math.acos(Math.max(-1, (0.12 - orbit.target[1]) / orbit.radius)));
 		orbit.update();
 		const aspect = (canvas.width || 1) / (canvas.height || 1);
 		if (custom) custom(viewCamera, aspect);
-		else renderer.render(scene, viewCamera, aspect);
+		else (finish ?? renderer).render(scene, viewCamera, aspect);
 		raf = requestAnimationFrame(frame);
 	};
 	raf = requestAnimationFrame(frame);
@@ -119,6 +123,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		geometry,
 		keep: (release) => void handles.push({ release }),
 		onFrame: (fn) => void callbacks.push(fn),
+		onPose: (fn) => void poses.push(fn),
 		view: (n) => void (viewCamera = n ?? camera),
 		aspect: () => (canvas.width || 1) / (canvas.height || 1),
 		renderWith: (fn) => void (custom = fn),
@@ -126,6 +131,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 			cancelAnimationFrame(raf);
 			orbit.dispose();
 			mixer.dispose();
+			finish?.dispose();
 			for (const h of handles) h.release();
 			scene.dispose();
 			renderer.dispose();

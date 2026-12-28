@@ -263,7 +263,7 @@ function gbuffer(b: GraphicsBackend, w: number, h: number, aa: boolean): GBuffer
 	return g;
 }
 
-const LIT = ['pbr', 'lambert', 'phong', 'toon', 'physical'];
+const LIT = ['pbr', 'lambert', 'phong', 'toon', 'physical', 'skin'];
 
 /**
  * Enables deferred lighting: opaque and alpha-tested lit meshes are drawn into a G-buffer, and each pixel is then lit

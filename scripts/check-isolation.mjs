@@ -127,9 +127,9 @@ if (leaks(cube).length) errors.push(`core example bundle contains devtools code:
 ok.push(`core example bundle: ${(cubeBuild.upFrontBytes / 1024).toFixed(1)} KiB up front, devtools markers: none`);
 // Shading models other than PBR must tree-shake out of an app that never creates them.
 // 'slot:"iridescenceThickness"' is the physical model's texture slot table; '.clearcoatRoughness??' its uniform packing.
-const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + emissive', 'slot:"iridescenceThickness"', '.clearcoatRoughness??', 'albedo.rgb * mcColor', 'slot:"gradient"', 'slot:"matcap"'].filter((m) => cube.includes(m));
+const unusedModelMarkers = ['band = floor', 'pow(ndh, shininess)', 'ccSpec', 'albedo.rgb + emissive', 'slot:"iridescenceThickness"', '.clearcoatRoughness??', 'albedo.rgb * mcColor', 'slot:"gradient"', 'slot:"matcap"', 'smoothstep(-0.1, 0.35, sg)'].filter((m) => cube.includes(m));
 if (unusedModelMarkers.length) errors.push(`PBR-only example bundle contains unused shading models: ${unusedModelMarkers.join(', ')}`);
-else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, matcap, physical) tree-shaken out');
+else ok.push('PBR-only example bundle: unused shading models (unlit, lambert, phong, toon, matcap, physical, skin) tree-shaken out');
 // Variance shadow maps (shaders, moment atlases, blur passes) must tree-shake out of an app that never calls useVSMShadows().
 const vsmMarkers = ['VSMMomentPipeline', 'VSMBlurH', 'VSMMoments', 'v / (v + e * e)', 'exp(-f32(i * i) * 0.125)'].filter((m) => cube.includes(m));
 if (vsmMarkers.length) errors.push(`example bundle without useVSMShadows() contains VSM code: ${vsmMarkers.join(', ')}`);
@@ -382,7 +382,7 @@ else ok.push('PBR-only example bundle: animation and mesh deformation tree-shake
 	const JSON_CLIPS = ['a property track needs a name from nameProperty', 'needs importThreeAnimations() and the scene it imported'];
 	const BEZIER = ['numbers in each handle array'];
 	// Timing (shiftClip / scaleClip), morph sequences, and the old JSON format: each only in apps that use it.
-	const EXTRA = { timing: ['scaleTrack: factor'], sequences: ['createMorphSequenceClip: fps'], legacy: ['"scl"'] };
+	const EXTRA = { timing: ['scaleTrack: factor'], sequences: ['createMorphSequenceClip: fps'], legacy: ['"scl"'], embody: ['embody: the legs'] };
 	const has = (text, markers) => markers.filter((m) => text.includes(m));
 	const sceneOnly = app("export { importThreeScene } from './src/interop-three/index.ts';");
 	const withClips = app("export { importThreeScene, importThreeAnimations } from './src/interop-three/index.ts';");
@@ -390,12 +390,12 @@ else ok.push('PBR-only example bundle: animation and mesh deformation tree-shake
 	const withTools = app("export { AnimationMixer, subclip, createSkeletonHelper } from './src/animation/index.ts';");
 	const withJSON = app("export { AnimationMixer, clipToJSON, clipFromJSON } from './src/animation/index.ts';");
 	const withBezier = app("export { AnimationMixer, bezierInterpolant } from './src/animation/index.ts';");
-	const extraApps = { timing: app("export { AnimationMixer, scaleClip } from './src/animation/index.ts';"), sequences: app("export { AnimationMixer, createMorphSequenceClips } from './src/animation/index.ts';"), legacy: app("export { AnimationMixer, clipFromJSON, clipJSONFromLegacy } from './src/animation/index.ts';") };
+	const extraApps = { timing: app("export { AnimationMixer, scaleClip } from './src/animation/index.ts';"), sequences: app("export { AnimationMixer, createMorphSequenceClips } from './src/animation/index.ts';"), legacy: app("export { AnimationMixer, clipFromJSON, clipJSONFromLegacy } from './src/animation/index.ts';"), embody: app("export { AnimationMixer, embody } from './src/animation/index.ts';") };
 	const extraAll = Object.values(EXTRA).flat();
 	const strays = Object.entries(EXTRA).flatMap(([k, m]) => [...has(mixerOnly, m), ...has(withJSON, m), ...has(withTools, m), ...Object.entries(extraApps).filter(([o]) => o !== k).flatMap(([, text]) => has(text, m))]);
-	if (strays.length) errors.push(`apps carry shiftClip/scaleClip, morph sequence or old-JSON code they don't use: ${[...new Set(strays)].join(', ')}`);
-	else if (Object.entries(EXTRA).some(([k, m]) => has(extraApps[k], m).length !== m.length)) errors.push('control failed: scaleClip / createMorphSequenceClips / clipJSONFromLegacy apps should carry their code');
-	else ok.push(`shiftClip/scaleClip, createMorphSequenceClips and clipJSONFromLegacy: only in apps that use them (+${Object.values(extraApps).map((t) => ((t.length - mixerOnly.length) / 1024).toFixed(1)).join(' / +')} KiB minified, ${extraAll.length} markers)`);
+	if (strays.length) errors.push(`apps carry shiftClip/scaleClip, morph sequence, old-JSON or embody code they don't use: ${[...new Set(strays)].join(', ')}`);
+	else if (Object.entries(EXTRA).some(([k, m]) => has(extraApps[k], m).length !== m.length)) errors.push('control failed: scaleClip / createMorphSequenceClips / clipJSONFromLegacy / embody apps should carry their code');
+	else ok.push(`shiftClip/scaleClip, createMorphSequenceClips, clipJSONFromLegacy and embody: only in apps that use them (+${Object.values(extraApps).map((t) => ((t.length - mixerOnly.length) / 1024).toFixed(1)).join(' / +')} KiB minified, ${extraAll.length} markers)`);
 	if (has(sceneOnly, [...ANIM, ...IMPORT_ANIM]).length) errors.push(`importThreeScene-only app contains animation code: ${has(sceneOnly, [...ANIM, ...IMPORT_ANIM]).join(', ')}`);
 	else if (has(mixerOnly, [...TOOLS, ...JSON_CLIPS, ...BEZIER]).length) errors.push(`AnimationMixer-only app contains clip tools / skeleton helper / clip JSON / Bezier curves: ${has(mixerOnly, [...TOOLS, ...JSON_CLIPS, ...BEZIER]).join(', ')}`);
 	else if (has(withClips, JSON_CLIPS).length) errors.push(`importThreeAnimations app contains clip JSON: ${has(withClips, JSON_CLIPS).join(', ')}`);

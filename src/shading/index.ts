@@ -8,6 +8,7 @@ export { useShadowCulling } from './shadow-culling.ts';
 export { useLightCookies } from './light-cookies.ts';
 export { useCubeMaps } from './cube-maps.ts';
 export { useClusteredLighting } from './clustered-lights.ts';
+export { skinShading } from './skin.ts';
 import { instanceNormal } from './instance-normal.ts';
 import type { ExtraMapCode, ExtraMapHelpers, createExtraMaps } from './extra-maps.ts';
 import type { GPUTextureRef, GraphicsBackend, TextureDescriptor } from '../hal/index.ts';
@@ -15,7 +16,7 @@ import type { GPUTextureRef, GraphicsBackend, TextureDescriptor } from '../hal/i
 export type ShaderDataType = 'f32' | 'i32' | 'u32' | 'bool' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f';
 export type VectorDataType = 'vec2f' | 'vec3f' | 'vec4f';
 
-export type ShadingModel = 'unlit' | 'lambert' | 'phong' | 'toon' | 'matcap' | 'pbr' | 'physical' | 'custom';
+export type ShadingModel = 'unlit' | 'lambert' | 'phong' | 'toon' | 'matcap' | 'pbr' | 'physical' | 'skin' | 'custom';
 
 export type BuiltinInputName =
 	| 'uv'
@@ -276,8 +277,10 @@ export function textureSlotsOf(def: ShadingModelDef): readonly MaterialTextureSl
 
 /** The `MaterialData` field holding a slot's texture. */
 export function materialTextureKey(slot: MaterialTextureSlot): string {
-	return slot === 'mr' ? 'metallicRoughnessTexture' : `${slot}Texture`;
+	// Kept: looking a material's field up by a string made anew each time is several times slower.
+	return (_textureKeys[slot] ??= slot === 'mr' ? 'metallicRoughnessTexture' : `${slot}Texture`);
 }
+const _textureKeys: Partial<Record<MaterialTextureSlot, string>> = {};
 
 export interface MaterialTextureBinding {
 	readonly slot: MaterialTextureSlot;

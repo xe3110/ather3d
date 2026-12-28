@@ -24,6 +24,7 @@ export {
 	type SmoothEnding,
 } from './clip-tools.ts';
 export { clipFromJSON, clipJSONFromLegacy, clipToJSON, type AnimationClipJSON, type LegacyAnimationJSON, type LegacyAnimationKey, type AnimationTrackJSON, type ClipToJSONOptions, type SkippedJSONTrack } from './clip-json.ts';
+export { embody, type BodyTraits, type Embodiment, type EmbodyOptions } from './embody.ts';
 export { createSkeletonHelper, type SkeletonHelper, type SkeletonHelperOptions } from './skeleton-helper.ts';
 
 /**

@@ -11,6 +11,7 @@ import {
 	pbrMaterial,
 	phongMaterial,
 	physicalMaterial,
+	skinMaterial,
 	toonMaterial,
 	unlitMaterial,
 } from '../src/core/index.ts';
@@ -44,6 +45,7 @@ import {
 	createUnlitMaterial,
 	customParams,
 	physicalShading,
+	skinShading,
 	FRAME_LAYOUT,
 	MATERIAL_TEXTURE_SLOTS,
 	textureSlotsOf,
@@ -143,6 +145,8 @@ import {
 	retargetClip,
 	smoothTrack,
 	subclip,
+	embody,
+	type EmbodyOptions,
 	scalarProperty,
 	useMeshDeformation,
 	vectorProperty,
@@ -606,6 +610,42 @@ test('WebGPUBackend executes real command encoder passes and replays descriptors
 	assert.ok(log.filter((x) => x === 'beginRenderPass').length === 2, 'shadow + main WebGPU render passes encoded');
 	assert.ok(log.filter((x) => x === 'drawIndexed').length === 2, 'shadow + main drawIndexed issued');
 	assert.ok(log.filter((x) => x === 'submit').length === 2, 'command buffers submitted to GPUQueue');
+});
+
+test('Draws share setup: each material is set once a frame, and geometry only when it changes', async () => {
+	const calls = { material: 0, geometry: 0 };
+	const drawn: Array<[number, number]> = [];
+	class Counting extends HeadlessMockBackend {
+		override setMaterialUniforms(...a: Parameters<HeadlessMockBackend['setMaterialUniforms']>): void { calls.material++; super.setMaterialUniforms(...a); }
+		override bindGeometry(...a: Parameters<HeadlessMockBackend['bindGeometry']>): void { calls.geometry++; super.bindGeometry(...a); }
+		override drawIndexed(...a: Parameters<HeadlessMockBackend['drawIndexed']>): void { drawn.push([this.lastObjectModelMatrix![12]!, this.lastMaterialUniforms?.[0] ?? -1]); super.drawIndexed(...a); }
+	}
+	const renderer = new Renderer({ backend: new Counting() });
+	await renderer.init();
+	const scene = new SceneGraph();
+	const geo = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(0.1));
+	const reds = [0.25, 0.5, 0.75];
+	const mats = reds.map((r) => registerMaterial(scene, `R${r}`, { baseColor: [r, 0, 0, 1], metallic: 0, roughness: 0.5, castsShadow: false }));
+	for (let i = 0; i < 30; i++) scene.add(new SceneNode({ position: [i / 32, 0, 0], attachment: { kind: 'mesh', geometry: geo, material: mats[i % 3]!, castShadow: false, receiveShadow: false } }));
+	const cam = new SceneNode({ position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	assert.equal(renderer.render(scene, cam, 1).drawCalls, 30);
+	assert.deepEqual(calls, { material: 3, geometry: 1 });
+	assert.ok(drawn.every(([x, red]) => red === reds[Math.round(x * 32) % 3]), 'every mesh drew with its own material');
+
+	// A material edited between frames takes effect in the next.
+	(mats[0]!.value as { baseColor: number[] }).baseColor = [1, 0, 0, 1];
+	drawn.length = 0;
+	renderer.render(scene, cam, 1);
+	assert.ok(drawn.every(([x, red]) => red === [1, 0.5, 0.75][Math.round(x * 32) % 3]));
+
+	// Instanced meshes bind their own instances, and what draws next binds its geometry again.
+	calls.geometry = 0;
+	for (const m of [0, 1]) scene.add(new SceneNode({ attachment: { kind: 'mesh', geometry: geo, material: mats[m]!, instances: new Float32Array(32).fill(1), castShadow: false, receiveShadow: false } }));
+	renderer.render(scene, cam, 1);
+	assert.equal(calls.geometry, 5, 'first group, its instances, second group, its instances, third group');
+	scene.dispose();
+	renderer.dispose();
 });
 
 test('WebGPUBackend gives each draw its own uniforms despite queue.writeBuffer running before submit', async () => {
@@ -4402,6 +4442,101 @@ test('glTF: KHR_texture_transform and TEXCOORD_1 pack deduplicated UV matrices, 
 	// The 12 shared slots ship with every app; the physical model brings the 24 canonical slots it uses.
 	assert.equal(MATERIAL_TEXTURE_SLOTS.length, 12);
 	assert.deepEqual(textureSlotsOf(physicalShading).map((m) => m.index), Array.from({ length: 24 }, (_, i) => i));
+});
+
+/** Hips, spine and two legs (thigh, shin, foot, toe), a metre tall, whose walk `pose(t)` sets, at 1 m/s. */
+function walker(options: Omit<EmbodyOptions, 'legs' | 'joints'>, legged = true) {
+	const root = new SceneNode(), joint = (name: string, parent: SceneNode, y: number, x = 0, z = 0): SceneNode => {
+		const n = new SceneNode({ name, position: [x, y, z] });
+		parent.add(n);
+		return n;
+	};
+	const hips = joint('Hips', root, 0.93), spine = joint('Spine', hips, 0.1), head = joint('Head', spine, 0.4);
+	const legs = [0.1, -0.1].map((x) => {
+		const thigh = joint('Thigh', hips, 0, x), shin = joint('Shin', thigh, -0.45, 0, 0.01), foot = joint('Foot', shin, -0.45, 0, -0.01);
+		return [thigh, shin, foot, joint('Toe', foot, -0.03, 0, 0.12)] as const;
+	});
+	const body = embody(root, { ...options, ...(legged ? { legs: legs.map(([a, b, c]) => [a, b, c] as const) } : {}) });
+	const turn = (n: SceneNode, a: number): void => void n.setQuaternion(Math.sin(a / 2), 0, 0, Math.cos(a / 2));
+	const pose = (t: number): void => {
+		turn(spine, 0.05 * Math.sin(t * 6));
+		turn(head, 0.1);
+		legs.forEach(([thigh, shin, foot], i) => {
+			const s = t * 6 + i * Math.PI, a = -0.32 * Math.sin(s), k = 0.12 + 0.7 * Math.max(0, Math.cos(s));
+			turn(thigh, a - k / 2), turn(shin, k), turn(foot, -a - k / 2);
+		});
+	};
+	return { root, hips, spine, head, legs, body, pose };
+}
+const spots = (w: ReturnType<typeof walker>): number[] => (w.root.updateWorldMatrices(), [w.head, ...w.legs.map((l) => l[3])].flatMap((n) => [...n.worldMatrix.subarray(12, 15)]));
+
+test('embody: one seed always moves the same, two never do, and nothing repeats or drifts', () => {
+	const play = (seed: number, more = {}): number[][] => {
+		const w = walker({ seed, ...more }), out: number[][] = [];
+		for (let i = 1; i <= 600; i++) (w.pose(i / 60), w.body.update(1 / 60), out.push(spots(w)));
+		return out;
+	};
+	const apart = (a: number[][], b: number[][]): number => Math.max(...a.map((p, i) => Math.max(...p.map((v, k) => Math.abs(v - b[i]![k]!)))));
+	const a = play(7);
+	assert.equal(apart(a, play(7)), 0);
+	const crowd = [1, 2, 3, 2 ** 31, -5].map((s) => play(s));
+	for (const [i, x] of crowd.entries()) for (const y of crowd.slice(i + 1)) assert.ok(apart(x, y) > 0.005, 'two bodies move alike');
+	assert.ok(apart(play(7, { age: 0 }), play(7, { age: 1 })) > 0.005, 'age shows');
+	// The pose set here is the same every pi / 3 s; the body's is not.
+	const cycle = Math.round((Math.PI / 3) * 60);
+	assert.ok(apart(a.slice(0, -cycle), a.slice(cycle)) > 0.01);
+	assert.ok(a.every((p) => p.every((v) => Number.isFinite(v)) && p[1]! > 1.3 && p[1]! < 1.5), 'it stays upright');
+});
+
+test('embody: planted feet stay where they land, and the pose is not built up when nothing sets it', () => {
+	const slide = (legged: boolean): number => {
+		const w = walker({ seed: 3 }, legged);
+		let was: number[] | undefined, sum = 0, n = 0;
+		for (let i = 1; i <= 600; i++) {
+			w.pose(i / 60);
+			// A little slower than its steps would carry it: without help, the feet slide.
+			w.root.setPosition(0, 0, (i / 60) * 1.4);
+			w.body.update(1 / 60);
+			const now = spots(w);
+			if (was) for (const k of [3, 6]) {
+				const v = Math.hypot(now[k]! - was[k]!, now[k + 2]! - was[k + 2]!) * 60;
+				if (now[k + 1]! < 0.03 && was[k + 1]! < 0.03 && v < 1.2) (sum += v), n++;
+			}
+			was = now;
+		}
+		assert.ok(n > 100, `feet on the ground: ${n}`);
+		return sum / n;
+	};
+	const [held, loose] = [slide(true), slide(false)];
+	assert.ok(held < loose * 0.4, `held ${held}, loose ${loose}`);
+
+	const still = walker({ seed: 9 });
+	still.pose(0);
+	for (let i = 0; i < 3600; i++) still.body.update(1 / 60);
+	const at = spots(still);
+	assert.ok(Math.abs(at[0]!) < 0.12 && Math.abs(at[2]!) < 0.2 && at[1]! > 1.3, `after a minute: ${at.slice(0, 3)}`);
+	const before = [...still.head.quaternion];
+	still.body.update(0);
+	assert.deepEqual([...still.head.quaternion], before, 'no time, no change');
+	assert.ok(still.body.tempo > 0.75 && still.body.tempo < 1.25);
+	assert.throws(() => embody(still.root, { joints: [still.head], legs: [[still.legs[0]![0], still.legs[0]![1], still.legs[0]![2]]] }), /legs must be among the joints/);
+});
+
+test('Skin material: PBR with scattered direct light, in both languages, masked by its roughness texture', () => {
+	const material = skinMaterial({ roughness: 0.4, scatterColor: [0.5, 0.2, 0.1] }), u = new Float32Array(MATERIAL_UNIFORM_FLOATS);
+	assert.equal(material.shading, 'skin');
+	skinShading.pack!(material, u);
+	assert.deepEqual([...u.subarray(16, 19)].map((v) => +v.toFixed(3)), [0.5, 0.2, 0.1]);
+	skinShading.pack!(skinMaterial(), u);
+	assert.deepEqual([...u.subarray(16, 19)].map((v) => +v.toFixed(3)), [0.28, 0.1, 0.06]);
+	const graph = { ...createStandardPBRMaterial(), shadingModel: 'skin' as const };
+	for (const code of [compileToWGSL(graph), compileToGLSL300(graph).fragment]) {
+		assert.match(code, /pow\(st, 1\.0 \+ sw\) \* sh \+ spec \* radiance \* ndl;/);
+		assert.ok(!/mrSample|spec\) \* radiance \* ndl/.test(code));
+	}
+	const masked = { ...createStandardPBRMaterial({ hasMetallicRoughnessTexture: true }), shadingModel: 'skin' as const };
+	for (const code of [compileToWGSL(masked), compileToGLSL300(masked).fragment]) assert.match(code, /u_sheenColor \* mrSample\.r/);
+	assert.ok(!/\bsw\b/.test(compileToWGSL(createStandardPBRMaterial())));
 });
 
 test('glTF: KHR_meshopt_compression decodes v1 (0xa1) vertices, INDICES (0xd1), and the 8-bit / 16-bit COLOR YCoCg filter', async () => {

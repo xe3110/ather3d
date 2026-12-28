@@ -1,9 +1,9 @@
-// Makes the demo site's plants and rocks (assets/nature/plants.glb) from Poly Haven models (CC0, https://polyhaven.com),
-// and copies its animals (assets/nature/<animal>.glb) from Fur Loop (CC0, https://github.com/offbyone1/fur-loop).
+// Makes the demo site's plants and rocks (assets/nature/plants.glb) from Poly Haven models (CC0, https://polyhaven.com).
+// Its animals are made by bake-animals.mjs.
 // The results are committed; run this only to change them:
-//   node scripts/bake-nature.mjs <folder with plants/<model>/ (1k glTF, and alpha.png) and animals/*.glb>
+//   node scripts/bake-nature.mjs <folder with plants/<model>/ (1k glTF, and alpha.png)>
 // Needs ffmpeg and cwebp. Each plant bends to +X with its morph target "bend", so that wind can move it.
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { glb, webp } from './bake-glb.mjs';
@@ -77,4 +77,3 @@ for (const { model, size, up, tint, take } of PLANTS) {
 	}
 }
 write(path.join(out, 'plants.glb'));
-for (const a of ['red-deer', 'draft-horse', 'farm-dog', 'crow']) copyFileSync(path.join(src, 'animals', `${a}.glb`), path.join(out, `${a}.glb`));

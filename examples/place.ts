@@ -8,11 +8,12 @@ import type { Stage } from './stage.ts';
 export type PlaceName = keyof typeof PLACES;
 type Vec3 = [number, number, number];
 
+/** `away`: how far a camera may back off from where the photo was taken before its ground looks smeared. */
 const PLACES = {
 	/** Canary Wharf, London, on an overcast morning. */
-	plaza: { height: 1.55, reach: 6.2, turn: 0, softness: 1 },
+	plaza: { height: 1.55, reach: 6.2, turn: 0, softness: 1, away: 5.6 },
 	/** A meadow with trees around it, in the sun. */
-	meadow: { height: 1.7, reach: 26, turn: 0, softness: 0 },
+	meadow: { height: 1.7, reach: 26, turn: 0, softness: 0, away: 9.5 },
 } as const;
 
 const assets = new URL(document.documentElement.dataset['routes'] === 'path' ? './assets/' : '../assets/', import.meta.url).href;
@@ -55,7 +56,7 @@ function surfaces(height: number, reach: number, turn: number): { ground: Geomet
 
 /** Puts the place around the origin of a stage's scene, and lights the scene with it. */
 export async function addPlace(stage: Pick<Stage, 'material' | 'geometry' | 'keep'> & { scene: SceneGraph; renderer: Renderer }, name: PlaceName): Promise<{ maxRadius: number }> {
-	const { scene, renderer } = stage, { height, reach, turn, softness } = PLACES[name];
+	const { scene, renderer } = stage, { height, reach, turn, softness, away } = PLACES[name];
 	useToneMapping();
 	const [image, light, info] = await Promise.all([
 		asset(`places/${name}.webp`).then((b) => photo(b, Math.min(renderer.backend.maxTextureSize ?? 4096, 8192))),
@@ -63,7 +64,7 @@ export async function addPlace(stage: Pick<Stage, 'material' | 'geometry' | 'kee
 		asset(`places/${name}.json`).then((b) => JSON.parse(new TextDecoder().decode(b)) as { sun: Vec3; light: Vec3; ground: Vec3 }),
 		useExtraMaps(),
 	]);
-	const picture = uploadTexture(scene, renderer, `${name} photo`, image), environment = prefilterEnvironment(scene, renderer, `${name} light`, light, { size: 64 });
+	const picture = uploadTexture(scene, renderer, `${name} photo`, image), environment = prefilterEnvironment(scene, renderer, `${name} light`, light, { size: 128 });
 	stage.keep(() => (picture.release(), environment.release()));
 	scene.environment = environment;
 	scene.environmentRotation = turn;
@@ -76,8 +77,8 @@ export async function addPlace(stage: Pick<Stage, 'material' | 'geometry' | 'kee
 		new SceneNode({
 			name: 'Sun',
 			position: [(x * c + z * s) * 20, y * 20, (z * c - x * s) * 20],
-			attachment: { kind: 'directional-light', color: info.light.map((v) => v / most) as Vec3, intensity: most, castShadow: true, shadow: { extent: softness ? 3.6 : 7, normalBias: 1.5, intensity: 1, far: 50 } },
+			attachment: { kind: 'directional-light', color: info.light.map((v) => v / most) as Vec3, intensity: most, castShadow: true, shadow: { extent: softness ? 3.6 : 7, bias: 0.0004, normalBias: 1.5, intensity: 1, far: 50 } },
 		}),
 	);
-	return { maxRadius: reach * 0.9 };
+	return { maxRadius: away };
 }

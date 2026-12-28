@@ -16,6 +16,7 @@ const LTC_N = 32;
  */
 const MODELS: Readonly<Record<string, { diff: string; rough?: string; spec?: readonly [string, string]; fresnel?: boolean }>> = {
 	pbr: { diff: 'albedo.rgb * (1.0 - metallic)', rough: 'roughness', spec: ['F0', 'F0'], fresnel: true },
+	skin: { diff: 'albedo.rgb * (1.0 - metallic)', rough: 'roughness', spec: ['F0', 'F0'], fresnel: true },
 	physical: { diff: 'albedo.rgb * (1.0 - metallic) * (1.0 - transWeight)', rough: 'roughness', spec: ['F0', 'F0'], fresnel: true },
 	// Blinn-Phong's lobe as GGX of the same width (alpha² = 2 / (shininess + 2)).
 	phong: { diff: 'albedo.rgb', rough: 'sqrt(clamp(2.0 / (shininess + 2.0), 0.0, 1.0))', spec: ['mat.u_specularColor * specMask', 'u_specularColor * specMask'] },

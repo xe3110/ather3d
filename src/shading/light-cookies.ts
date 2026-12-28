@@ -6,7 +6,7 @@ import type { TextureData } from '../core/index.ts';
 import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, TextureDescriptor } from '../hal/index.ts';
 import { effects, FRAME_LAYOUT, type RenderEffect } from './index.ts';
 
-const LIT = ['pbr', 'physical', 'phong', 'lambert', 'toon'];
+const LIT = ['pbr', 'physical', 'skin', 'phong', 'lambert', 'toon'];
 /** Most bytes the array takes: past it, its layers are halved. */
 const MAX_BYTES = 2 ** 28;
 
