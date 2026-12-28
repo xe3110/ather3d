@@ -2,7 +2,7 @@
 
 # ather3d
 
-A strictly typed 3D engine for the web, written in TypeScript and built for WebGPU first, with WebGL 2. It has **zero runtime dependencies**, and **you ship only what you use**: a shadowed PBR cube bundles to 26.1 KB gzipped, and every other feature is tree-shaken out until your app uses it.
+A strictly typed 3D engine for the web, written in TypeScript and built for WebGPU first, with WebGL 2. It has **zero runtime dependencies**, and **you ship only what you use**: a shadowed PBR cube bundles to 28.8 KB gzipped, and every other feature is tree-shaken out until your app uses it.
 
 **[Live demo](https://xe3110.github.io/ather3d/)** · [All features in detail](FEATURES.md) · [Compared with Three.js](PEER_COMPARISON.md)
 
@@ -16,11 +16,11 @@ npm install ather3d
 
 - **[Backends](FEATURES.md#rendering-in-a-browser):** WebGPU, WebGL 2, and a headless backend that runs the same renderer in Node. You pick one; there are no silent fallbacks. Both GPU backends recover from a lost device or context.
 - **[Materials](FEATURES.md#materials):** Unlit, Lambert, Phong, Toon, Matcap, PBR and Physical (clearcoat, sheen, transmission, iridescence and more), plus [typed shader graphs](FEATURES.md#shader-graphs). All of them compile to both WGSL and GLSL.
-- **[Lights and shadows](FEATURES.md#lights-and-shadows):** directional, point, spot, ambient and hemisphere lights, light and reflection probes, and image-based lighting with `.hdr` and OpenEXR decoders. Shadows are PCF, soft PCF or VSM.
+- **[Lights and shadows](FEATURES.md#lights-and-shadows):** directional, point, spot, rect area, ambient and hemisphere lights, light and reflection probes, and image-based lighting with `.hdr` and OpenEXR decoders. Shadows are PCF, soft PCF or VSM, with cascades for large scenes, plus soft area shadows from rect lights. Spot, directional and point lights project cookies, and opt-in clustered and deferred lighting keep scenes with hundreds of lights fast.
 - **[Animation](FEATURES.md#animation):** skinning, morph targets, keyframe clips with blending, and clip tools.
 - **[glTF 2.0](FEATURES.md#loading-gltf):** `.glb` and `.gltf`, with lights, material extensions and compressed meshes.
 - **[Lines, points and sprites](FEATURES.md#lines-points-and-sprites):** wide and dashed lines, and instanced point clouds, with shadows and picking.
-- **[Rendering](FEATURES.md#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr):** fog, clipping planes with capped cuts, eight tone-mapping curves, render targets, post-processing (bloom, FXAA, vignette, color grading) and WebXR.
+- **[Rendering](FEATURES.md#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr):** fog, clipping planes with capped cuts, eight tone-mapping curves, render targets, post-processing (ambient occlusion, screen-space reflections, depth of field, motion blur, bloom, outlines, temporal antialiasing, SMAA, FXAA, color grading) and WebXR.
 - **[Raycasting](FEATURES.md#raycasting):** a built-in BVH, at about 0.9 µs per ray on a 100k-triangle mesh.
 - **[Instancing](FEATURES.md#instancing):** one draw call for many copies of a mesh.
 - **Resources and scene updates:** reference-counted GPU resources that work with `using`, so nothing leaks, and scene updates that cost only what changed.

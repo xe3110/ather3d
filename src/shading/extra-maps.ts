@@ -103,18 +103,20 @@ export function createExtraMaps(h: ExtraMapHelpers): ExtraMapCode {
 			const k = (n: string) => (wgsl ? 'mat.' : '') + `u_displacement${n}`;
 			const h = wgsl
 				? `textureSampleLevel(${t}Tex, ${t}Sampler, ${slotUV(tex, 'displacement', 'wgsl')}, 0.0)`
-				: `textureLod(u_${t}Tex, ${slotUV(tex, 'displacement', 'glsl').replace('v_uv', 'a_uv')}, 0.0)`;
+				: `textureLod(u_${t}Tex, ${slotUV(tex, 'displacement', 'glsl').replace('v_', 'a_')}, 0.0)`;
 			const decl = wgsl
 				? ''
-				: `\nuniform sampler2D u_${t}Tex;\nuniform float u_displacementScale;\nuniform float u_displacementBias;${d.uvTransform !== undefined ? `\nuniform vec4 u_uvTransforms[${uvCount * 2}];\n${UV_XFORM_GLSL}` : ''}`;
+				: `\nuniform sampler${d.cube ? 'Cube' : '2D'} u_${t}Tex;\nuniform float u_displacementScale;\nuniform float u_displacementBias;${d.uvTransform !== undefined ? `\nuniform vec4 u_uvTransforms[${uvCount * 2}];\n${UV_XFORM_GLSL}` : ''}`;
 			return [decl, `${wgsl ? 'in.pos + normalize(in.normal)' : 'a_pos + normalize(a_normal)'} * (${h}.r * ${k('Scale')} + ${k('Bias')})`];
 		},
 		bump(tex, wgsl) {
 			if (!tex.bySlot.has('bump')) return '';
 			const t = wgsl ? 'wgsl' : 'glsl';
 			const [v2, f, d, m, p] = wgsl ? ['let', 'let', 'dpdx', 'mat.', 'in.'] : ['vec2', 'float', 'dFdx', '', 'v_'];
+			// Along a cube texture's direction, heights are read at the direction of the next pixel.
+			const uv = !wgsl && tex.bySlot.get('bump')!.cube ? 'vec3' : v2;
 			const at = (uv: string) => `${sampleSlotAt(tex, 'bump', uv, t)}.r`;
-			return `${v2} bumpUV = ${slotUV(tex, 'bump', t)};\n  ${v2} bDx = ${d}(bumpUV);\n  ${v2} bDy = ${d.replace('x', 'y')}(bumpUV);\n  ${f} bH0 = ${at('bumpUV')};\n  ${v2} bD = (${wgsl ? 'vec2f' : 'vec2'}(${at('bumpUV + bDx')}, ${at('bumpUV + bDy')}) - ${wgsl ? 'vec2f' : 'vec2'}(bH0)) * ${m}u_bumpScale * fd;\n  N = perturbBump(N, ${p}worldPos, bD);`;
+			return `${uv} bumpUV = ${slotUV(tex, 'bump', t)};\n  ${uv} bDx = ${d}(bumpUV);\n  ${uv} bDy = ${d.replace('x', 'y')}(bumpUV);\n  ${f} bH0 = ${at('bumpUV')};\n  ${v2} bD = (${wgsl ? 'vec2f' : 'vec2'}(${at('bumpUV + bDx')}, ${at('bumpUV + bDy')}) - ${wgsl ? 'vec2f' : 'vec2'}(bH0)) * ${m}u_bumpScale * fd;\n  N = perturbBump(N, ${p}worldPos, bD);`;
 		},
 		helpers(tex, wgsl, mr) {
 			const env = tex.bySlot.get('envMap');

@@ -6,6 +6,7 @@ import {
 	type ResourceHandle,
 	type TextureData,
 	type TextureTransform,
+	type UVSet,
 } from '../core/index.ts';
 import type { MaterialTextureSlot } from '../shading/index.ts';
 
@@ -88,22 +89,39 @@ export type GLTFTextureResolver = (
 	space: GLTFTextureColorSpace,
 ) => ResourceHandle<TextureData> | undefined;
 
-/** Extracts a `TextureTransform` from a glTF `textureInfo` (returning `undefined` when it uses untouched `TEXCOORD_0`). */
+/**
+ * The `TEXCOORD_n` a material reads as its UV sets: 0 to 3 as themselves, but where it reads a set past 3, that one takes
+ * the place of one it doesn't read. Any that are left are its sets 4 to 16; past those (`warn`), they read the first.
+ */
+export function uvSetsOf(material: unknown, warn: (sets: readonly number[]) => void): readonly number[] {
+	const read = new Set<number>();
+	const visit = (o: unknown): void => {
+		if (!o || typeof o !== 'object') return;
+		const info = o as GLTFTextureInfo;
+		if (typeof info.index === 'number') read.add(info.extensions?.KHR_texture_transform?.texCoord ?? info.texCoord ?? 0);
+		else Object.values(o).forEach(visit);
+	};
+	visit(material);
+	const sets = [0, 1, 2, 3];
+	const left = [...read].filter((n) => {
+		if (n < 4) return false;
+		const free = sets.findLastIndex((s) => !read.has(s));
+		if (free >= 0) sets[free] = n;
+		else if (sets.length < 17) sets.push(n);
+		return !sets.includes(n);
+	});
+	if (left.length) warn(left);
+	return sets;
+}
+
+/** Extracts a `TextureTransform` from a glTF `textureInfo` (returning `undefined` when it uses the untouched first of the material's `sets`). */
 export function extractTextureTransform(
 	info: GLTFTextureInfo | undefined,
-	matName: string,
-	slot: string,
-	warn: (message: string) => void,
+	sets: readonly number[],
 ): TextureTransform | undefined {
 	if (!info) return undefined;
 	const xf = info.extensions?.KHR_texture_transform;
-	const rawCoord = xf?.texCoord ?? info.texCoord ?? 0;
-	let texCoord: 0 | 1 | 2 | 3 = 0;
-	if (rawCoord === 1 || rawCoord === 2 || rawCoord === 3) {
-		texCoord = rawCoord;
-	} else if (rawCoord !== 0) {
-		warn(`material "${matName}": ${slot} requests TEXCOORD_${rawCoord}, which is not supported; using TEXCOORD_0`);
-	}
+	const texCoord = Math.max(0, sets.indexOf(xf?.texCoord ?? info.texCoord ?? 0)) as UVSet;
 	const offset = xf?.offset;
 	const rotation = xf?.rotation;
 	const scale = xf?.scale;

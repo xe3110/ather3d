@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ather3d — Device test</title>
+  <meta name="description" content="Runs ather3d's GPU checks in this browser: compiles every shader and compares the pixels of over 100 test scenes on WebGPU and WebGL 2." />
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #0f141c; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
+    main { max-width: 760px; margin: 0 auto; padding: 20px 16px 48px; }
+    header { display: flex; align-items: center; gap: 12px; }
+    header img { width: 36px; height: 36px; }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin: 28px 0 8px; font-size: 16px; }
+    a { color: #9cc2ff; }
+    p { margin: 10px 0; color: #c4ceda; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+    .actions a, button { font: inherit; color: #e6edf3; background: #1d2633; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 9px 14px; cursor: pointer; text-decoration: none; }
+    .actions a:hover, button:hover { border-color: #9cc2ff; }
+    .actions .main { background: #2f6fd6; border-color: #2f6fd6; }
+    #verdict { margin: 16px 0; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14); background: #151b24; }
+    #verdict strong { display: block; font-size: 17px; }
+    #verdict.pass { border-color: #3fb56b; }
+    #verdict.fail { border-color: #e06c6c; }
+    .note { border-left: 3px solid #ffd28a; padding: 2px 0 2px 12px; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
+    dt { color: #8b98a8; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    details { border-top: 1px solid rgba(255,255,255,0.1); padding: 8px 0; }
+    summary { cursor: pointer; }
+    ul { list-style: none; margin: 6px 0; padding: 0; font-size: 14px; }
+    li { padding: 5px 0 5px 24px; position: relative; overflow-wrap: anywhere; }
+    li::before { content: '✓'; position: absolute; left: 4px; color: #3fb56b; }
+    li.bad::before { content: '✕'; color: #e06c6c; }
+    li code { display: block; color: #ffd28a; font-size: 12px; max-height: 9em; overflow: auto; }
+    textarea { width: 100%; height: 160px; box-sizing: border-box; background: #151b24; color: #e6edf3; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; font: 12px/1.4 ui-monospace, monospace; }
+    [hidden] { display: none !important; }
+    /* The scenes being checked. */
+    canvas { position: fixed; right: 12px; bottom: 12px; width: 96px; height: 96px; border-radius: 8px; opacity: 0.85; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="../assets/logo.svg" alt="" />
+      <h1>ather3d device test</h1>
+    </header>
+    <p>Checks that ather3d draws correctly on this device: it compiles every shader, draws over 100 small scenes and compares their pixels with what they should be. It takes seconds on a fast computer and can take minutes on a phone. Nothing is sent anywhere.</p>
+    <p><a id="demos" href="./browser-demo.html">Back to the demos</a></p>
+    <div class="actions" id="actions"></div>
+    <div id="notes"></div>
+    <div id="verdict" role="status" hidden></div>
+    <div class="actions" id="share" hidden>
+      <button type="button" id="copy">Copy report</button>
+      <a id="issue" target="_blank" rel="noopener">Report on GitHub</a>
+    </div>
+    <textarea id="report" readonly hidden aria-label="Report"></textarea>
+    <section id="failures" hidden><h2>Failed checks</h2><ul></ul></section>
+    <section id="groups"></section>
+    <h2>This device</h2>
+    <dl id="device"></dl>
+  </main>
+  <script type="module" src="../dist/device-test.js"></script>
+</body>
+</html>

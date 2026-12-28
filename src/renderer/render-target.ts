@@ -2,6 +2,7 @@
 // that post-processing reads. Tree-shaken out of apps that never create one.
 import type { ResourceHandle, SceneGraph, SceneNode, TextureData, TextureFilter, TextureWrap } from '../core/index.ts';
 import type { GPUTextureRef } from '../hal/index.ts';
+import type { Mat4 } from '../math/index.ts';
 import { registerHdrOutput } from '../shading/index.ts';
 import { adoptTexture, readoptTexture, type FrameStats, type Renderer } from './index.ts';
 
@@ -42,12 +43,13 @@ export interface RenderTarget extends Disposable {
 }
 
 // The output line without gamma (tone-mapped, for sRGB targets) or without tone mapping either (linear HDR).
-const hdrOutput = (body: string, _wgsl: boolean, toneMapped: boolean): string =>
+/** @internal */
+export const linearOutput = (body: string, _wgsl: boolean, toneMapped: boolean): string =>
 	body.replace(/srgbOut\(acesToneMap\(hdr\)\)/g, toneMapped ? 'acesToneMap(hdr)' : 'hdr');
 
 /** Creates an offscreen `RenderTarget`, released with `dispose()`. Draw into it with `renderToTarget()`. */
 export function createRenderTarget(scene: SceneGraph, renderer: Renderer, options: RenderTargetOptions): RenderTarget {
-	registerHdrOutput(hdrOutput);
+	registerHdrOutput(linearOutput);
 	const backend = renderer.backend;
 	const label = options.label ?? 'RenderTarget';
 	const format = options.format === 'rgba16float' && backend.floatRenderTargets !== false ? 'rgba16float' : 'rgba8unorm';
@@ -56,7 +58,7 @@ export function createRenderTarget(scene: SceneGraph, renderer: Renderer, option
 	let width = Math.max(1, Math.floor(options.width));
 	let height = Math.max(1, Math.floor(options.height));
 	const color = (): GPUTextureRef => backend.createTexture({ label: `${label}:color`, width, height, format: gpuFormat, usage: 'render-target', ...sampling });
-	const depth = (): GPUTextureRef | null => (options.depth !== false ? backend.createTexture({ label: `${label}:depth`, width, height, format: 'depth32float', usage: 'shadow-map' }) : null);
+	const depth = (): GPUTextureRef | null => (options.depth !== false ? backend.createTexture({ label: `${label}:depth`, width, height, format: 'depth32float', usage: 'render-target', magFilter: 'nearest', minFilter: 'nearest' }) : null);
 	let gpuTexture = color();
 	let depthTexture = depth();
 	// One TextureData for the target's life: resizing updates its size and points it at the new texture.
@@ -111,7 +113,11 @@ export function renderToTarget(
 	cameraNode: SceneNode,
 	target: RenderTarget,
 	aspect = target.width / target.height,
-	options?: { readonly flipY?: boolean },
+	options?: {
+		readonly flipY?: boolean;
+		/** Changes the camera's projection before it is used. */
+		readonly adjust?: (projection: Mat4) => void;
+	},
 ): FrameStats {
 	const cam = cameraNode.attachment;
 	if (cam?.kind !== 'camera') throw new Error('ather3d: cameraNode must have a camera attachment');
@@ -120,7 +126,10 @@ export function renderToTarget(
 	renderer._target = {
 		pass: { label: 'RenderTargetPass', colorTexture: target.gpuTexture, depthTexture: target.depthTexture },
 		flip,
-		flipProjY: flip,
+		adjust(P) {
+			options?.adjust?.(P);
+			if (flip) for (const i of [5, 9, 13]) P[i] = -P[i]!;
+		},
 		format: target.format === 'rgba16float' ? 'rgba16float' : 'rgba8unorm-srgb',
 		keepBg: true,
 	};

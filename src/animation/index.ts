@@ -1307,7 +1307,7 @@ export function deformGeometry(
 		}
 	}
 
-	// 2. Linear Blend Skinning (4 or 8 joints per vertex)
+	// 2. Linear Blend Skinning (any number of joints per vertex)
 	if (skin && skin.joints.length > 0 && geometry.joints && geometry.weights) {
 		const jmLen = skin.joints.length * 16;
 		const jm = jointMatricesScratch && jointMatricesScratch.length >= jmLen ? jointMatricesScratch : new Float32Array(jmLen);

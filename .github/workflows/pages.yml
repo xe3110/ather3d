@@ -7,6 +7,7 @@ on:
       - 'src/**'
       - 'examples/**'
       - 'assets/**'
+      - 'tests/gpu/**'
       - 'scripts/build-site.mjs'
       - 'package.json'
       - 'package-lock.json'

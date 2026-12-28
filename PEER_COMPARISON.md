@@ -6,8 +6,8 @@ This file collects how ather3d compares with other engines, mostly Three.js r188
 
 | | Three.js r188 | ather3d |
 | --- | ---: | ---: |
-| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **78.5 KB** |
-| Same bundle, gzip level 9 | 125.6 KB | **26.1 KB** |
+| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **85.7 KB** |
+| Same bundle, gzip level 9 | 125.6 KB | **28.9 KB** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. `three-mesh-bvh`; both SAH BVHs)* | ~1.1 µs | **~0.9 µs** |
 | BVH build for a 100k-triangle mesh *(vs. `three-mesh-bvh`)* | ~57 ms | **~43 ms** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. the core `Raycaster`, which has no BVH)* | ~4.5 ms | **~0.9 µs** |
@@ -53,10 +53,19 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
   | `ortho: { left, right, top, bottom, zoom }` | `OrthographicCamera` |
 
 - As in Three.js, shadows and raw custom shaders ignore vertex colors (as its depth materials do), and refraction-mapped environments are sampled sharp and ignore `envMapIntensity`.
+- Refraction works as Three.js's transmission pass does (the scene behind, blurred by roughness, looked up where the refracted ray leaves the volume), but glass shows through glass, up to four deep by default, where Three.js leaves other transmissive meshes out. It is code an app loads only when it has glass. `useRefraction()` turns it on for materials you make yourself.
+- `createAnimatedAVIF()` plays animated AVIF files, with transparency and any frame on demand. Three.js's texture loader uploads a single picture.
+- `createLiveTexture()` is Three.js's `VideoTexture` and `CanvasTexture`; `importThreeScene()` keeps a `VideoTexture` playing.
+- Skins take any number of joints per vertex; Three.js reads 4.
 - glTF `POINTS` draw as one-pixel points, as Three.js's loader draws them.
 
 ## Environments and image files
 
+- Draco meshes and KTX2 / Basis textures load with no setup: ather3d has its own decoders, 6.7 KB and 10.5 KB gzipped, fetched when a file needs them. Three.js's `DRACOLoader` and `KTX2Loader` need WebAssembly decoder files served by the app. The differences:
+  - On 15 of Three.js's sample files (1.75 million triangles) the Draco decoder's meshes are identical to Google's, and it takes 1 to 3 times as long. The Basis transcoder's RGBA output is identical to Binomial's; its BC7 from ETC1S is within about 2 dB.
+  - `createDracoDecoder()` and `createBasisTranscoder()` decode in a pool of Web Workers, as Three.js's loaders do. With `path` they use the same WebAssembly files and folder as `DRACOLoader.setDecoderPath()` and `KTX2Loader.setTranscoderPath()`.
+  - A page that refuses `blob:` workers decodes on the page instead of failing.
+- glTF files and Three.js scenes load in Node with their PNG, JPEG, WebP and AVIF textures. Three.js's loaders need a browser's image decoder.
 - After a device loss, a GPU-prefiltered environment cube is filtered again by itself, and a CPU-made one is restored like any texture. Three.js rebuilds neither.
 - `decodeEXR()` covers what Three.js reads with its `EXRLoader` add-on, and more:
   - DWA files of version 1 and DWA channels stored with zlib: Three.js refuses them. Several RLE channels in one file: Three.js misreads them.
@@ -69,7 +78,28 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
 - Light probes light diffuse surfaces as Three.js's `LightProbe` does. Their 9 coefficients are in the order and scale of Three.js's `SphericalHarmonics3`, so a Three.js probe's coefficients work as they are, and `lightProbeFromEnvironment()` works as `LightProbeGenerator` does. A probe without a `radius` lights the whole scene, as in Three.js.
 - Local light probes (with a `radius`) have no Three.js counterpart. Unlike Three.js, the probes' sum is clamped at zero, so the ringing of 9 terms never subtracts light.
 - Reflection probes have no Three.js counterpart: it has only `CubeCamera`, whose cube you wire up by hand, without blending or box projection.
-- As in Three.js, alpha-blended materials cast the mesh's full shape, and casters draw their back faces into the shadow map.
+- Rect area lights match Three.js's `RectAreaLight`: the same luminance `intensity`, the same one-sided rectangle on the node's X and Y axes shining toward -Z, and the same LTC method for highlights. The differences:
+  - Three.js lights only `MeshStandardMaterial` and `MeshPhysicalMaterial` with them. ather3d also gives Lambert and Toon materials their diffuse light, and Phong materials their highlight.
+  - Three.js needs `RectAreaLightUniformsLib.init()` and ships its 64 × 64 tables in that import. ather3d fits its own 32 × 32 table (`scripts/fit-ltc.mjs`; 64 × 64 changes the light by under 2%), stores it compactly, and loads it on demand (6.9 KB gzipped).
+  - Three.js's cast no shadows. ather3d's cast soft ones with `castShadow`, after one `useRectAreaLightShadows()` call (2.8 KB, loaded on demand): contact-hardening, shaped like the rectangle, and checked against the exact share of light that gets past a blocker.
+  - Three.js's always reach everywhere. ather3d's can have a `range`, or get one from `useLightCutoff()`, and clustered lighting then shades only the pixels near them.
+- Spot light cookies match Three.js's `SpotLight.map`: the same projection (the square around the cone, from the light, with up +Y), the same tint of the light's color, on the same materials, with or without shadows. The differences:
+  - The code is opt-in (`useLightCookies()`, 3.0 KB); Three.js always ships it.
+  - In Three.js only spot lights have a `map`. In ather3d directional lights (repeated over the scene) and point lights (all around) have one too.
+  - Three.js widens or narrows the projection with `shadow.focus`; ather3d always uses the cone's own angle (Three.js's default, `focus: 1`).
+  - Three.js gives each cookie its own texture unit, so with shadows, maps and many lights a shader can run out of units; ather3d puts every cookie in one texture array, so any number take one unit.
+- Light count: neither has a fixed cap. Three.js grows every shader with each light it adds and recompiles them, and each shadow is its own texture, so the GPU's texture units stop it at about 10–16 shadowed lights. ather3d reads the lights and shadow tiles from one table texture and its shadows share one atlas, so it shades and shadows any number of lights with the same shaders, recompiling nothing as lights come and go. Its optional `maxLights` and `maxShadowTiles` budgets are per renderer. Both have opt-in clustered lighting, where each pixel shades only the lights whose range reaches it: `useClusteredLighting()` in ather3d (2.4 KB, and 2.1 KB of WebGPU compute code on demand), on both backends, and the `ClusteredLighting` add-on for Three.js's `WebGPURenderer` (its `WebGLRenderer` has none). Three.js's takes up to 1024 lights and 64 a cell unless told otherwise, and leaves shadow-casting lights out of the clusters; ather3d's has no cap on either, and clusters shadowed, cookie and rect area lights too.
+- Deferred lighting: one call in ather3d, `useDeferredLighting()` (3.7 KB gzipped), on WebGPU and WebGL 2, drawing the same scene and materials as before. Three.js has no switch for it: its `webgpu_deferred` example builds one by hand for `WebGPURenderer`, from multiple render targets, a resolve material and layers that say which lights to defer. ather3d's takes every lit shading model, WebXR views and WebGL 2's antialiased canvas; blended materials are drawn forward in both.
+- Shadow resolution per light, as Three.js's `shadow.mapSize`: ather3d's `shadow.mapSize`, packed into the shared atlas, after one `useShadowMapSizes()` call (0.26 KB gzipped).
+- Cascaded shadow maps: `shadow.cascades` on a directional light in ather3d, after one `useCascadedShadows()` call (0.2 KB gzipped, and 1.3 KB on demand), on both backends. Three.js has them as add-ons: `CSM` for `WebGLRenderer` and `CSMShadowNode` for `WebGPURenderer`.
+  - `CSM` replaces the light with one light per cascade, must be given every material that receives its shadows (`setupMaterial`), and is updated by the app each frame. ather3d's is an option of the light and needs none of that.
+  - ather3d always blends the maps into one another; `CSM` does so with its `fade` option.
+- Post-processing: both have ambient occlusion, screen-space reflections, depth of field, motion blur, bloom, outlines, temporal antialiasing, SMAA, FXAA, tone mapping and your own passes.
+  - ather3d's are part of the library, one module each, and run on WebGPU and WebGL 2 from the same shader source. Three.js's are add-ons, in two sets: `EffectComposer` passes for `WebGLRenderer`, and TSL nodes for `WebGPURenderer`.
+  - Temporal antialiasing in ather3d follows moving meshes, their skinned and morphed vertices, and instances, on both backends. For `WebGLRenderer`, Three.js's `TAARenderPass` accumulates still pictures only; its `TRAANode`, for `WebGPURenderer`, follows motion.
+  - ather3d's SMAA works its coverage out in the shader; Three.js's `SMAAPass` ships two lookup images, and also searches for 45° patterns, which ather3d's smooths less than other edges.
+  - Three.js has more: GTAO, global illumination, god rays, lens flares, film grain, glitch, halftone, pixelation and others. ather3d has none of those built in; `shaderPass()` covers the simple ones.
+- As in Three.js, alpha-blended materials cast the mesh's full shape, and casters draw their back faces into the shadow map (rect area lights also draw both faces into maps of their own: their filter measures where blockers begin and end).
 
 ## Animation
 

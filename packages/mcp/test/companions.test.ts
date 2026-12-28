@@ -147,6 +147,11 @@ test('bridge + codemode: every light kind round-trips, validates, and exports as
 	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe' } } }]), /reflection-probe\.size is required/);
 	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe', size: [4, 0, 4] } } }]), /size must be positive/);
 	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'reflection-probe', size: [4, 4, 4], live: 1 as unknown as boolean } } }]), /live must be a boolean/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'rect-area-light', width: 0 } } }]), /width must be a finite number > 0/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'rect-area-light', shadow: { far: -1 } } } }]), /shadow\.far must be a finite number ≥ 0/);
+	assert.throws(() => session.apply([{ op: 'create_node', id: 'n302', spec: { attachment: { kind: 'spot-light', shadow: { mapSize: 100.5 } } } }]), /shadow\.mapSize must be an integer from 16 to 8192/);
+	session.apply([{ op: 'create_node', id: 'n303', spec: { name: 'Sized', attachment: { kind: 'spot-light', castShadow: true, shadow: { mapSize: 512 } } } }]);
+	assert.deepEqual((session.scene.root.children.find((c) => c.name === 'Sized')!.attachment as { shadow?: object }).shadow, { mapSize: 512 }, 'a light keeps its shadow map size');
 
 	const run = await executeCodeMode({
 		endpoint,
@@ -160,6 +165,9 @@ const hall = scene.create({ name: 'Hall', position: [0, 2, 0], light: { kind: 'r
 scene.update(hall, { light: { intensity: 2 } });
 if (scene.get(hall.id)!.light!.size!.join() !== '10,4,6' || scene.get(hall.id)!.light!.blend !== 0.5 || scene.get(hall.id)!.light!.live !== true) throw new Error('reflection probe ' + JSON.stringify(scene.get(hall.id)!.light));
 if (scene.get(probe.id)!.light!.color.join() !== '0.25,0.5,1') throw new Error('probe color ' + scene.get(probe.id)!.light!.color);
+const panel = scene.create({ name: 'Panel', position: [0, 3, -2], light: { kind: 'rect', intensity: 6, width: 2, height: 1, target: [0, 0, 0], castShadow: true } });
+scene.update(panel, { light: { intensity: 8 } });
+if (JSON.stringify(scene.get(panel.id)!.light) !== '{"kind":"rect","color":[1,1,1],"intensity":8,"castShadow":true,"width":2,"height":1,"target":[0,0,0]}') throw new Error('rect light ' + JSON.stringify(scene.get(panel.id)!.light));
 scene.update(spot, { light: { intensity: 50 } });
 return scene.get(spot.id)!.light;`,
 	});
@@ -175,12 +183,17 @@ return scene.get(spot.id)!.light;`,
 	assert.ok(room?.kind === 'light-probe' && room.radius === 4 && room.intensity === 1, 'a local probe keeps its radius');
 	const hall = [...scene.root.children].find((n) => n.name === 'Hall')!.attachment;
 	assert.deepEqual(hall, { kind: 'reflection-probe', size: [10, 4, 6], intensity: 2, blend: 0.5, live: true }, 'a reflection probe keeps its box, and stays live, when updated');
+	const panel = [...scene.root.children].find((n) => n.name === 'Panel')!.attachment;
+	assert.deepEqual(panel, { kind: 'rect-area-light', color: [1, 1, 1], intensity: 8, width: 2, height: 1, target: [0, 0, 0], castShadow: true }, 'a rect light keeps its size, target and shadows when updated');
 
 	const code = session.exportDiff().after;
 	assert.match(code, /attachment: \{ kind: 'spot-light', color: \[1, 1, 1\], intensity: 50, castShadow: true, target: \[0, 0, 0\], angle: 0\.5, penumbra: 0\.3 \}/);
 	assert.match(code, /attachment: \{ kind: 'point-light', color: \[1, 0\.8, 0\.6\], intensity: 20, range: 15 \}/);
 	assert.match(code, /attachment: \{ kind: 'light-probe', sh: \[0\.886\d*, [^\]]*\], intensity: 0\.5 \}/);
 	assert.match(code, /attachment: \{ kind: 'reflection-probe', size: \[10, 4, 6\], intensity: 2, blend: 0\.5, live: true \}/);
+	assert.match(code, /attachment: \{ kind: 'rect-area-light', color: \[1, 1, 1\], intensity: 8, width: 2, height: 1, target: \[0, 0, 0\], castShadow: true \}/);
+	assert.match(code, /^void useRectAreaLights\(\);$/m, 'the exported code installs rect lights');
+	assert.match(code, /^void useRectAreaLightShadows\(\);$/m, 'and their shadows, as one casts them');
 	const dir = path.join(ROOT, 'dist/codegen-lights');
 	mkdirSync(dir, { recursive: true });
 	const provided = /App-provided resources \(not re-created here\): (.*)/.exec(code)?.[1]?.split(', ').map((x) => x.split(' ')[0]!) ?? [];

@@ -2,6 +2,7 @@ import { SceneNode, type GeometryData, type LightAttachment, type MaterialData, 
 import { composeInstanceMatrices, createMat4, instancedBoundsAABB, invertMat4, multiplyMat4, transformAABB, type AABB, type Mat4 } from 'ather3d/math';
 import { createBoxGeometry, createSphereGeometry, instanceCountOf, registerMaterial, uploadGeometry, type FrameStats, type Renderer } from 'ather3d/renderer';
 import { Raycaster, type RaycastHit } from 'ather3d/spatial';
+import { useRectAreaLights, useRectAreaLightShadows } from 'ather3d/shading';
 import type { TextureDescriptor } from 'ather3d/hal';
 import { generateSceneCode, unifiedDiff, type CodegenNode, type CodegenResource } from './codegen.ts';
 import {
@@ -86,7 +87,7 @@ function finiteTuple(v: unknown, len: number, what: string): number[] {
 	return v as number[];
 }
 
-const LIGHT_KINDS: ReadonlySet<string> = new Set(['directional-light', 'point-light', 'spot-light', 'ambient-light', 'hemisphere-light', 'light-probe', 'reflection-probe']);
+const LIGHT_KINDS: ReadonlySet<string> = new Set(['directional-light', 'point-light', 'spot-light', 'rect-area-light', 'ambient-light', 'hemisphere-light', 'light-probe', 'reflection-probe']);
 /** The first SH coefficient of uniform radiance 1 (√(4π) × Y00 = 2√π); a probe's other coefficients are then 0. */
 const SH_UNIFORM = 2 * Math.sqrt(Math.PI);
 const isLight = (a: NodeAttachment | null): a is LightAttachment => a !== null && LIGHT_KINDS.has(a.kind);
@@ -104,6 +105,17 @@ function lightSnapshot(a: LightAttachment): LightSnapshot {
 			return { kind: a.kind, size: vec3(a.size), intensity: a.intensity ?? 1, ...(a.blend !== undefined ? { blend: a.blend } : {}), ...(a.live ? { live: true } : {}) };
 		case 'point-light':
 			return { ...a, color: vec3(a.color) };
+		case 'rect-area-light':
+			return {
+				kind: a.kind,
+				color: vec3(a.color),
+				intensity: a.intensity,
+				width: a.width,
+				height: a.height,
+				...(a.target ? { target: vec3(a.target) } : {}),
+				...(a.castShadow ? { castShadow: true } : {}),
+				...(a.shadow ? { shadow: { ...a.shadow } } : {}),
+			};
 		case 'directional-light':
 		case 'spot-light':
 			return { ...a, color: vec3(a.color), ...(a.target ? { target: vec3(a.target) } : {}), ...(a.shadow ? { shadow: { ...a.shadow } } : {}) };
@@ -125,7 +137,8 @@ function lightFromSpec(spec: LightSpec): LightAttachment {
 		if (typeof v !== 'object' || v === null) invalid('shadow must be an object');
 		const o = v as Record<string, unknown>;
 		const out: Record<string, number> = {};
-		for (const k of ['bias', 'normalBias', 'intensity', 'extent', 'near', 'far']) if (o[k] !== undefined) out[k] = nonNeg(o[k], `shadow.${k}`);
+		for (const k of ['bias', 'normalBias', 'intensity', 'extent', 'near', 'far', 'mapSize']) if (o[k] !== undefined) out[k] = nonNeg(o[k], `shadow.${k}`);
+		if (out['mapSize'] !== undefined && !(Number.isInteger(out['mapSize']) && out['mapSize'] >= 16 && out['mapSize'] <= 8192)) invalid('shadow.mapSize must be an integer from 16 to 8192');
 		return { shadow: out };
 	};
 	switch (spec.kind) {
@@ -153,6 +166,27 @@ function lightFromSpec(spec: LightSpec): LightAttachment {
 				...opt('penumbra', spec.penumbra, 'penumbra'),
 				...opt('range', spec.range, 'range'),
 				...opt('decay', spec.decay, 'decay'),
+				...shadow(spec.shadow),
+			};
+		}
+		case 'rect-area-light': {
+			const size = (v: unknown, what: string): number => {
+				if (v === undefined) return 10;
+				if (typeof v !== 'number' || !(v > 0) || !Number.isFinite(v)) invalid(`${what} must be a finite number > 0`);
+				return v as number;
+			};
+			// Its code, which the renderer otherwise asks the app for (it loads on demand).
+			void useRectAreaLights();
+			if (spec.castShadow !== undefined && typeof spec.castShadow !== 'boolean') invalid('castShadow must be a boolean');
+			if (spec.castShadow) void useRectAreaLightShadows();
+			return {
+				kind: spec.kind,
+				color: color(spec.color, 'color'),
+				intensity,
+				width: size(spec.width, 'width'),
+				height: size(spec.height, 'height'),
+				...(spec.target ? { target: finiteTuple(spec.target, 3, 'target') as Vec3T } : {}),
+				...(spec.castShadow ? { castShadow: true } : {}),
 				...shadow(spec.shadow),
 			};
 		}
@@ -478,6 +512,7 @@ export class DevtoolsSession implements Disposable {
 			case 'directional-light':
 			case 'point-light':
 			case 'spot-light':
+			case 'rect-area-light':
 			case 'ambient-light':
 			case 'hemisphere-light':
 			case 'light-probe':
@@ -1064,7 +1099,7 @@ export class DevtoolsSession implements Disposable {
 		const rec = (n: SceneNode): void => {
 			if (!n.visible) return;
 			const a = n.attachment;
-			if ((a?.kind === 'directional-light' || a?.kind === 'spot-light') && a.castShadow) found = true;
+			if ((a?.kind === 'directional-light' || a?.kind === 'spot-light' || a?.kind === 'rect-area-light') && a.castShadow) found = true;
 			for (const c of n.children) rec(c);
 		};
 		rec(this.scene.root);

@@ -1,4 +1,4 @@
-// GPU mesh deformation: morph targets + 4- or 8-joint linear blend skinning, computed once per frame per
+// GPU mesh deformation: morph targets + linear blend skinning by any number of joints, computed once per frame per
 // mesh into the same interleaved vertex buffer (position, normal, uv; 32 bytes a vertex) that the
 // CPU path in `deformGeometry` fills. WebGPU uses a compute shader; WebGL 2 uses transform feedback.
 // Material, shadow and custom shaders are untouched, so every shading model works unchanged.
@@ -14,10 +14,10 @@ type SkinMatrices = (skin: SkeletonData, meshWorldMatrix: Mat4, out: Float32Arra
 const WORKGROUP = 64;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
-/** Bones per vertex in a skinned geometry: `8` when `joints` holds 8 per vertex (`JOINTS_0` + `JOINTS_1`), else `4`. */
-export function jointInfluences(geom: GeometryData): 4 | 8 {
+/** Bones per vertex in a skinned geometry, from the length of `joints` and `weights`: 4 (`JOINTS_0`), 8 (with `JOINTS_1`), 12, and so on. */
+export function jointInfluences(geom: GeometryData): number {
 	const vc = Math.floor(geom.positions.length / 3);
-	return vc > 0 && geom.joints !== undefined && geom.joints.length >= vc * 8 && (geom.weights?.length ?? 0) >= vc * 8 ? 8 : 4;
+	return Math.max(4, Math.floor(Math.min(geom.joints?.length ?? 0, geom.weights?.length ?? 0) / (vc * 4 || 1)) * 4);
 }
 
 // ---- Conservative bounds ----
@@ -204,7 +204,7 @@ class FrameInputs {
 
 /**
  * Packs per-vertex inputs: position (3), normal (3), uv (2), then for each set of 4 bones its joints
- * (4, as floats) and weights (4); 1 set for 4 bones per vertex, 2 for 8.
+ * (4, as floats) and weights (4).
  */
 function packVertexInputs(geom: GeometryData, skinned: boolean, withBase: boolean): Float32Array {
 	const vc = Math.floor(geom.positions.length / 3);
@@ -589,10 +589,7 @@ precision highp sampler2D;
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec2 a_uv;
-layout(location = 3) in vec4 a_joints;
-layout(location = 4) in vec4 a_weights;
-layout(location = 5) in vec4 a_joints1;
-layout(location = 6) in vec4 a_weights1;
+uniform sampler2D u_skin;
 uniform sampler2D u_morph;
 uniform sampler2D u_active;
 uniform sampler2D u_joints;
@@ -621,15 +618,17 @@ void main() {
     n += fetch(u_morph, o + 1).xyz * a.y;
   }
   if (u_jointCount > 0) {
-    bool eight = u_influences == 8;
-    vec4 w1 = eight ? a_weights1 : vec4(0.0);
-    float s = dot(a_weights, vec4(1.0)) + dot(w1, vec4(1.0));
+    // Two texels for each set of 4 bones: their joints, then their weights.
+    int o = gl_VertexID * u_influences / 2;
+    int end = o + u_influences / 2;
+    float s = 0.0;
+    for (int i = o; i < end; i += 2) s += dot(fetch(u_skin, i + 1), vec4(1.0));
     if (s >= 1e-6) {
-      vec4 w = a_weights / s;
-      mat4 m = joint(a_joints.x) * w.x + joint(a_joints.y) * w.y + joint(a_joints.z) * w.z + joint(a_joints.w) * w.w;
-      if (eight) {
-        w1 /= s;
-        m += joint(a_joints1.x) * w1.x + joint(a_joints1.y) * w1.y + joint(a_joints1.z) * w1.z + joint(a_joints1.w) * w1.w;
+      mat4 m = mat4(0.0);
+      for (int i = o; i < end; i += 2) {
+        vec4 j = fetch(u_skin, i);
+        vec4 w = fetch(u_skin, i + 1) / s;
+        m += joint(j.x) * w.x + joint(j.y) * w.y + joint(j.z) * w.z + joint(j.w) * w.w;
       }
       p = (m * vec4(p, 1.0)).xyz;
       n = (m * vec4(n, 0.0)).xyz;
@@ -662,7 +661,7 @@ interface WebGL2Geometry {
 	readonly influences: number;
 	readonly vao: WebGLVertexArrayObject;
 	readonly baseNative: WebGLBuffer;
-	readonly skinBuf: WebGLBuffer | null;
+	readonly bones: FloatTexture | null;
 	readonly morph: FloatTexture | null;
 	users: number;
 }
@@ -738,6 +737,7 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 		gl.uniform1i(gl.getUniformLocation(program, 'u_morph'), 0);
 		gl.uniform1i(gl.getUniformLocation(program, 'u_active'), 1);
 		gl.uniform1i(gl.getUniformLocation(program, 'u_joints'), 2);
+		gl.uniform1i(gl.getUniformLocation(program, 'u_skin'), 3);
 		this._uVertexCount = gl.getUniformLocation(program, 'u_vertexCount');
 		this._uMorphCount = gl.getUniformLocation(program, 'u_morphCount');
 		this._uJointCount = gl.getUniformLocation(program, 'u_jointCount');
@@ -787,7 +787,8 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 		const skinned = isSkinned(geom, skin);
 		const T = geom.morphTargets?.length ?? 0;
 		const texW = Math.min(this._maxTex, 4096);
-		if (vc === 0 || T * vc * 2 > texW * this._maxTex || T * vc * 2 >= 2 ** 31) return false;
+		const K = jointInfluences(geom);
+		if (vc === 0 || Math.max(T * 2, skinned ? K / 2 : 0) * vc > Math.min(texW * this._maxTex, 2 ** 31 - 1)) return false;
 
 		let state = this._nodes.get(node);
 		if (state && (state.geom !== geom || state.skinned !== skinned || state.g.baseNative !== baseBuf)) {
@@ -807,24 +808,11 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 				gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
 				gl.enableVertexAttribArray(2);
 				gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
-				let skinBuf: WebGLBuffer | null = null;
-				const K = jointInfluences(geom);
-				if (skinned) {
-					skinBuf = gl.createBuffer();
-					gl.bindBuffer(gl.ARRAY_BUFFER, skinBuf);
-					gl.bufferData(gl.ARRAY_BUFFER, packVertexInputs(geom, true, false), gl.STATIC_DRAW);
-					// One joints + weights attribute pair per set of 4 bones (locations 3-4, then 5-6).
-					for (let set = 0; set < K / 4; set++) {
-						gl.enableVertexAttribArray(3 + set * 2);
-						gl.vertexAttribPointer(3 + set * 2, 4, gl.FLOAT, false, K * 8, set * 32);
-						gl.enableVertexAttribArray(4 + set * 2);
-						gl.vertexAttribPointer(4 + set * 2, 4, gl.FLOAT, false, K * 8, set * 32 + 16);
-					}
-				}
 				gl.bindVertexArray(null);
 				gl.bindBuffer(gl.ARRAY_BUFFER, null);
 				const morph = T > 0 ? this._floatTexture(gl, T * vc * 2, packMorphDeltas(geom, 2)) : null;
-				g = { skinned, influences: K, vao, baseNative: baseBuf, skinBuf, morph, users: 0 };
+				const bones = skinned ? this._floatTexture(gl, (vc * K) / 2, packVertexInputs(geom, true, false)) : null;
+				g = { skinned, influences: K, vao, baseNative: baseBuf, bones, morph, users: 0 };
 				if (!this._geoms.has(geom)) this._geoms.set(geom, g);
 			}
 			g.users++;
@@ -869,6 +857,8 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 		gl.bindTexture(gl.TEXTURE_2D, state.active.tex);
 		gl.activeTexture(gl.TEXTURE2);
 		gl.bindTexture(gl.TEXTURE_2D, state.joints.tex);
+		gl.activeTexture(gl.TEXTURE3);
+		gl.bindTexture(gl.TEXTURE_2D, (state.g.bones ?? this._emptyTex!).tex);
 
 		// WebGL forbids a transform-feedback buffer being bound anywhere else while it is written.
 		gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -894,7 +884,7 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 		if (!gl || !this._drew) return;
 		this._drew = false;
 		// Leave no float texture on a unit the material shaders sample (unit 0 holds the shadow map).
-		for (let u = 2; u >= 0; u--) {
+		for (let u = 3; u >= 0; u--) {
 			gl.activeTexture(gl.TEXTURE0 + u);
 			gl.bindTexture(gl.TEXTURE_2D, null);
 		}
@@ -911,7 +901,7 @@ class WebGL2MeshDeformer implements GpuMeshDeformer {
 		const g = state.g;
 		if (--g.users === 0) {
 			gl.deleteVertexArray(g.vao);
-			if (g.skinBuf) gl.deleteBuffer(g.skinBuf);
+			if (g.bones) gl.deleteTexture(g.bones.tex);
 			if (g.morph) gl.deleteTexture(g.morph.tex);
 			if (this._geoms.get(state.geom) === g) this._geoms.delete(state.geom);
 		}

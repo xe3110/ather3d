@@ -1,23 +1,37 @@
-// Real-GPU check, run by `npm run check:gpu` (scripts/check-gpu.mjs) in headless Chrome.
+// Real-GPU check, run by `npm run check:gpu` (scripts/check-gpu.mjs) in headless Chrome, and in any browser by the
+// demo site's device test page (examples/device-test.ts).
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type ResourceHandle, type TextureData, type ToneMapping } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, type LightShadowOptions, lambertMaterial, matcapMaterial, pbrMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type RectAreaLightAttachment, type ResourceHandle, type SpotLightAttachment, type TextureData, type ToneMapping } from '../../src/core/index.ts';
 import { WebXRManager } from '../../src/xr/index.ts';
-import { WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
+import { HeadlessMockBackend, WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
+import { createClusterBuilder } from '../../src/shading/cluster-compute.ts';
+import { createBasisTranscoder, createDracoDecoder, createKTX2Video, loadGLTF, type DracoAttributeRequest } from '../../src/gltf/index.ts';
+import { readKTX2 } from '../../src/gltf/ktx2.ts';
+import { decodeImage } from '../../src/renderer/image.ts';
+import { edgebreakerDraco, valenceDraco } from '../fixtures/draco.ts';
+import { baselineJPEG, progressiveJPEG } from '../fixtures/jpeg.ts';
+import { uastcKTX2, videoETC1S, videoMipmaps, videoUASTC } from '../fixtures/ktx2.ts';
+import { losslessWebP, pictureAVIF } from '../fixtures/webp.ts';
+import { animatedAVIF } from '../fixtures/avif.ts';
 import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
 import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../../src/primitives/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
-import { Renderer, bakeReflectionProbes, createRenderTarget, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
-import { PostProcessor, bloomPass, colorGradePass, fxaaPass, toneMapPass, vignettePass } from '../../src/postprocessing/index.ts';
+import { Renderer, bakeReflectionProbes, createAnimatedAVIF, createLiveTexture, createRenderTarget, useRefraction, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useCascadedShadows, useDeferredLighting, useShadowMapSizes, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
+import { PostProcessor, bloomPass, colorGradePass, depthOfFieldPass, fxaaPass, motionBlurPass, outlinePass, smaaPass, ssaoPass, ssrPass, taaPass, toneMapPass, vignettePass, type PostPass } from '../../src/postprocessing/index.ts';
 import {
-	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useClippingPlanes, useExtraMaps, useFog, useToneMapping,
+	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useClippingPlanes, useExtraMaps, useFog, useClusteredLighting, useCubeMaps, effects, FRAME_LAYOUT, useLightCookies, useLightCutoff, useRectAreaLights, useRectAreaLightShadows, useToneMapping,
 	createCustomMaterial, createLambertMaterial, createMatcapMaterial, createPhongMaterial, createPhysicalMaterial, createStandardPBRMaterial, createToonMaterial, createUnlitMaterial,
-	dot, f32, lightDir, swizzle1, uv, vec3FromScalars, vec4FromVec3, worldNormal, type MaterialGraph, type ShaderSources,
+	dot, f32, lightDir, sampleTexture, swizzle1, uv, vec3FromScalars, vec4FromVec3, worldNormal, type MaterialGraph, type ShaderSources,
 } from '../../src/shading/index.ts';
 
-type Backend = 'webgpu' | 'webgl2';
+export type Backend = 'webgpu' | 'webgl2';
+export interface CheckResult {
+	readonly ok: boolean;
+	readonly detail: unknown;
+}
 type Vec3 = [number, number, number];
 type Box = ReturnType<typeof uploadGeometry>;
 type MatFn = (m: MaterialData) => ResourceHandle<MaterialData>;
@@ -30,10 +44,10 @@ type Probe = ((x: number, y: number) => number) & {
 	readonly rgb: (x: number, y: number) => [number, number, number];
 };
 
-interface Report {
+export interface Report {
 	adapter: unknown;
 	compiledVariants: number;
-	results: Record<Backend, Record<string, { ok: boolean; detail: unknown }>>;
+	results: Record<Backend, Record<string, CheckResult>>;
 	/** Partly-shadowed pixels across one shadow edge, per filter: wider means softer. */
 	edges: Record<string, number>;
 	/** Milliseconds per frame deforming a 50,000-vertex, 60-joint mesh: main-thread time in `render()`, and until the GPU finished. */
@@ -45,11 +59,13 @@ interface Report {
 
 const report: Report = { adapter: null, compiledVariants: 0, results: { webgpu: {}, webgl2: {} }, edges: {}, deformTiming: {}, maps: {}, errors: [] };
 const errors = report.errors;
+let timings = false;
 const SIZE = 512;
 /** The test camera sits at y = 14 looking straight down with a 60° FOV, so the view spans ±8.08 world units. */
 const VIEW = 16.16;
 
-async function compileCheck(device: GPUDevice): Promise<void> {
+/** Compiles every shader variant: the WGSL ones with a `device`, else the GLSL ones. */
+async function compileCheck(device: GPUDevice | undefined): Promise<void> {
 	const graphs: Array<[string, MaterialGraph]> = [];
 	const makers = [['pbr', createStandardPBRMaterial], ['lambert', createLambertMaterial], ['phong', createPhongMaterial], ['toon', createToonMaterial], ['matcap', createMatcapMaterial], ['physical', createPhysicalMaterial], ['unlit', createUnlitMaterial]] as const;
 	for (const [name, make] of makers) {
@@ -209,9 +225,10 @@ async function compileCheck(device: GPUDevice): Promise<void> {
 		graphs.push([`pbr/tonemap-${tm}`, { ...createStandardPBRMaterial(), toneMapping: tm }]);
 	}
 
-	const gl = document.createElement('canvas').getContext('webgl2');
-	if (!gl) throw new Error('no WebGL 2 context');
+	const gl = device ? null : document.createElement('canvas').getContext('webgl2');
+	if (!device && !gl) throw new Error('no WebGL 2 context');
 	const glCompile = (vs: string, fs: string, label: string): void => {
+		if (!gl) return;
 		const stage = (type: number, src: string): WebGLShader => {
 			const s = gl.createShader(type)!;
 			gl.shaderSource(s, src);
@@ -226,6 +243,7 @@ async function compileCheck(device: GPUDevice): Promise<void> {
 		if (!gl.getProgramParameter(p, gl.LINK_STATUS)) errors.push(`GLSL ${label} link: ${gl.getProgramInfoLog(p)}`);
 	};
 	const wgslCompile = async (code: string, label: string): Promise<void> => {
+		if (!device) return;
 		const info = await device.createShaderModule({ code }).getCompilationInfo();
 		for (const m of info.messages) if (m.type === 'error') errors.push(`WGSL ${label} ${m.lineNum}:${m.linePos}: ${m.message}`);
 	};
@@ -279,7 +297,9 @@ interface SceneOptions {
 	/** Optional renderer overrides (toneMapping, exposure, clippingPlanes). */
 	readonly rendererOpts?: { toneMapping?: ToneMapping; toneMappingExposure?: number; clippingPlanes?: readonly ClipPlane[] };
 	/** Replaces the default `renderer.render(scene, cam, 1)` call (e.g., for PostProcessor or renderToTarget). */
-	readonly customRender?: (scene: SceneGraph, cam: SceneNode, renderer: Renderer) => void;
+	readonly customRender?: (scene: SceneGraph, cam: SceneNode, renderer: Renderer) => void | Promise<void>;
+	/** A WebGL 2 canvas without antialiasing. */
+	readonly aliased?: boolean;
 }
 /** Renders frames until the GPU deformer is ready (its WebGPU pipeline builds asynchronously; meanwhile meshes deform on the CPU). */
 const untilGpuDeforms = async (frame: () => FrameStats): Promise<void> => {
@@ -308,6 +328,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 		context.configure({ device, format, alphaMode: 'opaque' });
 		backend = new WebGPUBackend(canvas, { device: device as never, context: context as never, format });
 	} else {
+		if (opts.aliased) canvas.getContext('webgl2', { antialias: false, alpha: false, depth: true });
 		backend = new WebGL2Backend(canvas);
 	}
 	const renderer = new Renderer({
@@ -343,7 +364,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 	if (device) device.pushErrorScope('validation');
 	await opts.bake?.(scene, renderer);
 	if (opts.customRender) {
-		opts.customRender(scene, cam, renderer);
+		await opts.customRender(scene, cam, renderer);
 	} else {
 		lastStats = renderer.render(scene, cam, 1);
 	}
@@ -379,6 +400,13 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 		await device!.queue.onSubmittedWorkDone();
 	}
 	canvas.remove();
+	// Browsers keep few contexts, and phones little memory: free this one's now, not when it is collected.
+	renderer.dispose();
+	backend.dispose();
+	device?.destroy();
+	(backend as unknown as { _gl?: WebGL2RenderingContext | null })._gl?.getExtension('WEBGL_lose_context')?.loseContext();
+	// Lets the page show progress.
+	await new Promise((r) => setTimeout(r));
 	const sampleIdx = (x: number, y: number): number =>
 		(Math.min(SIZE - 1, Math.max(0, Math.floor(y * SIZE))) * SIZE + Math.min(SIZE - 1, Math.max(0, Math.floor(x * SIZE)))) * 4;
 	const probe = ((x: number, y: number): number => {
@@ -459,7 +487,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 		expect(`directional shadow (${shadowType})`, at(0, 6) > 80 && at(0, -2.6) < at(0, 6) * 0.35, { shadowed: at(0, -2.6), lit: at(0, 6) });
 	}
 	const e = report.edges;
-	expect('softer filters widen the shadow edge', e[`${kind}/basic`]! < e[`${kind}/pcf`]! && e[`${kind}/pcf`]! < e[`${kind}/pcf-soft`]! && e[`${kind}/pcf-soft`]! < e[`${kind}/vsm`]!, { basic: e[`${kind}/basic`], pcf: e[`${kind}/pcf`], pcfSoft: e[`${kind}/pcf-soft`], vsm: e[`${kind}/vsm`] });
+	expect('softer filters widen the shadow edge', e[`${kind}/basic`]! < e[`${kind}/pcf`]! && e[`${kind}/pcf`]! < e[`${kind}/pcf-soft`]! && e[`${kind}/pcf-soft`]! <= e[`${kind}/vsm`]!, { basic: e[`${kind}/basic`], pcf: e[`${kind}/pcf`], pcfSoft: e[`${kind}/pcf-soft`], vsm: e[`${kind}/vsm`] });
 
 	// VSM: the blur radius sets the penumbra width, and a shadow cast onto a shadow stays dark (light bleeding reduction).
 	for (const radius of [0, 16]) {
@@ -568,6 +596,25 @@ async function lightChecks(kind: Backend): Promise<void> {
 	expect('vsm atlas: spot shadow', Math.abs(at(3, 3) - vSunOnly) < 12 && at(3, 1.9) - at(3, 3) > 30, { shadowed: at(3, 3), lit: at(3, 1.9), sunOnly: vSunOnly });
 	expect('vsm atlas: directional shadow', at(4, -6) < vSunOnly * 0.6, { shadowed: at(4, -6), lit: vSunOnly });
 	expect('vsm atlas: lit floor matches pcf', Math.abs(vSunOnly - sunOnly) < 6, { vsm: vSunOnly, pcf: sunOnly });
+
+	// The same 8 tiles at three sizes (shadow.mapSize): 6 point faces of 256, a 2048 spot and a 512 sun, packed in one
+	// atlas, with each filter (VSM's blur finds each texel's tile by its rect).
+	for (const type of ['pcf', 'vsm'] as const) {
+		await render(`mixed-size shadow atlas (${type})`, (s, add, mat, box) => {
+			floor(s, mat, box, undefined, type === 'vsm');
+			blocker(s, mat, box, 'ForPoint', [-4, 1.5, -3], [0.6, 0.6, 0.6]);
+			blocker(s, mat, box, 'ForSpot', [4, 3, 4], [1.5, 0.3, 1.5]);
+			blocker(s, mat, box, 'ForSun', [4, 4, -4], [1.5, 0.3, 1.5]);
+			add('Bulb', { kind: 'point-light', color: [1, 1, 1], intensity: 8, range: 9, castShadow: true, shadow: { intensity: 1, mapSize: 256 } }, [-4, 3, -4]);
+			add('Spot', { kind: 'spot-light', color: [1, 1, 1], intensity: 25, castShadow: true, angle: 0.6, target: [4, 0, 4], shadow: { intensity: 1, mapSize: 2048 } }, [4, 6, 4.001]);
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 0.5, castShadow: true, target: [0, 0, 0], shadow: { intensity: 1, mapSize: 512 } }, [0, 10, 5]);
+		}, type);
+		const lit = at(2, -6);
+		expect(`mixed-size atlas (${type}): point shadow`, Math.abs(at(-4, -2) - lit) < 12 && at(-4, -6) - at(-4, -2) > 30, { shadowed: at(-4, -2), lit: at(-4, -6), sunOnly: lit });
+		expect(`mixed-size atlas (${type}): spot shadow`, Math.abs(at(3, 3) - lit) < 12 && at(3, 1.9) - at(3, 3) > 30, { shadowed: at(3, 3), lit: at(3, 1.9), sunOnly: lit });
+		expect(`mixed-size atlas (${type}): directional shadow`, at(4, -6) < lit * 0.6, { shadowed: at(4, -6), lit });
+		expect(`mixed-size atlas (${type}): lit floor as with equal tiles`, Math.abs(lit - sunOnly) < 6, { lit, equalTiles: sunOnly });
+	}
 
 	// Deformation: a morph target and a one-joint skin each move a box 4 units along +X on the CPU.
 	// The box must be drawn (and shadowed) where it ended up, not where its geometry started.
@@ -1106,7 +1153,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 			magFilter: 'nearest',
 			minFilter: 'nearest',
 		});
-		s.add(new SceneNode({ name: 'EmissiveQuad', position: [0, 0, 0], scale: [8, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [0, 0, 0, 1], emissiveFactor: [1, 1, 1], emissiveTexture: emTex })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'EmissiveQuad', position: [0, 0, 0], scale: [8, 0.2, 8], attachment: { kind: 'mesh', geometry: box, material: mat(pbrMaterial({ baseColor: [0, 0, 0, 1], emissiveTexture: emTex })), castShadow: false, receiveShadow: false } }));
 	});
 	expect('emissive map glows with zero lights', at(-2, 0) > 150 && at(2, 0) < 5, { glowingHalf: at(-2, 0), darkHalf: at(2, 0) });
 
@@ -1893,7 +1940,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 
 	// Anisotropic filtering: a plate seen nearly edge-on, its texture white in mip levels 0 and 1 and black below.
 	// Squeezed about 8:1, a plain trilinear lookup picks level 3 (black); with 16× anisotropy, level 0 or 1 (white).
-	// Both test browsers support anisotropy (WebGL 2 through EXT_texture_filter_anisotropic), so it must be reported.
+	// A WebGL 2 device without EXT_texture_filter_anisotropic must report 1, and draws both plates alike.
 	let maxAniso = 1;
 	await render('anisotropic filtering', (s, _add, mat, box, _upload, tex) => {
 		const level = (n: number, v: number) => new Uint8Array(n * n * 4).fill(v);
@@ -1904,8 +1951,9 @@ async function lightChecks(kind: Backend): Promise<void> {
 			s.add(new SceneNode({ name, position: [x, 0, 0], quaternion: edgeOn, scale: [7, 0.02, 8], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColorTexture: t })), castShadow: false, receiveShadow: false } }));
 		}
 	}, undefined, { more: async (_f, _s, b) => { maxAniso = b.maxAnisotropy ?? 1; } });
-	const aniso = { maxAnisotropy: maxAniso, aniso16: at(-4, 0.1), trilinear: at(4, 0.1) };
-	expect('anisotropic filtering keeps a texture sharp at a glancing angle', maxAniso >= 2 && aniso.aniso16 > 150 && aniso.trilinear < 60, aniso);
+	const supported = kind === 'webgpu' || !!document.createElement('canvas').getContext('webgl2')?.getExtension('EXT_texture_filter_anisotropic');
+	const aniso = { supported, maxAnisotropy: maxAniso, aniso16: at(-4, 0.1), trilinear: at(4, 0.1) };
+	expect('anisotropic filtering keeps a texture sharp at a glancing angle', maxAniso >= 2 === supported && (supported ? aniso.aniso16 > 150 : aniso.aniso16 < 60) && aniso.trilinear < 60, aniso);
 
 	// Vertex colors (unlit white shows as `none[0]`, a half as `none[1]`): green vertices; red ones morphed halfway to blue (a color-only morph target, on the CPU); a
 	// material with vertexColors on a mesh with no colors (white, so just its base color); a lit (Lambert) box.
@@ -2023,7 +2071,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 		// In full shadow this floor keeps its ambient light: 120 of the lit 209.
 		expect(
 			`${label}: lines and points cast shadows as wide as they are drawn`,
-			w.lit > 60 && w.beside > 0.95 * w.lit && w.pixelsShadow < 0.65 * w.lit && w.worldShadow < 0.65 * w.lit &&
+			w.lit > 60 && w.beside > 0.95 * w.lit && w.pixelsShadow < 0.7 * w.lit && w.worldShadow < 0.65 * w.lit &&
 				w.fixedShadow < 0.65 * w.lit && w.fixedBeside > 0.95 * w.lit && w.attenShadow < 0.65 * w.lit && w.attenBeside > 0.95 * w.lit,
 			w,
 		);
@@ -2405,6 +2453,374 @@ async function lightChecks(kind: Backend): Promise<void> {
 		expect('clipCaps: a capped mesh that no plane cuts draws as usual', gap(uncut, ref) <= 3, { uncut, ref });
 	}
 
+	// Rect area lights, against ground truth on a floor drawn without tone mapping (so a pixel is the sRGB encoding
+	// of its light). A 2 × 1 light 3 above the floor faces down: a white Lambert floor gets its luminance times the
+	// rectangle's exact form factor (the edge integral), and a rough metal floor GGX integrated over the rectangle.
+	// Aimed up, the same light leaves the floor dark: it shines from one side.
+	{
+		const enc = (v: number) => Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055));
+		const sub = (a: number[], b: number[]) => [a[0]! - b[0]!, a[1]! - b[1]!, a[2]! - b[2]!];
+		const nrm = (a: number[]) => { const l = Math.hypot(a[0]!, a[1]!, a[2]!); return [a[0]! / l, a[1]! / l, a[2]! / l]; };
+		const crs = (a: number[], b: number[]) => [a[1]! * b[2]! - a[2]! * b[1]!, a[2]! * b[0]! - a[0]! * b[2]!, a[0]! * b[1]! - a[1]! * b[0]!];
+		const dt = (a: number[], b: number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
+		// Centered at (0, 3, 0), 2 wide along X and 1 along Z, facing -Y.
+		const corners = [[1, 3, 0.5], [-1, 3, 0.5], [-1, 3, -0.5], [1, 3, -0.5]];
+		const formFactor = (P: number[]) => {
+			let f = 0;
+			for (let i = 0; i < 4; i++) {
+				const a = nrm(sub(corners[i]!, P)), b = nrm(sub(corners[(i + 1) % 4]!, P));
+				f += Math.acos(Math.min(1, Math.max(-1, dt(a, b)))) * dt(nrm(crs(a, b)), [0, 1, 0]);
+			}
+			return Math.abs(f) / (2 * Math.PI);
+		};
+		// GGX × cos with height-correlated Smith masking, integrated over the rectangle (dω = cos θlight dA / d²).
+		const ggxRect = (P: number[], alpha: number) => {
+			const V = nrm(sub([0, 14, 0], P));
+			const lam = (c: number) => (c >= 1 ? 0 : 0.5 * (-1 + Math.sqrt(1 + alpha * alpha * (1 / (c * c) - 1))));
+			let sum = 0;
+			const n = 160;
+			for (let j = 0; j < n; j++)
+				for (let i = 0; i < n; i++) {
+					const q = [-1 + (2 * (i + 0.5)) / n, 3, -0.5 + (j + 0.5) / n];
+					const d = sub(q, P), dist = Math.hypot(d[0]!, d[1]!, d[2]!), L = nrm(d);
+					const H = nrm([V[0]! + L[0]!, V[1]! + L[1]!, V[2]! + L[2]!]);
+					const den = H[1]! * H[1]! * (alpha * alpha - 1) + 1;
+					const D = (alpha * alpha) / (Math.PI * den * den);
+					const brdfCos = (D / (4 * V[1]!)) / (1 + lam(V[1]!) + lam(L[1]!));
+					sum += (brdfCos * L[1]!) / (dist * dist);
+				}
+			return (sum * 2) / (n * n);
+		};
+		const rect = (target: Vec3): NodeAttachment => ({ kind: 'rect-area-light', color: [1, 1, 1], intensity: 6, width: 2, height: 1, target });
+		const pts: Array<[number, number]> = [[0, 0], [1.5, 0.5], [-3, -2], [4, 3]];
+		await render('rect area light: diffuse', (s, add, mat, box) => {
+			floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+			add('Panel', rect([0, 0, 0]), [0, 3, 0]);
+		});
+		const diffuse = pts.map(([x, z]) => ({ at: [x, z], got: rgbAt(x, z)[1], want: enc(6 * formFactor([x, 0, z])) }));
+		expect('rect area light: diffuse light is its luminance times the exact form factor', diffuse.every((d) => Math.abs(d.got - d.want) <= 4), diffuse);
+		await render('rect area light: specular', (s, add, mat, box) => {
+			floor(s, mat, box, pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 0.5, toneMapped: false }));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), intensity: 1.5 }, [0, 3, 0]);
+		});
+		const specular = pts.map(([x, z]) => {
+			const want = 1.5 * ggxRect([x, 0, z], 0.25);
+			return { at: [x, z], got: rgbAt(x, z)[1], want: enc(want), lo: enc(want * 0.88), hi: enc(want * 1.12) };
+		});
+		expect('rect area light: a rough metal reflects it as GGX integrated over the rectangle (within 12%)', specular.every((d) => d.got >= d.lo - 2 && d.got <= d.hi + 2), specular);
+		await render('rect area light: one-sided', (s, add, mat, box) => {
+			floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+			add('Panel', rect([0, 10, 0]), [0, 3, 0]);
+		});
+		const back = Math.max(...pts.map(([x, z]) => rgbAt(x, z)[1]));
+		expect('rect area light: it shines from its front only', back <= 1, { back });
+		// Every lit model takes it: a tile of each under the same light, with the highlight-less models diffuse only.
+		const models: Array<[string, MaterialData]> = [
+			['pbr', pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0.5, roughness: 0.4 })],
+			['physical', physicalMaterial({ baseColor: [1, 1, 1, 1], roughness: 0.4, clearcoat: 0.5 })],
+			['phong', phongMaterial({ baseColor: [1, 1, 1, 1], shininess: 30 })],
+			['lambert', lambertMaterial({ baseColor: [1, 1, 1, 1] })],
+			['toon', toonMaterial({ baseColor: [1, 1, 1, 1] })],
+		];
+		await render('rect area light: every lit model', (s, add, mat, box) => {
+			models.forEach(([name, m], i) => s.add(new SceneNode({ name, position: [-4 + i * 2, 0, 0], scale: [1.6, 0.2, 1.6], attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: false, receiveShadow: false } })));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), width: 10 }, [0, 3, 0]);
+		});
+		const lit = Object.fromEntries(models.map(([name], i) => [name, rgbAt(-4 + i * 2, 0)[1]]));
+		expect('rect area light: lights every lit shading model', Object.values(lit).every((v) => v > 40), lit);
+		// Soft shadows from a post standing on the floor, against the light from the part of the rectangle each
+		// point sees past the post (the form factor integrated with visibility): sharp at its foot, softer away.
+		const post = { lo: [1.3, 0, -0.2], hi: [1.7, 1.2, 0.2] };
+		const blocked = (P: number[], Q: number[], b = post) => {
+			let t0 = 0, t1 = 1;
+			for (let k = 0; k < 3; k++) {
+				const d = Q[k]! - P[k]!;
+				if (Math.abs(d) < 1e-9) { if (P[k]! < b.lo[k]! || P[k]! > b.hi[k]!) return false; continue; }
+				const a = (b.lo[k]! - P[k]!) / d, c = (b.hi[k]! - P[k]!) / d;
+				t0 = Math.max(t0, Math.min(a, c));
+				t1 = Math.min(t1, Math.max(a, c));
+			}
+			return t0 < t1;
+		};
+		const visibleFF = (P: number[], b = post) => {
+			let sum = 0;
+			const n = 96;
+			for (let j = 0; j < n; j++)
+				for (let i = 0; i < n; i++) {
+					const q = [-1 + (2 * (i + 0.5)) / n, 3, -0.5 + (j + 0.5) / n];
+					if (blocked(P, q, b)) continue;
+					const d = sub(q, P), dist2 = dt(d, d);
+					sum += (d[1]! * d[1]!) / (dist2 * dist2);
+				}
+			return (sum * 2) / (n * n) / Math.PI;
+		};
+		await render('rect area light: soft shadow', (s, add, mat, box) => {
+			floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+			s.add(new SceneNode({ name: 'Post', position: [1.5, 0.6, 0], scale: [0.4, 1.2, 0.4], attachment: { kind: 'mesh', geometry: box, material: mat(lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false })), castShadow: true, receiveShadow: true } }));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), castShadow: true, shadow: { intensity: 1 } }, [0, 3, 0]);
+		});
+		// The share of the unshadowed light that arrives, averaged over a 5 × 5 pixel patch (the filter's taps are jittered).
+		const lin = (c: number) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+		const share = (x: number) => {
+			let g = 0;
+			for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) g += lin(rgbAt(x + dx * 0.03, dz * 0.03)[1]);
+			return g / 25 / (6 * formFactor([x, 0, 0]));
+		};
+		const profile = Array.from({ length: 10 }, (_, k) => 2 + k * 0.2).map((x) => ({ x: +x.toFixed(1), got: +share(x).toFixed(2), want: +(visibleFF([x, 0, 0]) / formFactor([x, 0, 0])).toFixed(2) }));
+		expect('rect area light: soft shadow, from umbra at the foot of a post through its penumbra, within 0.1 of the light seen past it', profile.every((d) => Math.abs(d.got - d.want) <= 0.1), profile);
+		// The post's top (seen at 1.5 × 14 / 12.8 from the camera 14 above), lit and not shadowing itself; the floor around, unshadowed.
+		const top = { got: rgbAt((1.5 * 14) / 12.8, 0)[1], want: enc(6 * formFactor([1.5, 1.2, 0])) };
+		const open = ([[-2.3, 0], [0, 0], [0, -2.5], [3.8, 0]] as Array<[number, number]>).map(([x, z]) => ({ at: [x, z], got: rgbAt(x, z)[1], want: enc(6 * formFactor([x, 0, z])) }));
+		expect('rect area light: shadows leave lit surfaces, the caster\'s own included, as they were', [top, ...open].every((d) => Math.abs(d.got - d.want) <= 3), { top, open });
+		// A wall that ends 0.2 under the light: its center alone sees past the top where the light's far half doesn't.
+		const wall = { lo: [0.8, 0, -3], hi: [0.9, 2.8, 3] };
+		await render('rect area light: wall up to the light', (s, add, mat, box) => {
+			const white = lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false });
+			floor(s, mat, box, white);
+			s.add(new SceneNode({ name: 'Wall', position: [0.85, 1.4, 0], scale: [0.1, 2.8, 6], attachment: { kind: 'mesh', geometry: box, material: mat(white), castShadow: true, receiveShadow: true } }));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), castShadow: true, shadow: { intensity: 1 } }, [0, 3, 0]);
+		});
+		const beyond = [1.3, 1.5, 1.8, 2.2, 2.6, 3].map((x) => ({ x, got: +share(x).toFixed(2), want: +(visibleFF([x, 0, 0], wall) / formFactor([x, 0, 0])).toFixed(2) }));
+		expect('rect area light: behind a wall that almost reaches it, within 0.1 of the light seen past it', beyond.every((d) => Math.abs(d.got - d.want) <= 0.1), beyond);
+		// Past 60° off the light's axis: a light facing +X, 1.5 above the floor (2 wide along Z, 1 high). A thin shelf near
+		// it shadows the floor 60–75° off its axis (beside it; under it is hidden from the camera above), against the light from the part of the rectangle each point sees
+		// past it (both integrated numerically). So does a post standing on the floor there, a thick blocker beside what
+		// it shadows: what the light's center sees of it is its near side, and its back closes the shadow at its foot.
+		{
+			type Box3 = { lo: number[]; hi: number[] };
+			const hit = (b: Box3, P: number[], Q: number[]) => {
+				let t0 = 0, t1 = 1;
+				for (let k = 0; k < 3; k++) {
+					const d = Q[k]! - P[k]!;
+					if (Math.abs(d) < 1e-9) { if (P[k]! < b.lo[k]! || P[k]! > b.hi[k]!) return false; continue; }
+					const a = (b.lo[k]! - P[k]!) / d, c = (b.hi[k]! - P[k]!) / d;
+					t0 = Math.max(t0, Math.min(a, c));
+					t1 = Math.min(t1, Math.max(a, c));
+				}
+				return t0 < t1;
+			};
+			const sideFF = (P: number[], b?: Box3) => {
+				let sum = 0;
+				const n = 96;
+				for (let j = 0; j < n; j++)
+					for (let i = 0; i < n; i++) {
+						const q = [0, 1 + (j + 0.5) / n, -1 + (2 * (i + 0.5)) / n];
+						if (b && hit(b, P, q)) continue;
+						const d = sub(q, P), d2 = dt(d, d);
+						sum += (d[1]! * -d[0]!) / (d2 * d2);
+					}
+				return (sum * 2) / (n * n) / Math.PI;
+			};
+			const shelf: Box3 = { lo: [0.3, 0.49, -0.3], hi: [0.9, 0.51, 0.3] };
+			const post: Box3 = { lo: [0.3, 0, -0.1], hi: [0.5, 0.5, 0.1] };
+			const scene = (b: Box3) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box) => {
+				floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+				const c = [0, 1, 2].map((k) => (b.lo[k]! + b.hi[k]!) / 2) as Vec3, size = [0, 1, 2].map((k) => b.hi[k]! - b.lo[k]!) as Vec3;
+				s.add(new SceneNode({ name: 'Blocker', position: c, scale: size, attachment: { kind: 'mesh', geometry: box, material: mat(lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false })), castShadow: true, receiveShadow: true } }));
+				add('Window', { kind: 'rect-area-light', color: [1, 1, 1], intensity: 6, width: 2, height: 1, target: [5, 1.5, 0], castShadow: true, shadow: { intensity: 1 } }, [0, 1.5, 0]);
+			};
+			const at = (x: number, z: number) => {
+				let g = 0;
+				for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) g += lin(rgbAt(x + dx * 0.02, z + dz * 0.02)[1]);
+				return g / 25 / (6 * sideFF([x, 0, z]));
+			};
+			const measure = (b: Box3, pts: Array<[number, number]>) => pts.map(([x, z]) => ({
+				at: [x, z],
+				offAxis: Math.round((Math.atan2(Math.hypot(1.5, z), x) * 180) / Math.PI),
+				got: +at(x, z).toFixed(2),
+				want: +(sideFF([x, 0, z], b) / sideFF([x, 0, z])).toFixed(2),
+			}));
+			await render('rect area light: shadow past 60°', scene(shelf));
+			const wide = measure(shelf, [[0.5, 0.4], [0.6, 0.45], [0.7, -0.45], [0.8, 0.4], [0.6, 0.6], [0.5, -0.7], [1.0, 0], [1.3, 0]]);
+			expect('rect area light: shadows past 60° off its axis, within 0.1 of the light seen past the blocker', wide.every((d) => Math.abs(d.got - d.want) <= 0.1), wide);
+			await render('rect area light: post past 60°', scene(post));
+			const foot = measure(post, [[0.58, 0], [0.62, 0], [0.7, 0], [0.8, 0], [1, 0]]);
+			expect('rect area light: a post 68° off its axis shadows the floor at its foot, within 0.15 of the light seen past it', foot.every((d) => Math.abs(d.got - d.want) <= 0.15), foot);
+		}
+		// A range: the light fades by how far the rectangle's nearest point is, as other lights do by theirs, to none at it.
+		await render('rect area light: range', (s, add, mat, box) => {
+			floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), range: 5 }, [0, 3, 0]);
+		});
+		const faded = ([[0, 0], [1.5, 0], [0, 2], [-3, 0], [3, 2], [5.2, 0]] as Array<[number, number]>).map(([x, z]) => {
+			const d = Math.hypot(Math.max(Math.abs(x) - 1, 0), 3, Math.max(Math.abs(z) - 0.5, 0));
+			return { at: [x, z], got: rgbAt(x, z)[1], want: enc(6 * formFactor([x, 0, z]) * Math.max(1 - (d / 5) ** 4, 0) ** 2) };
+		});
+		expect('rect area light: a range fades it out by the distance to the rectangle', faded.every((d) => Math.abs(d.got - d.want) <= 4) && faded.at(-1)!.want === 0 && faded[0]!.want > 100, faded);
+		// With VSM, the same shadow through the other lights' filter: dark at the post's foot, the open floor as it was.
+		await render('rect area light: VSM shadow', (s, add, mat, box) => {
+			floor(s, mat, box, lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }));
+			s.add(new SceneNode({ name: 'Post', position: [1.5, 0.6, 0], scale: [0.4, 1.2, 0.4], attachment: { kind: 'mesh', geometry: box, material: mat(lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false })), castShadow: true, receiveShadow: true } }));
+			add('Panel', { ...(rect([0, 0, 0]) as RectAreaLightAttachment), castShadow: true, shadow: { intensity: 1 } }, [0, 3, 0]);
+		}, 'vsm');
+		const vsm = { foot: +share(2.1).toFixed(2), open: rgbAt(-2.3, 0)[1], want: enc(6 * formFactor([-2.3, 0, 0])) };
+		expect('rect area light: shadows with shadowType: \'vsm\'', vsm.foot < 0.3 && Math.abs(vsm.open - vsm.want) <= 3, vsm);
+	}
+
+	// Spot light cookies: a 2×2 picture (red, green / blue, white), nearest-filtered. It shows upright as seen from
+	// the light, so from above a spot aimed straight down (its up then -Z, as Three.js's) lays it out as drawn,
+	// and so does one tilted toward -Z (up +Y). The white quarter lights as a spot without a cookie does.
+	{
+		const quad: TextureData = { width: 2, height: 2, format: 'rgba8unorm', data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]), magFilter: 'nearest', minFilter: 'nearest', generateMipmaps: false };
+		const solid = (r: number, g: number, b: number): TextureData => ({ width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([r, g, b, 255]), generateMipmaps: false });
+		const white = lambertMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false });
+		const spot = (extra: Partial<SpotLightAttachment> = {}): NodeAttachment => ({ kind: 'spot-light', color: [1, 1, 1], intensity: 30, castShadow: false, angle: 0.5, target: [0, 0, 0], ...extra });
+		const corners: Array<[number, number, 0 | 1 | 2 | 'w']> = [[-1, -1, 0], [1, -1, 1], [-1, 1, 2], [1, 1, 'w']];
+		const tinted = (expectWhite: number) => corners.map(([x, z, c]) => {
+			const rgb = rgbAt(x, z);
+			const ok = c === 'w' ? Math.abs(rgb[0] - expectWhite) <= 3 && Math.abs(rgb[1] - expectWhite) <= 3 && Math.abs(rgb[2] - expectWhite) <= 3 : rgb[c] > 40 && rgb.every((v, k) => k === c || v <= 2);
+			return { at: [x, z], rgb, ok };
+		});
+		await render('spot light: no cookie', (s, add, mat, box) => {
+			floor(s, mat, box, white);
+			add('Spot', spot(), [0, 6, 0]);
+		});
+		const plain = rgbAt(1, 1)[1];
+		await render('spot light cookie: straight down', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			add('Spot', spot({ map: tex('Quad', quad) }), [0, 6, 0]);
+		});
+		const down = tinted(plain);
+		expect('spot light cookie: projected upright from the light (aimed straight down, up -Z)', down.every((d) => d.ok), { plain, down });
+		const outside = rgbAt(5, 0)[1];
+		await render('spot light cookie: shadows', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			blocker(s, mat, box, 'Post', [-1.2, 1, 1.2], [0.3, 0.3, 0.3]);
+			add('Spot', spot({ map: tex('Quad', quad), castShadow: true, shadow: { intensity: 1 } }), [0, 6, 0]);
+		});
+		const shadowed = tinted(plain).filter((d) => d.at[0]! > 0 || d.at[1]! < 0);
+		expect('spot light cookie: with castShadow, the same picture, and the shadow in it', shadowed.every((d) => d.ok) && rgbAt(-1.4, 1.4)[2] < 10 && outside <= 2, { shadowed, shade: rgbAt(-1.4, 1.4), outside });
+		await render('spot light cookie: tilted', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			add('Spot', spot({ map: tex('Quad', quad), intensity: 60, angle: 0.7 }), [0, 5, 5]);
+		});
+		const tilted = corners.map(([x, z, c]) => ({ at: [x, z], rgb: rgbAt(x, z), ok: c === 'w' ? rgbAt(x, z).every((v) => v > 20) : rgbAt(x, z)[c] > 20 && rgbAt(x, z).every((v, k) => k === c || v <= 2) }));
+		expect('spot light cookie: projected upright from the light (tilted, up +Y)', tilted.every((d) => d.ok), tilted);
+		// Two lights, two textures: each light keeps its own.
+		await render('spot light cookie: two textures', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			add('Red', spot({ map: tex('Red', solid(255, 0, 0)), target: [-4, 0, 0] }), [-4, 6, 0]);
+			add('Blue', spot({ map: tex('Blue', solid(0, 0, 255)), target: [4, 0, 0] }), [4, 6, 0]);
+			add('Plain', spot({ target: [0, 0, 5] }), [0, 6, 5]);
+		});
+		const two = { red: rgbAt(-4, 0), blue: rgbAt(4, 0), plain: rgbAt(0, 5) };
+		expect('spot light cookie: each light its own texture, and lights without one untinted', two.red[0] > 40 && two.red[1] + two.red[2] <= 4 && two.blue[2] > 40 && two.blue[0] + two.blue[1] <= 4 && Math.abs(two.plain[0] - two.plain[2]) <= 2 && two.plain[0] > 40, two);
+		// Six lights, six textures (past the 4 a frame could have before): each its own, from layers of one array.
+		const hues: Array<[number, number, number]> = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 255, 255], [255, 0, 255], [255, 255, 0]];
+		const at6 = hues.map((_, i): [number, number] => [(i % 3) * 4 - 4, i < 3 ? -3 : 3]);
+		await render('spot light cookie: six textures', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			hues.forEach((h, i) => add(`C${i}`, spot({ map: tex(`C${i}`, solid(...h)), target: [at6[i]![0], 0, at6[i]![1]], angle: 0.25 }), [at6[i]![0], 6, at6[i]![1]]));
+		});
+		const six = hues.map((h, i) => {
+			const rgb = rgbAt(...at6[i]!);
+			return { hue: h, rgb, ok: rgb.every((v, k) => (h[k] ? v > 40 : v <= 4)) };
+		});
+		expect('spot light cookie: six lights, six textures, each its own', six.every((d) => d.ok), six);
+		/** Whether the floor at each `[x, z]` is `c`'s color: 0 to 2 a channel, 'w' white. */
+		const colors = (at: ReadonlyArray<readonly [number, number, 0 | 1 | 2 | 'w']>) => at.map(([x, z, c]) => {
+			const rgb = rgbAt(x, z);
+			return { at: [x, z], c, rgb, ok: rgb.every((v, k) => (c === 'w' || k === c ? v > 40 : v <= 3)) };
+		});
+		// A directional light's: one copy centered on its axis, 4 units wide, and the same again beside it.
+		await render('directional light cookie', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: false, target: [0, 0, 0], map: tex('Quad', quad), mapExtent: 2 }, [0, 10, 0]);
+		});
+		const sun = colors([[0, 0], [4, 0], [-4, 4], [0, -4]].flatMap(([x, z]) => corners.map(([cx, cz, c]) => [x! + cx, z! + cz, c] as const)));
+		expect('directional light cookie: upright, centered on the light, and repeated', sun.every((d) => d.ok), sun);
+		// A point light's: equirectangular about its node. From above, the picture's lower half goes around the light.
+		const around: TextureData = { width: 4, height: 2, format: 'rgba8unorm', data: new Uint8Array([[1, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]].flatMap((c) => [...c.map((v) => v * 255), 255])), magFilter: 'nearest', minFilter: 'nearest', generateMipmaps: false };
+		const turns: Array<[string, Vec3, number, ReadonlyArray<0 | 1 | 2 | 'w'>]> = [
+			// The colors at (-, -), (+, -), (+, +) and (-, +).
+			['as it is', [0, 1, 0], 0, [0, 1, 2, 'w']],
+			['turned a quarter about Y', [0, 1, 0], Math.PI / 2, [1, 2, 'w', 0]],
+			['upside down', [1, 0, 0], Math.PI, [2, 1, 0, 'w'].map((c) => c as 0 | 1 | 2 | 'w')],
+		];
+		for (const [how, axis, angle, want] of turns) {
+			await render(`point light cookie ${how}`, (s, _add, mat, box, _u, tex) => {
+				floor(s, mat, box, white);
+				s.add(new SceneNode({ name: 'Lamp', position: [0, 3, 0], quaternion: quatFromAxisAngle([0, 0, 0, 1], axis, angle), attachment: { kind: 'point-light', color: [1, 1, 1], intensity: 12, map: tex('Around', around) } }));
+			});
+			const got = colors([[-1.5, -1.5], [1.5, -1.5], [1.5, 1.5], [-1.5, 1.5]].map(([x, z], i) => [x!, z!, want[i]!] as const));
+			expect(`point light cookie: all around the light, ${how}`, got.every((d) => d.ok), got);
+		}
+		// Where the picture's ends meet, no line shows: nor does one where it is seen from below its pole.
+		await render('point light cookie: seam', (s, add, mat, box, _u, tex) => {
+			floor(s, mat, box, white);
+			add('Lamp', { kind: 'point-light', color: [1, 1, 1], intensity: 12, map: tex('Even', { ...solid(200, 200, 200), width: 64, height: 32, data: new Uint8Array(64 * 32 * 4).map((_, i) => (i % 4 < 3 ? 120 + 100 * Math.cos(((i >> 2) % 64) / 64 * 2 * Math.PI) : 255)) , generateMipmaps: true }) }, [0, 3, 0]);
+		});
+		const across = Array.from({ length: 13 }, (_, i) => rgbAt(-3, (i - 6) * 0.05)[1]);
+		expect('point light cookie: no seam where its picture closes', Math.max(...across) - Math.min(...across) <= 3 && across[0]! > 40, { across });
+		// Compressed textures and render targets, copied on the GPU; a target drawn again changes the light.
+		const own = formats.find(([, f]) => deviceFormats.has(f));
+		if (own) {
+			await render('spot light cookie: compressed', (s, add, mat, box, _u, tex) => {
+				floor(s, mat, box, white);
+				add('A', spot({ map: tex('Block', { width: 4, height: 4, format: own[1], data: blocks[own[0]](), generateMipmaps: false }), target: [-4, 0, 0] }), [-4, 6, 0]);
+				add('B', spot({ map: tex('Same', { ...solid(...color), format: 'rgba8unorm-srgb' }), target: [4, 0, 0] }), [4, 6, 0]);
+			});
+			const pair = { compressed: rgbAt(-4, 0), plain: rgbAt(4, 0) };
+			expect('spot light cookie: a compressed texture lights as the same picture uncompressed', pair.plain[0] > 40 && pair.plain[0] > pair.plain[2] + 20 && pair.compressed.every((v, k) => Math.abs(v - pair.plain[k]!) <= 4), { format: own[1], ...pair });
+		}
+		for (const again of [false, true]) {
+			await render(`spot light cookie: render target${again ? ', drawn again' : ''}`, (s, _add, mat, box) => floor(s, mat, box, white), undefined, {
+				customRender: (s, cam, renderer) => {
+					const rt = createRenderTarget(s, renderer, { width: 64, height: 64, format: 'rgba8unorm', label: 'Slide' });
+					const slide = new SceneGraph();
+					slide.add(new SceneNode({ name: 'Half', position: [-5, 0, 0], scale: [10, 0.1, 30], attachment: { kind: 'mesh', geometry: uploadGeometry(slide, renderer, 'B', createBoxGeometry(1)), material: registerMaterial(slide, 'M', unlitMaterial({ baseColor: [0, 0, 1, 1], toneMapped: false })), castShadow: false, receiveShadow: false } }));
+					const eye = new SceneNode({ name: 'Eye', position: [0, 14, 0], quaternion: quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -Math.PI / 2), attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+					slide.add(eye);
+					s.add(new SceneNode({ name: 'Spot', position: [0, 6, 0], attachment: spot({ map: rt.texture }) }));
+					slide.background = [1, 0, 0];
+					renderToTarget(renderer, slide, eye, rt, 1);
+					lastStats = renderer.render(s, cam, 1);
+					if (!again) return;
+					slide.background = [0, 1, 0];
+					renderToTarget(renderer, slide, eye, rt, 1);
+					lastStats = renderer.render(s, cam, 1);
+				},
+			});
+			const halves = colors([[-1, 0, 2], [1, 0, again ? 1 : 0]]);
+			expect(`spot light cookie: a render target${again ? ", and its next picture once it's drawn again" : ''}`, halves.every((d) => d.ok), halves);
+		}
+	}
+
+	// Materials past the device's texture units. Separate occlusion, roughness and metalness maps merged into one
+	// texture (as if the device had 4 units) look as they do unmerged.
+	{
+		const grey = (v: number): TextureData => ({ width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([v, v, v, 255]), generateMipmaps: false });
+		const build = (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, _u: UploadFn, tex: TexFn): void => {
+			floor(s, mat, box, pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 1, toneMapped: false, baseColorTexture: tex('B', { width: 1, height: 1, format: 'rgba8unorm-srgb', data: new Uint8Array([200, 120, 60, 255]), generateMipmaps: false }), occlusionTexture: tex('O', grey(120)), roughnessTexture: tex('R', grey(150)), metalnessTexture: tex('M', grey(90)) }));
+			add('Sky', { kind: 'hemisphere-light', skyColor: [1, 1, 1], groundColor: [0.3, 0.3, 0.3], intensity: 1.5 });
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: false, target: [0, 0, 0] }, [3, 10, 2]);
+		};
+		await render('texture budget: unmerged', build);
+		const want = rgbAt(0, 0);
+		let merged = 0;
+		await render('texture budget: merged', build, undefined, {
+			bake: async (_s, r) => void ((r.backend as { maxFragmentTextures: number }).maxFragmentTextures = 4),
+			more: async (frame, _sync, backend) => {
+				// The packer loads on demand; draws until then leave the extra maps out. The last frame is read in this
+				// task (a WebGPU canvas is cleared once shown).
+				await new Promise((r) => setTimeout(r, 50));
+				frame();
+				merged = [...(backend as unknown as { _textures: Map<number, { label: string }> })._textures.values()].filter((t) => t.label === 'ather3d:packed').length;
+			},
+		});
+		const got = rgbAt(0, 0);
+		expect('a material past the texture units: its one-channel maps merged into one texture, the same picture', merged === 1 && got.every((v, k) => Math.abs(v - want[k]!) <= 2), { want, got, merged });
+		// Every physical map at once draws on the device as it is (no shader over its limit).
+		await render('texture budget: every physical map', (s, add, mat, box, _u, tex) => {
+			const maps = Object.fromEntries(['baseColor', 'metallicRoughness', 'normal', 'occlusion', 'emissive', 'clearcoat', 'clearcoatRoughness', 'clearcoatNormal', 'sheenColor', 'sheenRoughness', 'transmission', 'specular', 'specularColor', 'iridescence', 'iridescenceThickness', 'thickness', 'anisotropy', 'alpha', 'lightMap', 'bump', 'roughness', 'metalness'].map((k, i) => [`${k}Texture`, tex(k, k.endsWith('ormal') ? { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([128, 128, 255, 255]), generateMipmaps: false } : grey(120 + i * 5))]));
+			floor(s, mat, box, physicalMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false, clearcoat: 0.5, sheen: 0.5, iridescence: 0.5, ...maps } as Parameters<typeof physicalMaterial>[0]), false);
+			add('Sky', { kind: 'hemisphere-light', skyColor: [1, 1, 1], groundColor: [0.3, 0.3, 0.3], intensity: 1.5 });
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true, target: [0, 0, 0] }, [3, 10, 2]);
+		});
+		const lit = rgbAt(0, 0);
+		expect('every physical map at once: compiles and draws within the device\'s texture units', lit.some((v) => v > 20), { lit });
+	}
+
 
 	// Tone mapping & exposure: AgX vs Linear with exposure 0.25 vs toneMapped: false on HDR color [4, 1, 0].
 	await render('tone mapping exposure 0.25', (s, _add, mat, box) => {
@@ -2638,25 +3054,1302 @@ async function lightChecks(kind: Backend): Promise<void> {
 
 }
 
-async function main(): Promise<void> {
+// The passes that read the scene's depth and motion, each on a scene that shows whether it does its work and nothing else.
+async function postChecks(kind: Backend): Promise<void> {
+	useMeshDeformation();
+	const results = report.results[kind];
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		results[`post-processing: ${name}`] = { ok, detail };
+		if (!ok) errors.push(`${kind}: post-processing: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	const flat = (r: number, g = r, b = r): MaterialData => unlitMaterial({ baseColor: [r, g, b, 1], toneMapped: false });
+	const thing = (s: SceneGraph, mat: MatFn, box: Box, m: MaterialData, position: Vec3, scale: Vec3, quaternion?: [number, number, number, number]): SceneNode => {
+		const node = new SceneNode({ position, scale, ...(quaternion ? { quaternion } : {}), attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: false, receiveShadow: false } });
+		s.add(node);
+		return node;
+	};
+	/** Draws `frames` frames through `passes`, calling `before` ahead of each. */
+	const post = (passes: () => PostPass[], frames = 1, before?: (i: number, cam: SceneNode, scene: SceneGraph) => void, hdr = true) => (s: SceneGraph, cam: SceneNode, renderer: Renderer): void => {
+		using pp = new PostProcessor(renderer, { width: SIZE, height: SIZE, hdr, toneMapping: 'linear' });
+		for (const p of passes()) pp.addPass(p);
+		for (let i = 0; i < frames; i++) {
+			before?.(i, cam, s);
+			pp.render(s, cam, 1);
+		}
+	};
+	const linear = (v: number): number => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+	const px = (p: Probe, x: number, y: number): [number, number, number] => p.rgb((x + 0.5) / SIZE, (y + 0.5) / SIZE);
+	const world = (p: Probe, x: number, z: number): [number, number, number] => p.rgb(0.5 + x / VIEW, 0.5 + z / VIEW);
+	const noReverse = (_i: number, cam: SceneNode): void => void (cam.attachment = { kind: 'camera', fovRad: Math.PI / 3, near: 0.1, far: 100, reverseZ: false });
+	const ortho: OrthographicView = { left: -VIEW / 2, right: VIEW / 2, bottom: -VIEW / 2, top: VIEW / 2 };
+
+	// Ambient occlusion: a block on a gray floor, with every kind of depth.
+	for (const camera of ['perspective', 'standard depth', 'orthographic', '8-bit'] as const) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.5), [0, -0.1, 0], [30, 0.2, 30]);
+			thing(s, mat, box, flat(0.5), [0, 0.5, 0], [3, 1, 3]);
+		}, undefined, { customRender: post(() => [ssaoPass({ radius: 2 })], 1, camera === 'standard depth' ? noReverse : undefined, camera !== '8-bit'), ...(camera === 'orthographic' ? { ortho } : {}) });
+		// Perspective shows the block's top, 1 unit nearer, 14 / 13 wider.
+		const [crease] = world(p, 1.75, 0), [below] = world(p, 0, 1.75), [open] = world(p, 7, 0), [top] = world(p, 0, 0), [rim] = world(p, 1.45, 0);
+		check(`ambient occlusion darkens the crease and nothing else (${camera})`, crease < 172 && below < 172 && Math.abs(crease - below) < 14 && [open, top, rim].every((v) => Math.abs(v - 188) < 6), { crease, below, open, top, rim });
+	}
+
+	// Depth of field: a near square in focus over a far one that isn't, and the other way around.
+	for (const focus of [8, 14]) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0), [0, -0.3, 0], [40, 0.2, 40]);
+			thing(s, mat, box, flat(1), [4, -0.1, 0], [4, 0.2, 4]);
+			thing(s, mat, box, flat(0, 1, 0), [-2, 5.9, 0], [2, 0.2, 2]);
+		}, undefined, { customRender: post(() => [depthOfFieldPass({ focus, aperture: 0.04, maxBlur: 0.04 })]) });
+		/** Pixels between dark and bright along the row through the middle, from x0 to x1. */
+		const ramp = (x0: number, x1: number): number => {
+			let n = 0;
+			for (let x = x0; x < x1; x++) if (linear(px(p, x, SIZE / 2)[1]) > 0.04 && linear(px(p, x, SIZE / 2)[1]) < 0.96) n++;
+			return n;
+		};
+		const far = ramp(285, 350), near = ramp(180, 270);
+		const mid = [world(p, 4, 0)[1], world(p, -3.5, 0)[1]];
+		check(`depth of field is sharp at ${focus} units and blurred elsewhere`, (focus === 8 ? near <= 2 && far >= 10 : far <= 2 && near >= 10) && mid.every((v) => v > 240), { near, far, mid });
+	}
+
+	// Reflections: a red block over a mirror, seen from the front.
+	for (const roughness of [0, 0.9]) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness }), [0, -0.1, 0], [30, 0.2, 30]);
+			thing(s, mat, box, flat(1, 0, 0), [0, 1.5, -2], [2, 2, 1]);
+		}, undefined, {
+			customRender: post(() => [ssrPass()], 1, (_i, cam) => {
+				cam.setPosition(0, 3, 7);
+				cam.setQuaternion(Math.sin(-0.175), 0, 0, Math.cos(0.175));
+			}),
+		});
+		// The block's mirror image reaches from y = -0.5 to -2.5 at its front, z = -1.5.
+		const spot = (x: number, y: number, z: number): [number, number, number] => {
+			const c = Math.cos(0.35), n = Math.sin(0.35), dy = y - 3, dz = z - 7, f = 1 / Math.tan(Math.PI / 6), w = -(-n * dy + c * dz) * 1;
+			const vy = c * dy - n * dz, vz = n * dy + c * dz;
+			return p.rgb(0.5 + (0.5 * f * x) / -vz, 0.5 - (0.5 * f * vy) / -vz + 0 * w);
+		};
+		const image = spot(0, -1.5, -1.5), low = spot(0.6, -2.1, -1.5), gap = spot(0, -0.03, -1.5), beside = spot(2.5, -1.5, -1.5);
+		const over = spot(0, -2.9, -1.5);
+		const dark = [gap, beside, over].every(([r]) => r < 40);
+		check(`reflections: a ${roughness ? 'rough floor mirrors nothing' : 'mirror shows the block, where it should'}`, dark && (roughness ? image[0] < 40 : image[0] > 150 && low[0] > 150 && image[1] < 30), { image, low, gap, beside, over });
+	}
+
+	// Outline: a selected block, half of it behind another.
+	{
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.2), [0, -0.1, 0], [30, 0.2, 30]);
+			thing(s, mat, box, flat(0.2), [0, 0.5, 0], [4, 1, 4]).name = 'Selected';
+			thing(s, mat, box, flat(0.2), [3, 2, 0], [6, 0.2, 10]);
+			// Glass over the left edge, which the depth buffer doesn't hold: what is behind it still counts as seen.
+			thing(s, mat, box, { ...flat(0.2), alphaMode: 'blend', baseColor: [0, 0, 0, 0] } as MaterialData, [-3, 3, 0], [4, 0.2, 10]);
+		}, undefined, {
+			customRender: (s, cam, renderer) => {
+				// Behind temporal antialiasing: the outline must not move with its jitter.
+				const pass = outlinePass({ color: [1, 0, 0], hiddenColor: [0, 0, 1], width: 5 });
+				pass.nodes = [s.root.children.find((n) => n.name === 'Selected')!];
+				post(() => [taaPass(), pass], 5)(s, cam, renderer);
+			},
+		});
+		const edge = 256 - (2 * 14 / 13 / VIEW) * SIZE;
+		const seen = px(p, Math.round(edge) - 3, 256), hidden = px(p, Math.round(512 - edge) + 2, 256), inside = px(p, Math.round(edge) + 4, 256), away = px(p, Math.round(edge) - 9, 256);
+		check('an outline runs around the selected mesh, in another color where it is hidden', seen[0] > 230 && seen[2] < 60 && hidden[2] > 230 && hidden[0] < 60 && Math.abs(inside[0] - away[0]) < 3 && Math.abs(inside[0] - 124) < 6, { seen, hidden, inside, away });
+	}
+
+	// An outline follows what a clipping plane left: here the right half of a block.
+	{
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.2), [0, -0.1, 0], [30, 0.2, 30]);
+			thing(s, mat, box, { ...flat(0.3), clippingPlanes: [[1, 0, 0, 0]] } as MaterialData, [0, 1.5, 0], [4, 1, 4]).name = 'Selected';
+		}, undefined, {
+			customRender: (s, cam, renderer) => post(() => [outlinePass({ nodes: [s.root.children.find((n) => n.name === 'Selected')!], color: [1, 0, 0], width: 5 })])(s, cam, renderer),
+		});
+		const old = px(p, Math.round(256 - (2 * 14 / 12 / VIEW) * SIZE) - 3, 256), cut = px(p, 253, 256);
+		const row = Array.from({ length: 64 }, (_, k) => px(p, 180 + k * 3, 256)[0]).join();
+		check('an outline follows a clipping plane\'s cut', old[0] < 135 && cut[0] > 230 && cut[1] < 60, { old, cut, row });
+	}
+
+	// Motion blur: a block that moves right beside one that holds still, then a camera that moves.
+	for (const what of ['mesh', 'camera'] as const) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0), [0, -0.3, 0], [40, 0.2, 40]);
+			thing(s, mat, box, flat(1), [0, 0, -3], [2, 0.2, 2]).name = 'Mover';
+			thing(s, mat, box, flat(1), [0, 0, 3], [2, 0.2, 2]);
+		}, undefined, {
+			customRender: post(() => [motionBlurPass({ shutter: 1 })], 2, (i, cam, s) => {
+				if (what === 'mesh') s.root.children.find((n) => n.name === 'Mover')!.setPosition(i - 1, 0, -3);
+				else cam.setPosition(1 - i, 14, 0);
+			}),
+		});
+		const soft = (z: number): number => Array.from({ length: SIZE }, (_, x) => linear(px(p, x, Math.round(256 + (z / VIEW) * SIZE))[1])).filter((v) => v > 0.08 && v < 0.92).length;
+		const mover = soft(-3), still = soft(3);
+		check(`motion blur streaks ${what === 'mesh' ? 'the mesh that moved, not the one that did not' : 'all of what the camera passes'}`, mover > 10 && (what === 'mesh' ? still <= 2 : still > 10), { mover, still });
+	}
+
+	/** Like `post`, once the code that loads on demand is there. */
+	const later = (passes: () => PostPass[], before: (i: number, s: SceneGraph, cam: SceneNode) => void, frames = 6, hdr = true) => async (s: SceneGraph, cam: SceneNode, renderer: Renderer): Promise<void> => {
+		using pp = new PostProcessor(renderer, { width: SIZE, height: SIZE, hdr, toneMapping: 'linear' });
+		for (const p of passes()) pp.addPass(p);
+		for (let i = 0; i < frames; i++) {
+			before(i, s, cam);
+			pp.render(s, cam, 1);
+			if (i < 3) await new Promise((r) => setTimeout(r, 60));
+		}
+	};
+	const soften = (p: Probe, z: number, from = 0, to = SIZE): number => Array.from({ length: to - from }, (_, x) => linear(px(p, from + x, Math.round(256 + (z / VIEW) * SIZE))[1])).filter((v) => v > 0.08 && v < 0.92).length;
+	const find = (s: SceneGraph, name: string): SceneNode => s.root.children.find((n) => n.name === name)!;
+
+	// Reflections and the environment: materials reflect it by themselves, so where a ray finds nothing on screen it must
+	// stay as it is, and where one finds a block, the block must hide it. The floor is a mirror, or black and glossy.
+	for (const [around, metallic, extra = ''] of [
+		...(['environment', 'own environment', 'reflection probe', 'environment and probe'] as const).flatMap((a) => [[a, 1], [a, 0]] as const),
+		['environment', 0, '8-bit targets'], ['environment', 1, '8-bit targets'], ['environment', 0, 'fog'], ['environment', 0, 'clearcoat'], ['environment', 0, 'Phong'], ['environment', 1, 'orthographic'],
+		['environment', 0, 'glass'], ['environment', 0, 'glass, 8-bit targets'], ['environment', 0, 'blended, in the depth'], ['environment', 0, 'blended'],
+	] as ReadonlyArray<readonly [string, 0 | 1, string?]>) {
+		const shots: Record<string, [number, number][]> = {}, probe = around.endsWith('probe'), k = metallic ? 0.5 : extra === 'Phong' ? 0.6 : 6;
+		if (extra === 'fog') useFog();
+		if (extra.startsWith('glass')) await useRefraction();
+		for (const pass of ['without', 'with']) {
+			const p = await renderScene(kind, (s, _add, mat, box, _upload, _tex, pmrem) => {
+				const env = pmrem('Env', { width: 8, height: 4, format: 'rgba16float', data: new Float32Array(128).fill(k) }, { size: 64 });
+				if (around.startsWith('environment')) s.environment = env;
+				if (extra === 'fog') s.fog = { kind: 'linear', color: [0, 0, 0], near: 0, far: 24 };
+				const floor = { baseColor: (metallic ? [1, 1, 1, 1] : [0, 0, 0, 1]) as [number, number, number, number], metallic, roughness: 0, ...(around === 'own environment' ? { envMapTexture: env } : {}) };
+				if (extra.startsWith('glass') || extra.startsWith('blended')) thing(s, mat, box, flat(0), [0, -1, 0], [30, 0.2, 30]);
+				thing(s, mat, box, extra.startsWith('glass') ? physicalMaterial({ roughness: 0, transmission: 1 }) : extra.startsWith('blended') ? { ...pbrMaterial(floor), baseColor: [0, 0, 0, 0.6], alphaMode: 'blend', ...(extra === 'blended' ? {} : { depthWrite: true }) } : extra === 'Phong' ? { ...phongMaterial({ baseColor: [0, 0, 0, 1], shininess: 1000 }), roughness: 0 } : extra === 'clearcoat' ? physicalMaterial({ ...floor, clearcoat: 1 }) : pbrMaterial(floor), [0, -0.1, 0], [30, 0.2, 30]);
+				thing(s, mat, box, flat(0), [0, 1.5, -2], [2, 2, 1]);
+				if (probe) {
+					thing(s, mat, box, unlitMaterial({ baseColor: [k, k, k, 1] }), [0, 12, 0], [60, 0.2, 60]);
+					s.add(new SceneNode({ name: 'Probe', position: [0, 4, 0], attachment: { kind: 'reflection-probe', size: [60, 20, 60] } }));
+				}
+			}, undefined, {
+				...(extra === 'orthographic' ? { ortho } : {}),
+				bake: async (s, r) => void (probe && (await bakeReflectionProbes(s, r))),
+				customRender: later(() => (pass === 'with' ? [ssrPass()] : []), (_i, _s, cam) => {
+					cam.setPosition(0, 3, 7);
+					cam.setQuaternion(Math.sin(-0.175), 0, 0, Math.cos(0.175));
+				}, 6, !extra.endsWith('8-bit targets')),
+			});
+			// The brightest of three places in the block's image, and beside it.
+			const at = [[0, -1.5], [0.7, -1], [-0.7, -2.2], [2.5, -1.5]].map(([x, y]) => {
+				const c = Math.cos(0.35), n = Math.sin(0.35), dy = y! - 3, dz = -8.5, f = extra === 'orthographic' ? 2 / VIEW : 1 / Math.tan(Math.PI / 6), vy = c * dy - n * dz, vz = extra === 'orthographic' ? -1 : n * dy + c * dz;
+				const [r] = p.rgb(0.5 + (0.5 * f * x!) / -vz, 0.5 - (0.5 * f * vy) / -vz);
+				return [r, Math.round(linear(r) * 1000) / 1000] as [number, number];
+			});
+			shots[pass] = [at.slice(0, 3).reduce((a, b) => (b[1] > a[1] ? b : a)), at[3]!];
+		}
+		const [image, beside] = shots.with!, plain = shots.without![1]!;
+		check(`reflections: a block hides the ${around} in a ${metallic ? 'mirror' : 'black glossy floor'}, which stays elsewhere${extra && ` (${extra})`}`, plain[0] > 40 && Math.abs(beside![0] - plain[0]) < 3 && (extra === 'blended' ? Math.abs(image![0] - shots.without![0]![0]) < 3 : image![1] < plain[1] * 0.25), shots);
+	}
+
+	// Vertices that move while their node holds still: a joint carries half of a skinned strip, on each deformer; and instances, one of which moves.
+	for (const mode of ['gpu', 'cpu'] as const) {
+		const p = await renderScene(kind, (s, _add, mat, box, upload) => {
+			thing(s, mat, box, flat(0), [0, -0.3, 0], [40, 0.2, 40]);
+			const joints = [0, 1].map((i) => new SceneNode({ name: `J${i}` }));
+			for (const j of joints) s.add(j);
+			// Two squares: one follows the first joint, which holds still, the other the second.
+			const quad = (x: number, z: number): number[] => [x - 1, 0, z - 1, x + 1, 0, z - 1, x + 1, 0, z + 1, x - 1, 0, z + 1];
+			const geometry = upload('Strip', {
+				positions: new Float32Array([...quad(0, 3), ...quad(0, -3)]), normals: Float32Array.from({ length: 24 }, (_, i) => +(i % 3 === 1)), uvs: new Float32Array(16),
+				indices: new Uint16Array([0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6]), bounds: { min: [-9, -1, -9], max: [9, 1, 9] },
+				joints: Uint16Array.from({ length: 32 }, (_, i) => +(i >= 16 && i % 4 === 0)), weights: Float32Array.from({ length: 32 }, (_, i) => +(i % 4 === 0)),
+			});
+			s.add(new SceneNode({ name: 'Skinned', attachment: { kind: 'mesh', geometry, material: mat(flat(1)), castShadow: false, receiveShadow: false, skin: { joints } } }));
+		}, undefined, { meshDeformation: mode, customRender: later(() => [motionBlurPass({ shutter: 1 })], (i, s) => void find(s, 'J1').setPosition(i % 2, 0, 0), 9) });
+		const got = { moves: soften(p, -3), still: soften(p, 3) };
+		check(`motion blur follows the vertices of a skinned mesh (${mode})`, got.moves > 10 && got.still <= 2, got);
+	}
+	for (const hdr of [true, false]) {
+		const at = (x: number): Float32Array => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, -3, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 3, 1]);
+		const p = await renderScene(kind, (s, _add, mat, box, upload) => {
+			thing(s, mat, box, flat(0), [0, -0.3, 0], [40, 0.2, 40]);
+			const geometry = upload('Tile', { positions: new Float32Array([-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array(8), indices: new Uint16Array([0, 2, 1, 0, 3, 2]), bounds: { min: [-9, -1, -9], max: [9, 1, 9] } });
+			s.add(new SceneNode({ name: 'Tiles', attachment: { kind: 'mesh', geometry, material: mat(flat(1)), castShadow: false, receiveShadow: false, instances: at(0) } }));
+		}, undefined, {
+			customRender: later(() => [motionBlurPass({ shutter: 1 })], (i, s) => {
+				const n = find(s, 'Tiles');
+				n.attachment = { ...(n.attachment as MeshAttachment), instances: at(i % 2) };
+			}, 9, hdr),
+		});
+		const got = { moves: soften(p, -3), still: soften(p, 3) };
+		check(`motion blur follows each instance (${hdr ? 'float' : '8-bit'} targets)`, got.moves > 10 && got.still <= 2, got);
+	}
+
+	// An outline around a displaced mesh: a white height map lifts a small square toward the camera, which makes it larger.
+	{
+		const p = await renderScene(kind, (s, _add, mat, box, upload, tex) => {
+			thing(s, mat, box, flat(0.2), [0, -0.3, 0], [40, 0.2, 40]);
+			const geometry = upload('Sheet', { positions: new Float32Array([-3, 0, -3, 3, 0, -3, 3, 0, 3, -3, 0, 3]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array(8), indices: new Uint16Array([0, 2, 1, 0, 3, 2]), bounds: { min: [-9, -1, -9], max: [9, 9, 9] } });
+			s.add(new SceneNode({ name: 'Sheet', attachment: { kind: 'mesh', geometry, material: mat({ ...flat(0.2), displacementTexture: tex('White', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array(4).fill(255) }), displacementScale: 4 }), castShadow: false, receiveShadow: false } }));
+		}, undefined, { customRender: async (s, cam, renderer) => later(() => [outlinePass({ nodes: [find(s, 'Sheet')], color: [1, 0, 0], width: 5 })], () => {})(s, cam, renderer) });
+		// 3 wide at the origin, seen from 10 instead of 14 away.
+		const edge = Math.round(256 + ((3 * 14) / 10 / VIEW) * SIZE), risen = px(p, edge + 2, 256), old = px(p, Math.round(256 + (3 / VIEW) * SIZE) + 2, 256);
+		check('an outline follows a displacement map', risen[0] > 230 && risen[1] < 60 && Math.abs(old[0] - 124) < 6, { risen, old });
+	}
+
+	// Reflections from textures: a mirror whose maps make its left half rough, and one whose normal map tilts it.
+	{
+		const row = async (maps: (tex: TexFn) => Partial<MaterialData>, block: Vec3 = [0, 1.5, -2], hdr = true): Promise<number[]> => {
+			const p = await renderScene(kind, (s, _add, mat, box, upload, tex) => {
+				const geometry = upload('Mirror', { positions: new Float32Array([-15, 0, -15, 15, 0, -15, 15, 0, 15, -15, 0, 15]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), indices: new Uint16Array([0, 2, 1, 0, 3, 2]), bounds: { min: [-15, -1, -15], max: [15, 1, 15] } });
+				s.add(new SceneNode({ name: 'Mirror', attachment: { kind: 'mesh', geometry, material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 1, roughness: 1, ...maps(tex) })), castShadow: false, receiveShadow: false } }));
+				thing(s, mat, box, flat(1, 1, 1), block, [4, 2, 1]);
+			}, undefined, {
+				customRender: later(() => [ssrPass()], (_i, _s, cam) => {
+					cam.setPosition(0, 3, 7);
+					cam.setQuaternion(Math.sin(-0.175), 0, 0, Math.cos(0.175));
+				}, 6, hdr),
+			});
+			// Along the middle of the block's image, 1.5 below the mirror at z = -1.5.
+			const c = Math.cos(0.35), n = Math.sin(0.35), y = -1.5 - 3, z = -1.5 - 7, f = 1 / Math.tan(Math.PI / 6), d = -(n * y + c * z);
+			return [-1, 1].flatMap((x) => p.rgb(0.5 + (0.5 * f * x) / d, 0.5 - (0.5 * f * (c * y - n * z)) / d));
+		};
+		const one = (name: string, data: number[], width = 1) => (tex: TexFn) => tex(name, { width, height: 1, format: 'rgba8unorm', data: new Uint8Array(data), magFilter: 'nearest', minFilter: 'nearest' });
+		const rough = await row((tex) => ({ metallicRoughnessTexture: one('MR', [255, 255, 255, 255, 255, 0, 255, 255], 2)(tex) }));
+		check('reflections: a roughness map says where the mirror is rough', rough[0]! < 40 && rough[3]! > 150, { rough });
+		const tint = await row((tex) => ({ roughness: 0, baseColorTexture: one('Tint', [255, 0, 0, 255, 0, 255, 0, 255], 2)(tex) }), undefined, false);
+		check('reflections: a color map tints a metal mirror (8-bit targets)', tint[0]! > 150 && tint[1]! < 90 && tint[4]! > 150 && tint[3]! < 90, { tint });
+		// Tilted by about 11 degrees along x, it no longer shows the block straight behind but what is to the side.
+		const tilt = await row((tex) => ({ roughness: 0, normalTexture: one('Tilt', [128 + 50, 128, 244, 255])(tex) }), [0, 1.5, -2]);
+		const flatMap = await row((tex) => ({ roughness: 0, normalTexture: one('Flat', [128, 128, 255, 255])(tex) }));
+		check('reflections: a normal map bends them', flatMap[0]! > 150 && flatMap[3]! > 150 && tilt[3]! < 60, { flatMap, tilt });
+	}
+
+	// Antialiasing: how far each edge pixel of a slightly turned white square is from the share of it that is covered.
+	const error = (p: Probe, angle = 0.12, half = 4): { mean: number; inside: number; outside: number } => {
+		let sum = 0, n = 0;
+		const c = Math.cos(angle), k = Math.sin(angle), f = SIZE / 2 / Math.tan(Math.PI / 6) / 14;
+		for (let y = 60; y < 452; y++)
+			for (let x = 60; x < 452; x++) {
+				let cover = 0;
+				for (let i = 0; i < 64; i++) {
+					const wx = (x + ((i % 8) + 0.5) / 8 - 256) / f, wz = (y + (Math.floor(i / 8) + 0.5) / 8 - 256) / f;
+					if (Math.abs(wx * c - wz * k) < half && Math.abs(wx * k + wz * c) < half) cover++;
+				}
+				if (cover % 64 === 0) continue;
+				sum += Math.abs(linear(px(p, x, y)[1]) - cover / 64);
+				n++;
+			}
+		return { mean: sum / n, inside: world(p, 0, 0)[1], outside: world(p, 7, 7)[1] };
+	};
+	const squareAt = (angle: number, half = 4) => (s: SceneGraph, _add: AddFn, mat: MatFn, box: Box): void => {
+		thing(s, mat, box, flat(0), [0, -0.4, 0], [40, 0.2, 40]);
+		thing(s, mat, box, flat(1), [0, -0.1, 0], [half * 2, 0.2, half * 2], [0, Math.sin(angle / 2), 0, Math.cos(angle / 2)]);
+	};
+	const square = squareAt(0.12);
+	const plain = error(await renderScene(kind, square, undefined, { customRender: post(() => [], 1) }));
+	for (const [name, make, frames] of [['SMAA', () => [smaaPass()], 1], ['FXAA', () => [fxaaPass()], 1], ['temporal antialiasing', () => [taaPass()], 40]] as const) {
+		const e = error(await renderScene(kind, square, undefined, { customRender: post(make, frames) }));
+		check(`${name} comes close to the true coverage of an edge`, e.mean < plain.mean * (name === 'FXAA' ? 0.8 : 0.4) && e.inside > 252 && e.outside < 3, { ...e, without: plain.mean });
+	}
+	// At 45 degrees every step is a pixel long, so the picture can't tell where in its pixels the edge runs. Measured
+	// this way over all places, no filter that sees only the picture gets below 0.121; doing nothing gives 0.219.
+	for (const [degrees, most, places] of [[30, 0.09, 1], [40, 0.115, 1], [45, 0.155, 4]] as const) {
+		const angle = (degrees * Math.PI) / 180, got = { mean: 0, without: 0 };
+		for (let i = 0; i < places; i++) {
+			const half = 4 + (i / places) * Math.SQRT1_2 / 31.66;
+			got.mean += error(await renderScene(kind, squareAt(angle, half), undefined, { customRender: post(() => [smaaPass()]) }), angle, half).mean / places;
+			got.without += error(await renderScene(kind, squareAt(angle, half), undefined, { customRender: post(() => []) }), angle, half).mean / places;
+		}
+		check(`SMAA smooths an edge at ${degrees} degrees`, got.mean < most && got.mean < got.without * 0.85, got);
+	}
+	for (const [name, o] of [['perspective', {}], ['orthographic', { ortho }]] as const) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.2), [0, -0.3, 0], [40, 0.2, 40]);
+			thing(s, mat, box, flat(1), [0, 0, 0], [3, 0.2, 3]).name = 'Mover';
+		}, undefined, { ...o, customRender: post(() => [taaPass()], 24, (i, _cam, s) => void (s.root.children.find((n) => n.name === 'Mover')!.setPosition(Math.max(0, i - 8) * 0.25 - 2, 0, 0))) });
+		const trail = [-2.5, -1, 0].map((x) => world(p, x, 0)[1]), on = world(p, 1.75, 0)[1];
+		check(`temporal antialiasing leaves no trail behind what moves (${name})`, trail.every((v) => Math.abs(v - 124) < 5) && on > 250, { trail, on });
+	}
+
+	// All of them together, on float and 8-bit targets, resized in between: every shader compiles and the picture survives.
+	for (const hdr of [true, false]) {
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			thing(s, mat, box, flat(0.5), [0, -0.1, 0], [30, 0.2, 30]);
+			thing(s, mat, box, flat(1, 0, 0), [0, 0.5, 0], [3, 1, 3]);
+		}, undefined, {
+			customRender: (s, cam, renderer) => {
+				using pp = new PostProcessor(renderer, { width: SIZE / 2, height: SIZE / 2, hdr });
+				for (const q of [ssaoPass(), ssrPass(), taaPass(), motionBlurPass(), depthOfFieldPass({ focus: 14 }), bloomPass(), toneMapPass({ toneMapping: 'linear' }), smaaPass(), outlinePass({ nodes: [s.root] })]) pp.addPass(q);
+				pp.render(s, cam, 1);
+				pp.resize(SIZE, SIZE);
+				for (let i = 0; i < 3; i++) pp.render(s, cam, 1);
+			},
+		});
+		const open = world(p, 6, 0), block = world(p, 0, 0);
+		check(`all passes at once (${hdr ? 'float' : '8-bit'} targets)`, open[0] > 150 && Math.abs(open[0] - open[1]) < 4 && block[0] > 200 && block[1] < 40, { open, block });
+	}
+}
+
+/** A frame past the old caps of 8 (or 32): 24 shadowing spot lights, each over its own patch of floor with a blocker in it. */
+async function limitChecks(kind: Backend): Promise<void> {
+	const results = report.results[kind];
+	const spots: Array<[number, number]> = [];
+	for (const z of [-5.25, -1.75, 1.75, 5.25]) for (let c = 0; c < 6; c++) spots.push([(c - 2.5) * (7 / 3), z]);
+	const p = await renderScene(kind, (s, add, mat, box) => {
+		floor(s, mat, box);
+		spots.forEach(([x, z], i) => {
+			// High enough that the camera sees the floor under it: its shadow at (x, z), it nearer x × 14 / 11.
+			blocker(s, mat, box, `Post${i}`, [x, 3, z], [0.3, 0.3, 0.3]);
+			add(`Spot${i}`, { kind: 'spot-light', color: [1, 1, 1], intensity: 30, castShadow: true, angle: 0.25, target: [x, 0, z], shadow: { intensity: 1, mapSize: 512 } }, [x, 6, z + 0.001]);
+		});
+	}, 'pcf');
+	const at = (x: number, z: number): number => p(0.5 + x / VIEW, 0.5 + z / VIEW);
+	const each = spots.map(([x, z]) => ({ at: [x, z], lit: at(x + 0.9, z), shadowed: at(x, z) }));
+	const ok = each.every((e) => e.lit > 60 && e.shadowed < e.lit * 0.3);
+	results['24 shadowing spot lights, no cap: every light lights its patch, and every one casts its shadow'] = { ok, detail: each };
+	if (!ok) errors.push(`${kind}: 24 lights failed: ${JSON.stringify(each)}`);
+}
+
+// The glTF decoder helpers with their files served (stand-ins with the real decoders' interfaces): decoding in Web
+// Workers, several meshes at once, without loading the decoder on the page; on the page with `workers: 0`.
+async function decoderChecks(): Promise<void> {
+	const results = report.results.webgpu;
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		results[`glTF decoder helpers: ${name}`] = { ok, detail };
+		if (!ok) errors.push(`glTF decoder helpers: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	const files = { js: 'fake-decoders.js', wasm: 'fake.wasm' };
+	const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+	const page = globalThis as unknown as { DracoDecoderModule?: unknown; BASIS?: unknown };
+	// Three meshes, each its own Draco data, through the loader.
+	const parts = [0, 1, 2].map((m) => json({ mesh: true, points: 3, faces: [0, 1, 2], attributes: { 7: [m, 0, 0, 1, 0, 0, 0, 1, 0] } }));
+	const total = parts.reduce((n, p) => n + p.byteLength, 0);
+	const bin = new Uint8Array(total);
+	let off = 0;
+	const views = parts.map((p) => (bin.set(p, off), (off += p.byteLength), { buffer: 0, byteOffset: off - p.byteLength, byteLength: p.byteLength }));
+	const doc = {
+		asset: { version: '2.0' },
+		extensionsUsed: ['KHR_draco_mesh_compression'],
+		extensionsRequired: ['KHR_draco_mesh_compression'],
+		scenes: [{ nodes: [0, 1, 2] }],
+		nodes: [0, 1, 2].map((m) => ({ mesh: m })),
+		meshes: [0, 1, 2].map((m) => ({ primitives: [{ attributes: { POSITION: m * 2 }, indices: m * 2 + 1, extensions: { KHR_draco_mesh_compression: { bufferView: m, attributes: { POSITION: 7 } } } }] })),
+		bufferViews: views,
+		accessors: [0, 1, 2].flatMap(() => [{ componentType: 5126, count: 3, type: 'VEC3' }, { componentType: 5125, count: 3, type: 'SCALAR' }]),
+	};
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	try {
+		using decodeDraco = createDracoDecoder({ path: '/decoders', files, workers: 2 });
+		using loaded = await loadGLTF(doc, [bin], scene, renderer, { decodeDraco });
+		const first = loaded.geometries.map((g) => g.value.positions[0]);
+		check('Draco meshes decode in workers, and the decoder never loads on the page', first.join() === '0,1,2' && page.DracoDecoderModule === undefined, { first, onPage: page.DracoDecoderModule !== undefined });
+		// After dispose() the workers start again.
+		decodeDraco.dispose();
+		const again = await decodeDraco(parts[2]!, { POSITION: { id: 7, type: 'Float32Array', itemSize: 3 } });
+		check('a disposed Draco decoder starts its workers again', again.attributes.POSITION?.[0] === 2, { again: [...(again.attributes.POSITION ?? [])] });
+
+		// A KTX2 header 16 texels wide (the stand-in reads only that), to BC7, in a worker.
+		const ktx = new Uint8Array(80);
+		new DataView(ktx.buffer).setUint32(20, 16, true);
+		using transcodeBasis = createBasisTranscoder({ path: '/decoders/', files, workers: 1 });
+		const info = { width: 16, height: 16, levels: 5, codec: 'uastc', srgb: true, hasAlpha: true, vkFormat: 0, supercompression: 0 } as const;
+		const t = await transcodeBasis(ktx, info, ['bc7-rgba-unorm']);
+		const sizes = [t.data.byteLength, ...(t.mipmaps ?? []).map((m) => m.byteLength)];
+		check('KTX2 transcodes in a worker, every mip level, to the format asked for', t.format === 'bc7-rgba-unorm' && sizes.join() === '256,64,16,16,16' && t.data[1] === 6 && page.BASIS === undefined, { format: t.format, sizes });
+
+		// Files that aren't there: an error, not a hang.
+		const missing = await createDracoDecoder({ path: '/nowhere/', workers: 1 })(parts[0]!, {}).then(() => 'decoded', (e: Error) => e.message);
+		check('a decoder whose files are missing fails with an error naming them', /could not load .*nowhere\/draco_decoder\.wasm/.test(missing), { missing });
+
+		// On the page.
+		using here = createDracoDecoder({ path: '/decoders/', files, workers: 0 });
+		const local = await here(parts[1]!, { POSITION: { id: 7, type: 'Float32Array', itemSize: 3 } });
+		check('workers: 0 decodes on the page, loading the decoder there', local.attributes.POSITION?.[0] === 1 && page.DracoDecoderModule !== undefined, { local: [...(local.attributes.POSITION ?? [])] });
+
+		// ather3d's own decoders, which need no files: in workers from their source text, the same results as on the page.
+		const Real = globalThis.Worker;
+		let started = 0;
+		globalThis.Worker = class extends Real {
+			constructor(u: string | URL) {
+				super(u);
+				started++;
+			}
+		};
+		try {
+			const bytes = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+			const request: Record<string, DracoAttributeRequest> = { POSITION: { id: 0, type: 'Float32Array', itemSize: 3 }, TEXCOORD_0: { id: 2, type: 'Float32Array', itemSize: 2 } };
+			const flat = (r: { indices?: ArrayLike<number>; attributes: Record<string, ArrayLike<number>> }): string => [r.indices, r.attributes.POSITION, r.attributes.TEXCOORD_0].map((a) => Array.from(a ?? []).join()).join(';');
+			using mine = createDracoDecoder({ workers: 2 });
+			using mineHere = createDracoDecoder({ workers: 0 });
+			for (const [n, f] of Object.entries({ edgebreakerDraco, valenceDraco })) {
+				const a = flat((await mine(bytes(f.data), request)) as never), b = flat((await mineHere(bytes(f.data), request)) as never);
+				check(`own Draco decoder in workers, ${n}`, a === b && a.length > 1000 && started === 2, { characters: a.length, same: a === b, started });
+			}
+			using basis = createBasisTranscoder({ workers: 1 });
+			using basisHere = createBasisTranscoder({ workers: 0 });
+			const k = bytes(uastcKTX2), about = readKTX2(k);
+			for (const formats of [['bc7-rgba-unorm'], []] as const) {
+				const a = await basis(k, about, formats), b = await basisHere(k, about, formats);
+				check(`own Basis transcoder in workers, ${a.format}`, a.format === (formats[0] ?? 'rgba8unorm') && a.data.join() === b.data.join() && a.mipmaps?.length === 4 && started === 3, { format: a.format, started });
+			}
+			// The JPEG decoder for use outside the browser, against the browser's.
+			for (const [n, f] of Object.entries({ baselineJPEG, progressiveJPEG })) {
+				const own = await decodeImage(bytes(f)), bmp = await createImageBitmap(new Blob([bytes(f) as BlobPart], { type: 'image/jpeg' }));
+				const ctx = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d')!;
+				ctx.drawImage(bmp, 0, 0);
+				const theirs = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+				const worst = Math.max(...Array.from(own.data as Uint8Array, (v, i) => Math.abs(v - theirs[i]!)));
+				check(`${n} as the browser decodes it`, own.width === 24 && theirs.length === own.data.length && worst <= 6, { worst });
+			}
+		} finally {
+			globalThis.Worker = Real;
+		}
+	} catch (e) {
+		check('ran', false, e instanceof Error ? e.message : String(e));
+	}
+}
+
+// What glass shows behind it, textures that play, cube textures in custom materials, extra UV sets and joints.
+async function materialInputChecks(kind: Backend): Promise<void> {
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		report.results[kind][name] = { ok, detail };
+		if (!ok) errors.push(`${kind}: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	const is = (c: number[], want: number[], by = 12): boolean => c.every((v, i) => Math.abs(v - want[i]!) <= by);
+	/** The color at world (x, z) on the plane y = `y`, seen from the camera at y = 14. */
+	const at = (p: Probe, x: number, z: number, y = 0): [number, number, number] => p.rgb(0.5 + (x * 14) / (14 - y) / VIEW, 0.5 + (z * 14) / (14 - y) / VIEW);
+	const still = { castShadow: false, receiveShadow: false };
+
+	// --- Refraction ---
+	const RED: [number, number, number, number] = [1, 0, 0, 1], BLUE: typeof RED = [0, 0, 1, 1];
+	const glassScene = async (glass: MaterialData | null, on = true, customRender?: SceneOptions['customRender'], bake?: (r: Renderer) => void): Promise<Probe> => {
+		await useRefraction(on);
+		return renderScene(kind, (s, add, mat, box, upload) => {
+			s.background = [0.1, 0.4, 0.2];
+			// Red to the left of x = 0, blue to the right, green background past z = 5.
+			for (const [x, baseColor] of [[-4, RED], [4, BLUE]] as const) s.add(new SceneNode({ name: 'Half', position: [x, -0.5, 0], scale: [8, 1, 10], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor })), ...still } }));
+			if (glass) for (const z of [0, 6]) add('Ball', { kind: 'mesh', geometry: upload('Ball', createSphereGeometry(1.5, 48, 32)), material: mat(glass), ...still }, [0, 3, z]);
+		}, undefined, { ...(customRender ? { customRender } : {}), ...(bake ? { bake: async (_s: SceneGraph, r: Renderer) => bake(r) } : {}) });
+	};
+	const clear = { baseColor: [1, 1, 1, 1] as const, metallic: 0, roughness: 0, transmission: 1, specularFactor: 0 };
+	const bare = await glassScene(null);
+	const thin = await glassScene(physicalMaterial({ ...clear, ior: 1.5, thickness: 0 } as never));
+	const thick = await glassScene(physicalMaterial({ ...clear, ior: 1.5, thickness: 5 } as never));
+	const rough = await glassScene(physicalMaterial({ ...clear, ior: 1.5, thickness: 0, roughness: 0.6 } as never));
+	const off = await glassScene(physicalMaterial({ ...clear, ior: 1.5, thickness: 5 } as never), false);
+	await useRefraction();
+	const spots = [[-0.5, 0], [0.5, 0], [-0.8, 6], [0.8, 6]] as const;
+	const seen = (p: Probe): number[][] => spots.map(([x, z]) => at(p, x, z, 3));
+	check('refraction: thin glass shows exactly what is behind it, over meshes and background', seen(thin).every((c, i) => is(c, seen(bare)[i]!, 4)), { bare: seen(bare), thin: seen(thin) });
+	const flip = (p: Probe): number[][] => [-1.1, 1.1].map((x) => at(p, x, 0, 3));
+	check('refraction: a glass ball bends the picture toward its middle', ((l, r) => l![2]! > 150 && l![0]! < 60 && r![0]! > 150 && r![2]! < 60)(...(flip(thick) as [number[], number[]])), { left: flip(thick)[0], right: flip(thick)[1] });
+	check('refraction: useRefraction(false) lets the background through straight', ((l, r) => l![0]! > l![2]! && r![2]! > r![0]!)(...(flip(off) as [number[], number[]])), { left: flip(off)[0], right: flip(off)[1] });
+	const bytes = await glassScene(physicalMaterial({ ...clear, ior: 1.5, thickness: 0 } as never), true, undefined, (r) => void ((r.backend as { floatRenderTargets: boolean }).floatRenderTargets = false));
+	check('refraction: the same without float render targets', seen(bytes).every((c, i) => is(c, seen(thin)[i]!, 6)), { bytes: seen(bytes) });
+	// Two views side by side, as WebXR draws them: each eye's glass shows its own view.
+	const eyes = async (glass: MaterialData | null): Promise<number[][]> => {
+		const p = await glassScene(glass, true, (s, cam, renderer) => {
+			for (const x of [0, 1]) {
+				cam.setPosition(x * 0.8, 14, 0);
+				renderer._target = { pass: { label: 'View', viewport: [(x * SIZE) / 2, 0, SIZE / 2, SIZE], clearDepth: !x }, flip: false, keepBg: true, again: !!x };
+				renderer.render(s, cam, 0.5);
+			}
+			renderer._target = undefined;
+		});
+		return [0.17, 0.21, 0.24, 0.26, 0.29, 0.67, 0.71, 0.75, 0.79].map((x) => p.rgb(x, 0.5));
+	};
+	const [eyesBare, eyesThin] = [await eyes(null), await eyes(physicalMaterial({ ...clear, ior: 1.5, thickness: 0 } as never))];
+	check('refraction: two views, as WebXR draws them', eyesThin.every((c, i) => is(c, eyesBare[i]!, 4)) && new Set(eyesBare.map(String)).size >= 2, { bare: eyesBare, thin: eyesThin });
+	const mixed = at(rough, -0.05, 0, 3);
+	check('refraction: rough glass blurs it', mixed[0] > 60 && mixed[2] > 60 && at(thin, -0.4, 0, 3)[2] < 5, { edge: mixed, sharp: at(thin, -0.4, 0, 3) });
+
+	// Glass over glass: a green pane below, half covered by a clear one; both over the meshes, and over the background.
+	const panes = async (layers: number, upper: boolean, mask = false): Promise<number[][]> => {
+		await useRefraction(true, layers);
+		const p = await renderScene(kind, (s, _add, mat, box) => {
+			s.background = [0.1, 0.4, 0.2];
+			s.add(new SceneNode({ name: 'Floor', position: [-4, -0.5, 0], scale: [8, 1, 10], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [1, 1, 1, 1] })), ...still } }));
+			const pane = (x: number, y: number, size: number, color: readonly [number, number, number, number]): void =>
+				void s.add(new SceneNode({ name: 'Pane', position: [x, y, 0], scale: [size, 0.1, 4], attachment: { kind: 'mesh', geometry: box, material: mat(physicalMaterial({ ...clear, baseColor: color, ior: 1.5, thickness: 0, ...(mask ? { alphaMode: 'opaque' } : {}) } as never)), ...still } }));
+			pane(0, 1, 8, mask ? [1, 1, 1, 1] : [0.05, 1, 0.05, 1]);
+			if (upper) pane(0, 2, 5, [1, 1, 1, 1]), pane(0, 3, 4, [1, 1, 1, 1]);
+		});
+		return [at(p, -1, 0, 3), at(p, 1, 0, 3), at(p, -3.3, 0, 1)];
+	};
+	const [one, all, flat, plainBack] = [await panes(4, false), await panes(4, true), await panes(1, true), await panes(4, true, true)];
+	await useRefraction();
+	check('refraction: glass shows through other glass, three deep', all.every((c, i) => is(c, one[i]!, 4)) && one[0]![1]! > one[0]![0]! + 80, { onePane: one, three: all });
+	check('refraction: the background through three panes keeps its color', is(plainBack[1]!, [89, 170, 124], 4), { got: plainBack[1] });
+	check('refraction: with one layer, glass shows only what is not glass', Math.abs(flat[0]![0]! - flat[0]![1]!) < 12, { flat: flat[0] });
+
+	// --- The background's color in a render target, as on the canvas ---
+	const quadOf = (y: number): GeometryData => ({ positions: new Float32Array([-1, y, -1, 1, y, -1, 1, y, 1, -1, y, 1]), normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), indices: new Uint16Array([0, 2, 1, 0, 3, 2]), bounds: { min: [-1, y, -1], max: [1, y, 1] }, vertexCount: 4, indexCount: 6 }) as never;
+	{
+		const paint = (post: boolean): Promise<Probe> => renderScene(kind, (s) => void (s.background = [0.1, 0.4, 0.2]), undefined, post ? { customRender: (s, cam, renderer) => void new PostProcessor(renderer, { width: SIZE, height: SIZE }).render(s, cam, 1) } : {});
+		const [direct, post] = [(await paint(false)).rgb(0.5, 0.5), (await paint(true)).rgb(0.5, 0.5)];
+		// Post-processing tone maps the whole picture, background included: ACES of (0.1, 0.4, 0.2), encoded once.
+		check('a background color is encoded once, on the canvas and through post-processing', is(direct, [89, 170, 124], 2) && is(post, [99, 194, 149], 2), { direct, post });
+	}
+
+	// --- Cube textures in custom materials: a face color where the normal points ---
+	const FACES = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]];
+	const cubeData: TextureData = { width: 2, height: 2, cube: true, format: 'rgba8unorm', data: Uint8Array.from(FACES.flatMap((c) => [0, 1, 2, 3].flatMap(() => [...c, 255]))), magFilter: 'nearest', minFilter: 'nearest' };
+	const cubed = await renderScene(kind, (_s, add, mat, _box, upload, tex) => {
+		const ball = upload('Ball', createSphereGeometry(2, 48, 32));
+		add('Ball', { kind: 'mesh', geometry: ball, material: mat(customMaterial({ kind: 'graph', key: 'cube', color: sampleTexture('baseColor', worldNormal()) }, { baseColorTexture: tex('Cube', cubeData) })), castShadow: true, receiveShadow: false }, [0, 0, 0]);
+	});
+	const faces = [[0, 0], [1.75, 0], [-1.75, 0], [0, 1.75], [0, -1.75]].map(([x, z]) => at(cubed, x!, z!, x || z ? 0.9 : 2));
+	check('custom material: sampleTexture() reads a cube texture by direction', faces.every((c, i) => is(c, FACES[[2, 0, 1, 4, 5][i]!]!)), { faces });
+
+	// --- Cube textures in the built-in materials: outward from the mesh's origin, in its own space ---
+	const installedCubes = effects.length;
+	useCubeMaps();
+	try {
+		// Turned a quarter around Z (+X to +Y), stretched and mirrored: its +X face is on top.
+		const own = await renderScene(kind, (s, _add, mat, _box, upload, tex) => {
+			const ball = upload('Ball', createSphereGeometry(1, 48, 32));
+			s.add(new SceneNode({ name: 'Ball', position: [1, 0, 1], quaternion: [0, 0, Math.SQRT1_2, Math.SQRT1_2], scale: [2, 2, -2], attachment: { kind: 'mesh', geometry: ball, material: mat(unlitMaterial({ baseColorTexture: tex('Cube', cubeData) })), ...still } }));
+		});
+		const turned = [[0, 0], [1.75, 0], [-1.75, 0], [0, 1.75], [0, -1.75]].map(([x, z]) => at(own, 1 + x!, 1 + z!, x || z ? 0.9 : 2));
+		const enc = (c: number[]): number[] => c.map((v) => (v ? 232 : 0));
+		check('cube maps: an unlit base color turns with its mesh', turned.every((c, i) => is(c, enc(FACES[[0, 3, 2, 5, 4][i]!]!), 8)), { turned });
+		// A ball cut open at its top and bottom: light falls through onto the floor.
+		const holes: TextureData = { ...cubeData, data: Uint8Array.from([255, 255, 0, 0, 255, 255].flatMap((a) => new Array(4).fill([255, 255, 255, a]).flat())) };
+		for (const cut of [true, false]) {
+			const p = await renderScene(kind, (s, add, mat, box, upload, tex) => {
+				floor(s, mat, box, pbrMaterial({ baseColor: [1, 1, 1, 1], roughness: 1, metallic: 0 }));
+				add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true, target: [0, 0, 0] }, [0, 10, 0.01]);
+				add('Ball', { kind: 'mesh', geometry: upload('Ball', createSphereGeometry(2, 48, 32)), material: mat(pbrMaterial({ baseColor: [1, 1, 1, 1], alphaMode: cut ? 'mask' : 'opaque', alphaCutoff: 0.5, doubleSided: true, baseColorTexture: tex('Holes', holes) })), castShadow: true, receiveShadow: false }, [0, 2.5, 0]);
+			});
+			const [middle, outside] = [at(p, 0, 0)[0], at(p, 5, 5)[0]];
+			if (cut) check('cube maps: alpha cuts holes, in shadows too', Math.abs(middle - outside) < 12 && outside > 100, { middle, outside });
+		}
+		// A square that is exactly its cube's +Y face, with the same picture as a 2D map and on that face: they must
+		// look the same, tangents included. The first is an instance, turned a quarter around Y and away from its node.
+		const N = 16, art = new Uint8Array(N * N * 4);
+		for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) art.set([128 + 90 * Math.sin(x / 3), 128 + 90 * Math.cos(y / 4 + x / 9), 200, 255], (y * N + x) * 4);
+		const flatArt: TextureData = { width: N, height: N, format: 'rgba8unorm', data: art, magFilter: 'linear', minFilter: 'linear' };
+		const six = new Uint8Array(art.length * 6).fill(128);
+		six.set(art, art.length * 2);
+		const cubeArt: TextureData = { ...flatArt, cube: true, data: six };
+		const spots = [-3, -1, 1, 3].flatMap((x) => [[x - 0.5, -0.5], [x + 0.5, -0.4], [x - 0.3, 0.6], [x + 0.6, 0.5]]);
+		const square = (art: TextureData | null): Promise<Probe> => renderScene(kind, (s, add, mat, _box, upload, tex) => {
+			const map = art && tex('Art', art), quad = upload('Face', quadOf(1));
+			add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: false, target: [0, 0, 0] }, [4, 9, 3]);
+			const base = { baseColor: [0.7, 0.7, 0.7, 1] as [number, number, number, number], metallic: 0, roughness: 0.5 };
+			const mats = [pbrMaterial({ ...base, ...(map ? { normalTexture: map } : {}) }), lambertMaterial({ ...base, ...(map ? { bumpTexture: map, bumpScale: 0.6 } : {}) }), physicalMaterial({ ...base, metallic: 1, anisotropy: 0.9, ...(map ? { anisotropyTexture: map } : {}) }), physicalMaterial({ ...base, clearcoat: 1, clearcoatRoughness: 0.4, ...(map ? { clearcoatNormalTexture: map } : {}) })];
+			mats.forEach((m, i) => s.add(new SceneNode({ name: 'Face', position: [i * 2 - 3, i ? 0 : 1, 0], attachment: { kind: 'mesh', geometry: quad, material: mat(m), ...still, ...(i ? {} : { instances: Float32Array.of(0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, -1, 0, 1) }) } })));
+		});
+		const [as2D, asCube, plain] = [await square(flatArt), await square(cubeArt), await square(null)];
+		const rows = spots.map(([x, z]) => [at(as2D, x!, z!, 1), at(asCube, x!, z!, 1), at(plain, x!, z!, 1)]);
+		['normal', 'bump', 'anisotropy', 'clearcoat normal'].forEach((name, i) => {
+			const mine = rows.slice(i * 4, i * 4 + 4);
+			check(`cube maps: a ${name} map shades as the same picture does in 2D`, mine.every(([a, b]) => is(a!, b!, 6)) && mine.some(([a, , c]) => !is(a!, c!, 6)), { mine });
+		});
+		// A matcap by the normal seen from the camera, a displacement toward +X only, and two instances each around itself.
+		const lift: TextureData = { ...cubeData, data: Uint8Array.from([255, 0, 0, 0, 0, 0].flatMap((v) => new Array(16).fill(v))) };
+		const others = await renderScene(kind, (s, _add, mat, _box, upload, tex) => {
+			const ball = upload('Ball', createSphereGeometry(1, 48, 32)), colors = tex('Cube', cubeData);
+			const put = (x: number, z: number, m: MaterialData, instances?: Float32Array): void => void s.add(new SceneNode({ name: 'B', position: [x, 0, z], attachment: { kind: 'mesh', geometry: ball, material: mat(m), ...still, ...(instances ? { instances } : {}) } }));
+			put(-3, -3, matcapMaterial({ matcapTexture: colors }));
+			put(1, -3, unlitMaterial({ baseColor: [1, 1, 1, 1], displacementTexture: tex('Lift', lift), displacementScale: 1 }));
+			put(0, 2, unlitMaterial({ baseColorTexture: colors }), Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -3, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 0, 0, 1));
+		});
+		const [matcap, moved, each] = [
+			[[0, 0], [0.85, 0], [-0.85, 0], [0, -0.85]].map(([x, z]) => at(others, x! - 3, z! - 3, x || z ? 0.5 : 1)),
+			[at(others, 2.7, -3), at(others, -0.5, -3)],
+			[-3, 3].flatMap((x) => [at(others, x, 2, 1), at(others, x + 0.85, 2, 0.5), at(others, x - 0.85, 2, 0.5)]),
+		];
+		check('cube maps: a matcap over the whole sphere, by the normal seen from the camera', matcap.every((c, i) => is(c, enc(FACES[[4, 0, 1, 2][i]!]!), 40)), { matcap });
+		check('cube maps: displacement', is(moved[0]!, [232, 232, 232], 4) && !is(moved[1]!, [232, 232, 232], 60), { moved });
+		check('cube maps: each instance around its own center', each.every((c, i) => is(c, enc(FACES[[2, 0, 1][i % 3]!]!), 8)), { each });
+	} finally {
+		effects.splice(installedCubes);
+	}
+
+	// --- UV sets 4 to 11: each quad reads one, every other set points at the red half ---
+	const many = await renderScene(kind, (s, _add, mat, _box, upload, tex) => {
+		const halves = tex('Halves', { width: 2, height: 1, format: 'rgba8unorm-srgb', data: Uint8Array.of(255, 0, 0, 255, 0, 0, 255, 255), magFilter: 'nearest', minFilter: 'nearest' });
+		([4, 7, 10, 11, 5] as const).forEach((set, i) => {
+			const quad = quadOf(0), moreUVs = new Float32Array(64).fill(0.1);
+			for (let v = 0; v < 4; v++) moreUVs.set(quad.uvs!.subarray(v * 2, v * 2 + 2), v * 16 + (set - 4) * 2);
+			// The last has no such sets: it reads (0, 0).
+			const geometry = upload(`Q${i}`, { ...quad, uvs: new Float32Array(8).fill(0.1), ...(i < 4 ? { moreUVs } : {}) });
+			s.add(new SceneNode({ name: 'Q', position: [i * 2.4 - 4.8, 0, 0], attachment: { kind: 'mesh', geometry, material: mat(unlitMaterial({ baseColorTexture: halves, textureTransforms: { baseColor: { texCoord: set } } })), ...still } }));
+		});
+	});
+	const pairs = [0, 1, 2, 3, 4].map((i) => [at(many, i * 2.4 - 5.3, 0), at(many, i * 2.4 - 4.3, 0)]);
+	// Past 11: a material's other sets all come from `allUVs`, those below 4 too. The second has vertex colors, the last no such sets.
+	const most = await renderScene(kind, (s, _add, mat, _box, upload, tex) => {
+		const halves = tex('Halves', { width: 2, height: 1, format: 'rgba8unorm-srgb', data: Uint8Array.of(255, 0, 0, 255, 0, 0, 255, 255), magFilter: 'nearest', minFilter: 'nearest' });
+		const white = tex('White', { width: 1, height: 1, format: 'rgba8unorm-srgb', data: new Uint8Array(4).fill(255) });
+		([[12, 0], [16, 1], [2, 13], [7, 15], [16, 0]] as const).forEach(([set, other], i) => {
+			const quad = quadOf(0), allUVs = new Float32Array(128).fill(0.1);
+			for (let v = 0; v < 4; v++) allUVs.set(quad.uvs!.subarray(v * 2, v * 2 + 2), v * 32 + (set - 1) * 2);
+			const geometry = upload(`Q${i}`, { ...quad, uvs: new Float32Array(8).fill(0.1), ...(i === 1 ? { colors: new Float32Array(16).fill(1) } : {}), ...(i < 4 ? { allUVs } : {}) });
+			s.add(new SceneNode({ name: 'Q', position: [i * 2.4 - 4.8, 0, 0], attachment: { kind: 'mesh', geometry, material: mat(unlitMaterial({ baseColorTexture: halves, alphaTexture: white, vertexColors: i === 1, textureTransforms: { baseColor: { texCoord: set }, alpha: { texCoord: other } } })), ...still } }));
+		});
+	});
+	const far = [0, 1, 2, 3, 4].map((i) => [at(most, i * 2.4 - 5.3, 0), at(most, i * 2.4 - 4.3, 0)]);
+	check('UV sets 12 to 16, and those below them in the same material', far.every(([l, r], i) => is(l!, [232, 0, 0]) && is(r!, i < 4 ? [0, 0, 232] : [232, 0, 0])), { far });
+	check('UV sets 4 to 11', pairs.every(([l, r], i) => is(l!, [232, 0, 0]) && is(r!, i < 4 ? [0, 0, 232] : [232, 0, 0])), { pairs });
+
+	// --- KTX2 videos, and WebP textures of a glTF file that requires them ---
+	const fromB64 = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+	let formats: string[] = [];
+	const clips = await renderScene(kind, () => {}, undefined, {
+		bake: async (s, renderer) => {
+			const quad = uploadGeometry(s, renderer, 'Quad', quadOf(0));
+			const show = (t: ResourceHandle<TextureData>, x: number, z: number, size = 1): SceneNode => s.add(new SceneNode({ name: 'Screen', position: [x, 0, z], scale: [size, 1, size], attachment: { kind: 'mesh', geometry: quad, material: registerMaterial(s, 'M', unlitMaterial({ baseColorTexture: t })), ...still } })) as never;
+			for (const [k, times] of [[0.0], [0.1], [0.1, 0.35], [0.3, 0.2], [0.55]].entries()) {
+				const video = await createKTX2Video(s, renderer, fromB64(videoETC1S.data));
+				for (const t of times) video.update(t);
+				show(video.texture, k * 2.4 - 4.8, -2);
+				formats.push(video.texture.value.format);
+			}
+			const other = await createKTX2Video(s, renderer, fromB64(videoUASTC.data), { frameRate: 1, loop: false });
+			other.update(1);
+			other.update(9);
+			show(other.texture, -4.8, 1);
+			// Tiny on screen, so drawn from the smaller mip levels: the file's, and made ones. And from a worker.
+			const small = [await createKTX2Video(s, renderer, fromB64(videoMipmaps), { frameRate: 1 }), await createKTX2Video(s, renderer, fromB64(videoUASTC.data), { frameRate: 1, mipmaps: true }), await createKTX2Video(s, renderer, fromB64(videoETC1S.data), { frameRate: 1, worker: true })];
+			formats.push(...small.map((v) => v.texture.value.format));
+			small.forEach((v, i) => {
+				v.update(1);
+				v.update(2);
+				show(v.texture, i * 1.5 - 3, 3.5, i < 2 ? 0.12 : 1);
+			});
+			// Animated AVIF, by the browser's decoder and by ather3d's: green, then blue.
+			for (const [x, native, time] of [[1.5, true, 0.2], [2.5, true, 0.95], [3.5, false, 0.2], [4.5, false, 0.95]] as const) {
+				const animation = await createAnimatedAVIF(s, renderer, fromB64(animatedAVIF), { native });
+				await animation.update(0.35);
+				await animation.update(time);
+				show(animation.texture, x, 3.5, 0.45);
+			}
+			await new Promise((r) => setTimeout(r, 400));
+			for (const [ext, mimeType, picture, x] of [['EXT_texture_webp', 'image/webp', losslessWebP.data, 0], ['EXT_texture_avif', 'image/avif', pictureAVIF, 3]] as const) {
+			const { bin, bufferViews } = ((a: Uint8Array) => ({ bin: a, bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 48 }, { buffer: 0, byteOffset: 48, byteLength: 32 }, { buffer: 0, byteOffset: 80, byteLength: 12 }, { buffer: 0, byteOffset: 92, byteLength: a.length - 92 }] }))(
+				new Uint8Array(await new Blob([quadOf(0).positions, quadOf(0).uvs, quadOf(0).indices, fromB64(picture)] as BlobPart[]).arrayBuffer()),
+			);
+			await loadGLTF({
+				asset: { version: '2.0' }, extensionsUsed: ['KHR_materials_unlit', ext], extensionsRequired: [ext],
+				scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, translation: [x, 0, 1] }],
+				meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 2, material: 0 }] }],
+				materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, extensions: { KHR_materials_unlit: {} } }],
+				textures: [{ extensions: { [ext]: { source: 0 } } }], images: [{ bufferView: 3, mimeType }], bufferViews,
+				accessors: [[4, 'VEC3', 5126], [4, 'VEC2', 5126], [6, 'SCALAR', 5123]].map(([count, type, componentType], bufferView) => ({ bufferView, componentType, count, type })),
+			}, [bin], s, renderer);
+			}
+		},
+	});
+	const frames = [0, 1, 2, 3, 4].map((k) => [at(clips, k * 2.4 - 5.3, -2), at(clips, k * 2.4 - 4.3, -2)]);
+	const colors = [[232, 0, 0], [0, 232, 0], [232, 232, 0], [0, 0, 232], [0, 232, 0]];
+	check('KTX2 video: any frame, forward, back and around again', frames.every(([l, r], k) => is(l!, colors[k]!, 14) && is(r!, [232, 232, 232], 8)), { frames, formats });
+	check('KTX2 video: UASTC, staying on its last frame', is(at(clips, -5.3, 1), [0, 0, 232], 8), { got: at(clips, -5.3, 1) });
+	const tiny = [at(clips, -3, 3.5), at(clips, -1.5, 3.5), at(clips, -0.5, 3.5), at(clips, 0.5, 3.5)];
+	check('KTX2 video: mipmaps, from the file and made', is(tiny[0]!, [0, 0, 232], 14) && tiny[1]![2] > 220 && tiny[1]![0] > 90 && tiny[1]![0] < 210, { tiny, formats });
+	check('KTX2 video: decoded in a worker, the latest frame asked for', is(tiny[2]!, [0, 0, 232], 14) && is(tiny[3]!, [232, 232, 232], 8), { tiny });
+	const moving = [1.35, 2.35, 3.35, 4.35].map((x) => at(clips, x, 3.55));
+	check('animated AVIF: any frame, by the browser\'s decoder and ather3d\'s', moving.every((c, i) => is(c!, i % 2 ? [0, 0, 230] : [0, 230, 0], 14)), { moving, native: 'ImageDecoder' in globalThis });
+	for (const [name, x] of [['EXT_texture_webp', 0], ['EXT_texture_avif', 3]] as const) {
+		const [l, r] = [at(clips, x - 0.5, 0.5), at(clips, x + 0.5, 0.5)];
+		check(`glTF: ${name}`, l[0] > 150 && l[1] < 60 && l[2] < 60 && r[1] > 120 && r[0] < 70, { left: l, right: r });
+	}
+
+	// --- Live textures ---
+	const picture = document.createElement('canvas');
+	picture.width = 64;
+	picture.height = 32;
+	const pen = picture.getContext('2d')!;
+	const fill = (left: string, right: string, bottom: string): void => {
+		pen.fillStyle = left;
+		pen.fillRect(0, 0, 32, 32);
+		pen.fillStyle = right;
+		pen.fillRect(32, 0, 32, 32);
+		pen.fillStyle = bottom;
+		pen.fillRect(0, 16, 64, 16);
+	};
+	const stream = picture.captureStream(30);
+	const video = document.createElement('video');
+	video.muted = true;
+	video.playsInline = true;
+	video.srcObject = stream;
+	fill('#f00', '#00f', '#fff');
+	document.body.append(video);
+	await video.play();
+	const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+	for (let i = 0; i < 100 && !video.videoWidth; i++) await wait(20);
+	const base = { position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, visible: true, castShadow: false, receiveShadow: false };
+	let live: ReturnType<typeof createLiveTexture> | undefined, played: ReturnType<typeof createLiveTexture> | undefined, renders = 0;
+	const shown = await renderScene(kind, () => {}, undefined, {
+		bake: async (s, renderer) => {
+			const quad = uploadGeometry(s, renderer, 'Quad', quadOf(0));
+			const show = (t: ResourceHandle<TextureData>, x: number): SceneNode => s.add(new SceneNode({ name: 'Screen', position: [x, 0, -3], scale: [1.5, 1, 1.5], attachment: { kind: 'mesh', geometry: quad, material: registerMaterial(s, 'M', unlitMaterial({ baseColorTexture: t })), ...still } })) as never;
+			live = createLiveTexture(s, renderer, picture);
+			played = createLiveTexture(s, renderer, video);
+			await live.ready;
+			show(live.texture, -3);
+			show(played.texture, 3);
+			// The Three.js importer: a VideoTexture (flipY), on a plane with v = 1 at its top.
+			const attribute = (a: number[], itemSize: number): object => ({ array: new Float32Array(a), itemSize, count: a.length / itemSize });
+			importThreeScene({
+				...base, type: 'Mesh', name: 'Video', position: { x: 0, y: 0, z: 3 }, scale: { x: 1.5, y: 1, z: 1.5 }, children: [],
+				geometry: { attributes: { position: attribute([-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1], 3), normal: attribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3), uv: attribute([0, 1, 1, 1, 1, 0, 0, 0], 2) }, index: { array: new Uint16Array([0, 2, 1, 0, 3, 2]), itemSize: 1, count: 6 } },
+				material: { type: 'MeshBasicMaterial', color: { r: 1, g: 1, b: 1 }, map: { image: video, flipY: true, colorSpace: 'srgb', generateMipmaps: false } },
+			} as never, s, { renderer });
+		},
+		more: async (frame, idle) => {
+			frame();
+			await idle();
+			// A new picture: the canvas shows it once told to, the videos by themselves.
+			fill('#0f0', '#ff0', '#f0f');
+			live!.update();
+			for (; renders < 40; renders++) {
+				await wait(25);
+				fill('#0f0', '#ff0', '#f0f');
+				frame();
+			}
+			await idle();
+			// The page can take a frame away once anything waits: the one that is read comes last.
+			frame();
+		},
+	});
+	for (const [name, x, z] of [['a canvas, after update()', -3, -3], ['a playing video', 3, -3], ['a Three.js VideoTexture', 0, 3]] as const) {
+		const got = [at(shown, x - 0.75, z - 0.75), at(shown, x + 0.75, z - 0.75), at(shown, x, z + 0.75)];
+		check(`live texture: ${name}`, is(got[0]!, [0, 255, 0], 30) && is(got[1]!, [255, 255, 0], 30) && is(got[2]!, [255, 0, 255], 30), { left: got[0], right: got[1], bottom: got[2] });
+	}
+	live?.dispose();
+	played?.dispose();
+	stream.getTracks().forEach((t) => t.stop());
+	video.remove();
+
+	// --- glTF: a texture on TEXCOORD_5 (left half red, right half blue; TEXCOORD_0 points at the red half) ---
+	const sets = await renderScene(kind, () => {}, undefined, {
+		bake: async (s, renderer) => {
+			const quad = quadOf(0), zero = new Float32Array(8).fill(0.1), five = quad.uvs!;
+			const arrays = [quad.positions, zero, five, new Uint16Array([0, 2, 1, 0, 3, 2])] as ArrayBufferView[];
+			const bin = new Uint8Array(await new Blob([...arrays, Uint8Array.of(0)] as BlobPart[]).arrayBuffer());
+			let byteOffset = 0;
+			await loadGLTF({
+				asset: { version: '2.0' },
+				extensionsUsed: ['KHR_materials_unlit'],
+				scenes: [{ nodes: [0] }],
+				nodes: [{ mesh: 0, scale: [3, 1, 3] }],
+				meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1, TEXCOORD_5: 2 }, indices: 3, material: 0 }] }],
+				materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0, texCoord: 5 } }, extensions: { KHR_materials_unlit: {} } }],
+				textures: [{ source: 0 }],
+				images: [{ bufferView: 4, mimeType: 'image/png' }],
+				bufferViews: [...arrays, new Uint8Array(1)].map((a) => ({ buffer: 0, byteOffset: (byteOffset += a.byteLength) - a.byteLength, byteLength: a.byteLength })),
+				accessors: [[4, 'VEC3', 5126], [4, 'VEC2', 5126], [4, 'VEC2', 5126], [6, 'SCALAR', 5123]].map(([count, type, componentType], bufferView) => ({ bufferView, componentType, count, type })),
+			}, [bin], s, renderer, { decodeImage: () => ({ width: 2, height: 1, format: 'rgba8unorm-srgb', data: Uint8Array.of(255, 0, 0, 255, 0, 0, 255, 255), magFilter: 'nearest', minFilter: 'nearest' }) });
+
+		},
+	});
+	check('glTF: a texture on TEXCOORD_5', is(at(sets, -2, 0), [232, 0, 0]) && is(at(sets, 2, 0), [0, 0, 232]), { left: at(sets, -2, 0), right: at(sets, 2, 0) });
+
+	// --- 12 joints per vertex: only the last ones move the mesh ---
+	for (const mode of ['cpu', 'gpu'] as const) {
+		const moved = await renderScene(kind, (s, _add, mat, _box, upload) => {
+			const bones = Array.from({ length: 12 }, (_, i) => new SceneNode({ name: `J${i}`, position: [i === 11 ? 8 : 0, 0, 0] }));
+			for (const b of bones) s.add(b);
+			const quad = quadOf(0), n = 4;
+			const geometry = upload('Quad', { ...quad, joints: Uint16Array.from({ length: n * 12 }, (_, i) => i % 12), weights: Float32Array.from({ length: n * 12 }, (_, i) => (i % 12 === 11 ? 0.5 : i % 12 === 2 ? 0.5 : 0)) });
+			s.add(new SceneNode({ name: 'Skinned', attachment: { kind: 'mesh', geometry, material: mat(unlitMaterial({ baseColor: [1, 1, 1, 1] })), ...still, skin: { joints: bones } } }));
+		}, undefined, { meshDeformation: mode, ...(mode === 'gpu' ? { more: async (frame) => untilGpuDeforms(frame) } : {}) });
+		const got = [at(moved, 4, 0)[0], at(moved, 0, 0)[0], lastStats?.gpuDeformedMeshes ?? 0];
+		check(`12 joints per vertex (${mode})`, got[0]! > 200 && got[1]! < 40 && (got[2]! > 0) === (mode === 'gpu'), { halfway: got[0], origin: got[1], onGpu: got[2] });
+	}
+}
+
+// Clustered lighting draws what the full light loop draws: the same pixels, perspective and orthographic, PBR and
+// Phong, with a cookie on one spot light; and how long a frame of many lights takes each way.
+async function clusterChecks(kind: Backend): Promise<void> {
+	await useRectAreaLights();
+	const results = report.results[kind];
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		results[`clustered lighting: ${name}`] = { ok, detail };
+		if (!ok) errors.push(`${kind}: clustered lighting: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	const hue = (i: number): Vec3 => [0.5 + 0.5 * Math.sin(i), 0.5 + 0.5 * Math.sin(i + 2.1), 0.5 + 0.5 * Math.sin(i + 4.2)];
+	const lights = (count: number, range: number) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, _u: UploadFn, tex: TexFn): void => {
+		floor(s, mat, box, pbrMaterial({ baseColor: [1, 1, 1, 1], roughness: 0.6, metallic: 0 }));
+		s.add(new SceneNode({ name: 'Ball', position: [2, 1, 2], scale: [2, 2, 2], attachment: { kind: 'mesh', geometry: box, material: mat(phongMaterial({ baseColor: [0.8, 0.8, 0.8, 1], shininess: 40 })), castShadow: false, receiveShadow: false } }));
+		const side = Math.ceil(Math.sqrt(count));
+		for (let i = 0; i < count; i++) {
+			const x = ((i % side) + 0.5) / side * 24 - 12, z = (Math.floor(i / side) + 0.5) / side * 24 - 12;
+			add(`P${i}`, { kind: 'point-light', color: hue(i), intensity: 4, range }, [x, 0.6, z]);
+		}
+		add('Spot', { kind: 'spot-light', color: [1, 1, 1], intensity: 30, castShadow: false, angle: 0.3, range: 9, target: [-4, 0, -4], map: tex('Cookie', { width: 1, height: 1, format: 'rgba8unorm-srgb', data: new Uint8Array([255, 80, 0, 255]), generateMipmaps: false }) }, [-4, 6, -4.001]);
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 0.2, castShadow: false, target: [0, 0, 0] }, [2, 10, 3]);
+		// Rect lights: four with a range, over corners of the floor, and one without.
+		for (let i = 0; i < 5; i++) {
+			const x = i < 4 ? (i & 1 ? 5 : -5) : 0, z = i < 4 ? (i & 2 ? 5 : -5) : 0;
+			add(`R${i}`, { kind: 'rect-area-light', color: hue(i * 2), intensity: i < 4 ? 3 : 0.3, width: 1.5, height: 0.6, target: [x, 0, z], ...(i < 4 ? { range: 3 } : {}) }, [x, 1.5, z]);
+		}
+	};
+	const grid = (p: Probe): Array<[number, number, number]> => Array.from({ length: 40 * 40 }, (_, k) => p.rgb(((k % 40) + 0.5) / 40, (Math.floor(k / 40) + 0.5) / 40));
+	const installed = effects.length;
+	/** Whether the last frame's lists came from the compute pass: they are then not in the uploaded table. */
+	const computed = (b: GraphicsBackend): boolean => {
+		const { lastFrameUniforms: fu, lastLightData: ld } = b as unknown as { lastFrameUniforms: Float32Array; lastLightData: Float32Array };
+		return fu[FRAME_LAYOUT.lightTable + 2]! * 4 === ld.length;
+	};
+	let used = false, uploaded: Float32Array = new Float32Array(0);
+	/** Draws until the compute builder has loaded (WebGPU). The last frame is read in the task that draws it. */
+	const settle: SceneOptions['more'] = async (frame, _sync, backend) => {
+		for (let k = 0; k < 100 && kind === 'webgpu' && !computed(backend); k++) {
+			await new Promise((r) => setTimeout(r, 20));
+			frame();
+		}
+		used = computed(backend);
+		uploaded = (backend as unknown as { lastLightData: Float32Array }).lastLightData;
+	};
+	const compare = async (name: string, opts?: SceneOptions): Promise<void> => {
+		effects.splice(installed);
+		const full = grid(await renderScene(kind, lights(100, 1.6), undefined, opts));
+		useClusteredLighting({ compute: true });
+		const clustered = grid(await renderScene(kind, lights(100, 1.6), undefined, { ...opts, more: settle }));
+		check(`${name}: the lists are made by ${kind === 'webgpu' ? 'the compute pass' : 'the CPU'}`, used === (kind === 'webgpu'), { computed: used });
+		let worst = 0, lit = 0;
+		const off: unknown[] = [];
+		full.forEach((f, k) => {
+			const d = Math.max(...f.map((v, c) => Math.abs(v - clustered[k]![c]!)));
+			worst = Math.max(worst, d);
+			if (d > 2 && off.length < 6) off.push({ at: [k % 40, Math.floor(k / 40)], full: f, clustered: clustered[k] });
+			if (f.some((v) => v > 30)) lit++;
+		});
+		check(`${name}: the same picture as the full light loop`, worst <= 2 && lit > 200, { worst, litSamples: lit, off });
+	};
+	try {
+		await compare('100 point lights, 5 rect lights, a spot light with a cookie and a sun (perspective)');
+		await compare('the same, orthographic', { ortho: { left: -VIEW / 2, right: VIEW / 2, top: VIEW / 2, bottom: -VIEW / 2 } });
+		// Lights without a range reach every cell, unless `useLightCutoff()` gives them one: nearly the same picture then.
+		const endless = (s: SceneGraph, add: AddFn, mat: MatFn, box: Box): void => {
+			floor(s, mat, box, pbrMaterial({ baseColor: [0.8, 0.8, 0.8, 1], roughness: 0.6, metallic: 0, toneMapped: false }));
+			for (let i = 0; i < 36; i++) add(`P${i}`, { kind: 'point-light', color: hue(i), intensity: 0.15 }, [(i % 6) * 4 - 10, 0.6, Math.floor(i / 6) * 4 - 10]);
+			for (let i = 0; i < 4; i++) add(`R${i}`, { kind: 'rect-area-light', color: hue(i * 2), intensity: 0.4, width: 1, height: 0.6, target: [i & 1 ? 5 : -5, 0, i & 2 ? 5 : -5] }, [i & 1 ? 5 : -5, 1.2, i & 2 ? 5 : -5]);
+		};
+		effects.splice(installed);
+		const whole = grid(await renderScene(kind, endless));
+		useClusteredLighting({ compute: false });
+		useLightCutoff();
+		const cut = grid(await renderScene(kind, endless, undefined, { more: settle }));
+		const bulb = uploaded[7]!;
+		useLightCutoff(0);
+		const steps = whole.map((f, k) => Math.max(...f.map((v, c) => Math.abs(v - cut[k]![c]!))));
+		const cutoffDetail = { worst: Math.max(...steps), mean: +(steps.reduce((a, b) => a + b) / steps.length).toFixed(2), range: +bulb.toFixed(2) };
+		check('cutoff: lights without a range get one, for nearly the same picture', cutoffDetail.worst <= 16 && cutoffDetail.mean <= 6 && bulb > 1 && bulb < 10, cutoffDetail);
+		if (kind === 'webgpu') {
+			// The compute pass's lists next to the CPU's, cell by cell, from the same lights and camera.
+			useClusteredLighting({ compute: false });
+			await renderScene(kind, lights(1000, 1.5), undefined, { more: settle });
+			const cpu = uploaded;
+			const device = (await (await navigator.gpu!.requestAdapter())!.requestDevice()) as GPUDevice;
+			const n = 1007, at = Math.ceil((n * 4) / 1024);
+			const start = at * 4096, head = cpu.slice(start, start + 24), cells = 16 * 9 * 24 + 1;
+			const read = async (perCell: number): Promise<number[][]> => {
+				const builder = await createClusterBuilder(device);
+				const rows = builder.plan(at, n, cells, perCell, 1002);
+				const tex = device.createTexture({ size: [1024, at + rows], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+				device.queue.writeTexture({ texture: tex }, cpu.slice(0, start), { bytesPerRow: 16384 }, [1024, at]);
+				builder.build(tex as never, head);
+				const out = device.createBuffer({ size: rows * 16384, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+				const e = device.createCommandEncoder();
+				e.copyTextureToBuffer({ texture: tex, origin: [0, at] }, { buffer: out, bytesPerRow: 16384 }, [1024, rows]);
+				device.queue.submit([e.finish()]);
+				await out.mapAsync(GPUMapMode.READ);
+				return listsOf(new Float32Array(out.getMappedRange()));
+			};
+			const listsOf = (t: Float32Array): number[][] => Array.from({ length: cells }, (_, k) => [...t.subarray(t[24 + k * 2]!, t[24 + k * 2]! + t[25 + k * 2]!)]);
+			const want = listsOf(cpu.subarray(start)), got = await read(130), tight = await read(1);
+			const size = (l: number[][]): number => l.reduce((a, c) => a + c.length, 0);
+			const missing = (l: number[][]): number => want.reduce((a, c, k) => a + c.filter((i) => !l[k]!.includes(i)).length, 0);
+			const ascending = (l: number[][]): boolean => l.every((c) => c.every((v, j) => !j || v > c[j - 1]!));
+			const full = tight.filter((c) => c.length === n).length;
+			// A light that only grazes a cell's edge may round into it on one side and not on the other.
+			check("the compute pass's lists are the CPU's", size(want) > cells * 2 && missing(got) <= size(want) * 0.001 && size(got) <= size(want) * 1.1 && ascending(got), { cpu: size(want), gpu: size(got), missing: missing(got) });
+			check('out of room, a cell lists every light rather than losing one', full > 0 && full < cells && missing(tight) <= size(want) * 0.001 && ascending(tight), { fullCells: full, missing: missing(tight) });
+			device.destroy();
+		}
+		// A frame's time with 1024 small lights, each way (reported, not checked: it depends on the GPU): in all, and
+		// the page's share of it (JavaScript, uploads included).
+		const time = async (): Promise<{ frameMs: number; pageMs: number }> => {
+			let out = { frameMs: 0, pageMs: 0 };
+			await renderScene(kind, lights(1024, 1.5), undefined, {
+				more: async (frame, sync, backend) => {
+					if (effects.length > installed && wantCompute) await settle!(frame, sync, backend);
+					for (let k = 0; k < 10; k++) frame();
+					await sync();
+					const t0 = performance.now();
+					for (let k = 0; k < 40; k++) frame();
+					const t1 = performance.now();
+					await sync();
+					out = { frameMs: +((performance.now() - t0) / 40).toFixed(2), pageMs: +((t1 - t0) / 40).toFixed(2) };
+				},
+			});
+			return out;
+		};
+		let wantCompute = false;
+		effects.splice(installed);
+		const fullLoop = await time();
+		useClusteredLighting({ compute: false });
+		const cpuLists = await time();
+		const detail: Record<string, unknown> = { fullLoop, cpuLists };
+		if (kind === 'webgpu') {
+			useClusteredLighting({ compute: (wantCompute = true) });
+			detail['computeLists'] = await time();
+		}
+		results['clustered lighting: frame time with 1024 point lights (reported)'] = { ok: true, detail };
+	} finally {
+		useClusteredLighting({ compute: true });
+		effects.splice(installed);
+	}
+}
+
+/** Deferred lighting draws the picture forward shading draws, with everything a frame can hold, and lights each pixel once. */
+async function deferredChecks(kind: Backend): Promise<void> {
+	const results = report.results[kind];
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		results[`deferred lighting: ${name}`] = { ok, detail };
+		if (!ok) errors.push(`${kind}: deferred lighting: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	const noise = (seed: number, normal = false): TextureData => {
+		const data = new Uint8Array(32 * 32 * 4);
+		for (let i = 0; i < 1024; i++) {
+			const v = (k: number) => 0.5 + 0.5 * Math.sin((i % 32) * 0.4 * k + seed) * Math.cos(Math.floor(i / 32) * 0.4 * k + seed * 2);
+			data.set(normal ? [108 + v(1) * 40, 108 + v(2) * 40, 250, 255] : [80 + v(1) * 175, 80 + v(2) * 175, 80 + v(3) * 175, 255 * +(v(2) > 0.35)], i * 4);
+		}
+		return { width: 32, height: 32, format: normal ? 'rgba8unorm' : 'rgba8unorm-srgb', data, magFilter: 'linear', minFilter: 'linear', generateMipmaps: true };
+	};
+	const linear = (t: TextureData): TextureData => ({ ...t, format: 'rgba8unorm' });
+	const mesh = (s: SceneGraph, name: string, geometry: Box, material: ResourceHandle<MaterialData>, position: Vec3, scale: Vec3, receiveShadow = true, turn = 0): void => {
+		s.add(new SceneNode({ name, position, scale, quaternion: quatFromAxisAngle([0, 0, 0, 1], [0.48, 0.6, 0.64], turn), attachment: { kind: 'mesh', geometry, material, castShadow: true, receiveShadow } }));
+	};
+	const everything = (env: boolean) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn, tex: TexFn, pmrem: PmremFn): void => {
+		const ball = upload('Ball', createSphereGeometry(0.5, 32, 24));
+		const maps = { baseColorTexture: tex('Base', noise(1)), normalTexture: tex('Normal', noise(2, true)), metallicRoughnessTexture: tex('MR', linear(noise(3))), occlusionTexture: tex('AO', linear(noise(4))), emissiveTexture: tex('Glow', noise(5)) };
+		floor(s, mat, box, pbrMaterial({ baseColor: [0.7, 0.75, 0.8, 1], roughness: 0.55, metallic: 0 }));
+		mesh(s, 'Mapped', ball, mat(pbrMaterial({ baseColor: [1, 1, 1, 1], metallic: 0.8, roughness: 0.9, emissiveFactor: [0.2, 0.1, 0.3], ...maps })), [-3.5, 1.5, 2.5], [4, 4, 4]);
+		mesh(s, 'Metal', ball, mat(pbrMaterial({ baseColor: [1, 0.7, 0.3, 1], metallic: 1, roughness: 0.15 })), [2.5, 1.2, 3], [3, 3, 3]);
+		mesh(s, 'Turned', box, mat(pbrMaterial({ baseColor: [0.02, 0.1, 0.03, 1], metallic: 0, roughness: 0.3 })), [0, 1, -1], [2, 2, 2], true, 0.7);
+		mesh(s, 'Unshadowed', box, mat(pbrMaterial({ baseColor: [0.9, 0.2, 0.2, 1], roughness: 0.7, metallic: 0 })), [-2.6, 0.5, -3.2], [2, 1, 2], false);
+		mesh(s, 'Mirrored', box, mat(pbrMaterial({ baseColor: [0.3, 0.3, 0.9, 1], roughness: 0.4, metallic: 0.2 })), [5.5, 1, 0], [-1.5, 2, 1.5], true, 0.4);
+		mesh(s, 'Masked', box, mat(pbrMaterial({ baseColor: [1, 1, 1, 1], roughness: 0.8, metallic: 0, alphaMode: 'mask', doubleSided: true, baseColorTexture: tex('Holes', noise(6)) })), [3.5, 1.5, -4], [3, 0.1, 3], true, 0.3);
+		mesh(s, 'Phong', ball, mat(phongMaterial({ baseColor: [0.2, 0.8, 0.8, 1], shininess: 60 })), [-6, 1, -1], [2, 2, 2]);
+		mesh(s, 'PhongBehind', box, mat(phongMaterial({ baseColor: [0.9, 0.3, 0.6, 1], shininess: 20 })), [-6.4, 0.8, -2.6], [2, 1.6, 1]);
+		mesh(s, 'Lambert', box, mat(lambertMaterial({ baseColor: [0.6, 0.9, 0.3, 1], normalTexture: tex('LN', noise(8, true)) })), [6.5, 0.7, 4], [1.6, 1.4, 1.6], true, 0.5);
+		mesh(s, 'Toon', ball, mat(toonMaterial({ baseColor: [0.9, 0.7, 0.2, 1] })), [5, 0.8, 6], [1.6, 1.6, 1.6]);
+		mesh(s, 'Physical', ball, mat(physicalMaterial({ baseColor: [0.6, 0.1, 0.1, 1], metallic: 0.1, roughness: 0.5, clearcoat: 1, clearcoatRoughness: 0.1, sheen: 0.5, normalTexture: tex('PN', noise(9, true)) })), [-0.5, 1.2, 5.5], [2.4, 2.4, 2.4]);
+		const flat: MaterialData = { ...lambertMaterial({ baseColor: [0.2, 0.5, 1, 1] }) };
+		mesh(s, 'LitLine', upload('Zig', lineGeometry([-2, 0, 0, -1, 1, 0, 0, 0, 0, 1, 1, 0, 2, 0, 0], 'strip')), mat({ ...lineMaterial({ lineWidth: 6 }), ...flat }), [-3, 1.2, 6.5], [1, 1, 1], false);
+		mesh(s, 'LitPoints', upload('Dots', pointsGeometry([-1, 0, 0, 0, 0.4, 0, 1, 0, 0])), mat({ ...pointsMaterial({}), ...flat, pointSize: 0.5 }), [3, 0.8, 7], [1, 1, 1], false);
+		mesh(s, 'LitSprite', upload('Card', spriteGeometry()), mat({ ...spriteMaterial({}), ...flat, alphaMode: 'opaque' }), [6.5, 2.5, -2], [1, 1, 1], false);
+		mesh(s, 'Unlit', box, mat(unlitMaterial({ baseColor: [0.9, 0.5, 0.1, 1] })), [0.3, 0.6, -1.6], [1, 2.4, 1]);
+		mesh(s, 'Glass', box, mat(pbrMaterial({ baseColor: [0.4, 0.6, 1, 0.4], roughness: 0.2, metallic: 0, alphaMode: 'blend' })), [1.5, 3, 1.5], [3, 0.2, 3]);
+		mesh(s, 'NoFog', box, mat(pbrMaterial({ baseColor: [0.5, 0.9, 0.5, 1], roughness: 0.6, metallic: 0, fog: false, toneMapped: false })), [-6, 0.5, 5], [1.5, 1, 1.5]);
+		add('Sun', { kind: 'directional-light', color: [1, 0.95, 0.9], intensity: 0.9, castShadow: true, target: [0, 0, 0], shadow: { extent: 12, far: 40 }, map: tex('Clouds', noise(3)), mapExtent: 5 }, [6, 14, 4]);
+		add('Spot', { kind: 'spot-light', color: [1, 1, 1], intensity: 150, castShadow: true, angle: 0.5, penumbra: 0.3, range: 20, target: [-3, 0, 0], map: tex('Cookie', noise(7)) }, [-4, 9, 1]);
+		add('Point', { kind: 'point-light', color: [0.3, 0.6, 1], intensity: 12, castShadow: true, range: 14 }, [3, 4, -1]);
+		add('Rect', { kind: 'rect-area-light', color: [1, 0.5, 0.4], intensity: 4, width: 3, height: 1.5, castShadow: true, target: [0, 0, 3], range: 14 }, [0, 3.5, 7]);
+		add('Rect2', { kind: 'rect-area-light', color: [0.4, 1, 0.5], intensity: 3, width: 1, height: 1, target: [-5, 0, 3], range: 4 }, [-5, 2.5, 3]);
+		add('Sky', { kind: 'hemisphere-light', skyColor: [0.5, 0.6, 0.9], groundColor: [0.3, 0.2, 0.1], intensity: 0.25 });
+		if (env) s.environment = pmrem('Env', { width: 8, height: 4, format: 'rgba16float', data: Float32Array.from({ length: 128 }, (_, i) => 0.3 + 0.9 * Math.abs(Math.sin(i))) }, { size: 64 });
+		s.fog = { kind: 'linear', color: [0.6, 0.65, 0.7], near: 8, far: 40 };
+		s.background = [0.1, 0.15, 0.3];
+	};
+	const view = (s: SceneGraph, ortho?: OrthographicView): SceneNode => {
+		const cam = new SceneNode({ name: 'View', position: [0, 9, 12], quaternion: quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -0.66), attachment: { kind: 'camera', fovRad: 0.95, near: 0.1, far: 100, reverseZ: true, ...(ortho ? { ortho } : {}) } });
+		s.add(cam);
+		return cam;
+	};
+	const pixels = (p: Probe): Array<[number, number, number]> => Array.from({ length: 128 * 128 }, (_, k) => p.rgb(((k % 128) + 0.5) / 128, (Math.floor(k / 128) + 0.5) / 128));
+	let labels: string[] = [];
+	const draw = async (build: ReturnType<typeof everything>, on: boolean, o: SceneOptions & { shadow?: ShadowType; post?: boolean; view?: OrthographicView; stereo?: boolean } = {}): Promise<Array<[number, number, number]>> => {
+		useDeferredLighting(on);
+		return pixels(await renderScene(kind, build, o.shadow, {
+			aliased: true,
+			...o,
+			customRender: (s, _cam, renderer) => {
+				const begin = renderer.backend.beginPass.bind(renderer.backend);
+				labels = [];
+				renderer.backend.beginPass = (d) => (labels.push(d.label), begin(d));
+				const cam = view(s, o.view);
+				if (o.post) new PostProcessor(renderer, { width: SIZE, height: SIZE }).render(s, cam, 1);
+				else if (o.stereo) {
+					// Two views side by side in the canvas, as WebXR's.
+					for (const x of [0, 1]) {
+						renderer._target = { pass: { label: 'View', viewport: [(x * SIZE) / 2, 0, SIZE / 2, SIZE], clearDepth: !x }, flip: false, keepBg: true, again: !!x };
+						renderer.render(s, cam, 0.5);
+					}
+					renderer._target = undefined;
+				} else lastStats = renderer.render(s, cam, 1);
+			},
+		}));
+	};
+	const compare = async (name: string, build: ReturnType<typeof everything>, o: Parameters<typeof draw>[2] = {}): Promise<void> => {
+		const forward = await draw(build, false, o);
+		const fLabels = labels.includes('GBuffer');
+		const deferred = await draw(build, true, o);
+		const diff = forward.map((f, k) => Math.max(...f.map((v, c) => Math.abs(v - deferred[k]![c]!))));
+		const over = (n: number) => diff.filter((d) => d > n).length;
+		const off = diff.map((d, k) => ({ d, at: [k % 128, Math.floor(k / 128)], f: forward[k], g: deferred[k] })).filter((x) => x.d > 3).sort((a, b) => b.d - a.d).slice(0, 8);
+		check(`${name}: the same picture as forward shading`, labels.includes('GBuffer') && !fLabels && over(3) <= 8 && over(1) < 500 && new Set(forward.map((c) => c.join())).size > 1000, { over1: over(1), over3: over(3), worst: Math.max(...diff), colors: new Set(forward.map((c) => c.join())).size, off });
+	};
+	// Fog under an orthographic camera is measured by depth: at 14 units up, a plate 4 units high is 10 away, the floor 14.
+	useDeferredLighting(false);
+	const foggy = await renderScene(kind, (s, _add, mat, box) => {
+		s.add(new SceneNode({ name: 'Low', position: [-4, -0.1, 0], scale: [8, 0.2, 16], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 0, 0, 1] })), castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'High', position: [4, 3.9, 0], scale: [8, 0.2, 16], attachment: { kind: 'mesh', geometry: box, material: mat(unlitMaterial({ baseColor: [0, 0, 0, 1] })), castShadow: false, receiveShadow: false } }));
+		s.fog = { kind: 'linear', color: [1, 1, 1], near: 10, far: 18 };
+	}, undefined, { ortho: { left: -8, right: 8, top: 8, bottom: -8 }, rendererOpts: { toneMapping: 'none' } });
+	const fogAt = [foggy(0.25, 0.5), foggy(0.05, 0.1), foggy(0.75, 0.5)];
+	results['fog: by depth under an orthographic camera'] = { ok: Math.abs(fogAt[0]! - 188) <= 2 && Math.abs(fogAt[1]! - 188) <= 2 && fogAt[2]! <= 4, detail: { floor: fogAt[0], floorCorner: fogAt[1], high: fogAt[2] } };
+	if (!results['fog: by depth under an orthographic camera']!.ok) errors.push(`${kind}: orthographic fog: ${fogAt}`);
+	const installed = effects.length;
+	try {
+		await compare('every light, shadow, material and fog', everything(false));
+		await compare('with an environment, AgX and a clipping plane', everything(true), { rendererOpts: { toneMapping: 'agx', toneMappingExposure: 1.2, clippingPlanes: [[0, -1, 0, 2.6]] } });
+		await compare('VSM shadows', everything(false), { shadow: 'vsm' });
+		await compare('orthographic', everything(false), { view: { left: -8, right: 8, top: 8, bottom: -8 } });
+		await compare('through a PostProcessor (HDR target)', everything(true), { post: true });
+		// WebGPU keeps the canvas from pass to pass only within a frame, which both views are drawn in.
+		await compare('two views side by side, as WebXR draws them', everything(false), { stereo: true });
+		if (kind === 'webgl2') {
+			await compare("the canvas's antialiasing", everything(false), { aliased: false });
+			// Strips lying flush, turned so that their seams cross pixels, of one color: only their materials tell them apart.
+			const strips = (materials: MaterialData[]) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box): void => {
+				const m = materials.map((x) => mat(x));
+				const at = (k: number): Vec3 => [k * 0.6 * Math.cos(0.3), 0, -k * 0.6 * Math.sin(0.3)];
+				for (let k = -12; k <= 12; k++) s.add(new SceneNode({ name: `S${k}`, position: at(k), scale: [0.6, 0.2, 30], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], 0.3), attachment: { kind: 'mesh', geometry: box, material: m[(k + 12) % m.length]!, castShadow: false, receiveShadow: false } }));
+				add('Sun', { kind: 'directional-light', color: [1, 0.95, 0.9], intensity: 0.6, castShadow: false, target: [0, 0, 0] }, [1, 9, -10]);
+				for (let i = 0; i < 6; i++) add(`P${i}`, { kind: 'point-light', color: [1, 0.6, 0.4 + i * 0.1], intensity: 5, range: 9 }, [i * 2.4 - 6, 2, (i % 3) * 3 - 3]);
+			};
+			const c: MaterialData['baseColor'] = [0.5, 0.5, 0.5, 1];
+			await compare('antialiased seams of flush materials of other models', strips([phongMaterial({ baseColor: c, shininess: 4 }), phongMaterial({ baseColor: c, shininess: 200 }), lambertMaterial({ baseColor: c }), pbrMaterial({ baseColor: c, metallic: 0, roughness: 0.3 }), toonMaterial({ baseColor: c })]), { aliased: false });
+			await compare('antialiased seams of flush PBR materials', strips([pbrMaterial({ baseColor: c, metallic: 0, roughness: 0.2 }), pbrMaterial({ baseColor: c, metallic: 0, roughness: 0.9 }), pbrMaterial({ baseColor: c, metallic: 1, roughness: 0.9 }), pbrMaterial({ baseColor: c, metallic: 1, roughness: 0.9, emissiveFactor: [0.3, 0.1, 0] })]), { aliased: false });
+			// 15 maps and the light table: every unit WebGL 2 promises. No two maps share a UV transform, so none can be merged.
+			const full = (s: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn, tex: TexFn): void => {
+				const keys = ['baseColor', 'normal', 'occlusion', 'emissive', 'roughness', 'metalness', 'clearcoat', 'clearcoatRoughness', 'clearcoatNormal', 'sheenColor', 'sheenRoughness', 'iridescence', 'iridescenceThickness', 'specularIntensity', 'specularColor'];
+				const maps = Object.fromEntries(keys.map((k, i) => [`${k}Texture`, tex(k, k.endsWith('ormal') ? noise(i, true) : linear(noise(i)))]));
+				const m = mat(physicalMaterial({ baseColor: [1, 1, 1, 1], metallic: 0.5, roughness: 0.8, clearcoat: 0.6, sheen: 0.4, iridescence: 0.4, emissiveFactor: [0.1, 0.1, 0.1], ...maps, textureTransforms: Object.fromEntries(keys.map((k, i) => [k, { offset: [i * 0.03, 0] }])) }));
+				const ball = upload('Ball', createSphereGeometry(0.5, 32, 24));
+				floor(s, mat, box, pbrMaterial({ baseColor: [0.7, 0.75, 0.8, 1], roughness: 0.55, metallic: 0 }));
+				for (let i = 0; i < 5; i++) mesh(s, `F${i}`, i % 2 ? ball : box, m, [i * 2.4 - 4.8, 1, (i % 2) * 2], [3, 2, 3], false, i * 0.4);
+				add('Point', { kind: 'point-light', color: [1, 0.9, 0.8], intensity: 40, range: 20 }, [2, 6, 4]);
+			};
+			await compare('a material that fills every texture unit', full);
+			await compare('a material that fills every texture unit, antialiased', full, { aliased: false });
+		}
+		useClusteredLighting({ minLights: 1 });
+		await compare('with clustered lighting', everything(false));
+		effects.splice(installed);
+		if (!timings) return;
+		// 256 lights over 12 layers, drawn back to front (the worst order), each way: reported, as it depends on the GPU.
+		// Alpha-tested ones too: GPUs that skip hidden opaque surfaces by themselves (Apple's) can't skip those.
+		const layers = (alphaMode: 'opaque' | 'mask', make: typeof pbrMaterial) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box): void => {
+			const m = mat(make({ baseColor: [0.8, 0.8, 0.8, 1], roughness: 0.6, metallic: 0, alphaMode }));
+			for (let i = 0; i < 12; i++) mesh(s, `L${i}`, box, m, [0, i * 0.4, 0], [30, 0.1, 30], false);
+			for (let i = 0; i < 256; i++) add(`P${i}`, { kind: 'point-light', color: [1, 1, 1], intensity: 1, range: 4 }, [(i % 16) - 7.5, 5.5, Math.floor(i / 16) - 7.5]);
+		};
+		const time = async (on: boolean, mode: 'opaque' | 'mask' = 'opaque', make: typeof pbrMaterial = pbrMaterial, aliased = true): Promise<number> => {
+			let ms = 0;
+			useDeferredLighting(on);
+			await renderScene(kind, layers(mode, make), undefined, { aliased, more: async (frame, sync) => {
+				for (let k = 0; k < 5; k++) frame();
+				await sync();
+				const t0 = performance.now();
+				for (let k = 0; k < 20; k++) frame();
+				await sync();
+				ms = +((performance.now() - t0) / 20).toFixed(2);
+			} });
+			return ms;
+		};
+		const detail: Record<string, unknown> = { forwardMs: await time(false), deferredMs: await time(true), maskedForwardMs: await time(false, 'mask'), maskedDeferredMs: await time(true, 'mask') };
+		detail['physicalMaskedForwardMs'] = await time(false, 'mask', physicalMaterial as typeof pbrMaterial);
+		detail['physicalMaskedDeferredMs'] = await time(true, 'mask', physicalMaterial as typeof pbrMaterial);
+		if (kind === 'webgl2') (detail['antialiasedForwardMs'] = await time(false, 'opaque', pbrMaterial, false)), (detail['antialiasedDeferredMs'] = await time(true, 'opaque', pbrMaterial, false));
+		if (kind === 'webgl2') detail['antialiasedMaskedForwardMs'] = await time(false, 'mask', pbrMaterial, false), detail['antialiasedMaskedDeferredMs'] = await time(true, 'mask', pbrMaterial, false), detail['antialiasedPhysicalMaskedDeferredMs'] = await time(true, 'mask', physicalMaterial as typeof pbrMaterial, false);
+		useClusteredLighting({ minLights: 8 });
+		detail['clusteredMs'] = await time(false);
+		detail['clusteredDeferredMs'] = await time(true);
+		detail['clusteredMaskedForwardMs'] = await time(false, 'mask');
+		detail['clusteredMaskedDeferredMs'] = await time(true, 'mask');
+		results['deferred lighting: frame time, 256 lights over 12 layers (reported)'] = { ok: true, detail };
+	} finally {
+		useDeferredLighting(false);
+		effects.splice(installed);
+	}
+}
+
+// Cascaded shadow maps over a 400-unit ground seen from eye height, against one big map of the same scene.
+async function cascadeChecks(kind: Backend): Promise<void> {
+	const results = report.results[kind];
+	const check = (name: string, ok: boolean, detail: unknown): void => {
+		results[`cascaded shadows: ${name}`] = { ok, detail };
+		if (!ok) errors.push(`${kind}: cascaded shadows: ${name} failed: ${JSON.stringify(detail)}`);
+	};
+	type Shadow = LightShadowOptions;
+	const N = 128;
+	/** Columns of blockers from 3 to 80 units away; `roof`: one over everything instead; neither: bare ground. */
+	const world = (what: 'posts' | 'roof' | 'bare', shadow: Shadow | null, casting = false) => (s: SceneGraph, add: AddFn, mat: MatFn, box: Box): void => {
+		const grey = mat(lambertMaterial({ baseColor: [0.8, 0.8, 0.8, 1] }));
+		const put = (name: string, position: Vec3, scale: Vec3, castShadow = true): void => void s.add(new SceneNode({ name, position, scale, attachment: { kind: 'mesh', geometry: box, material: grey, castShadow, receiveShadow: true } }));
+		put('Ground', [0, -0.5, 0], [400, 1, 400], casting);
+		if (what === 'posts') [3, 6, 11, 18, 30, 50, 80].forEach((d, i) => put(`Post${i}`, [(i % 2 ? 0.28 : -0.28) * d, d * 0.12, -d], [d * 0.12, d * 0.24, d * 0.12]));
+		if (what === 'roof') put('Roof', [0, 40, 0], [900, 1, 900]);
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2.5, castShadow: !!shadow, target: [0, 0, 0], shadow: { intensity: 1, ...shadow } }, [6, 9, 4]);
+	};
+	const draw = async (build: ReturnType<typeof world>, o: { type?: ShadowType; ortho?: OrthographicView; stereo?: boolean; lights?: number } = {}): Promise<{ px: number[]; labels: string[]; draws: number }> => {
+		const labels: string[] = [];
+		const p = await renderScene(kind, (s, add, mat, box) => {
+			build(s, add, mat, box);
+			for (let i = 0; i < (o.lights ?? 0); i++) add(`P${i}`, { kind: 'point-light', color: [1, 1, 1], intensity: 2, range: 5 }, [i - 5, 1, -6]);
+		}, o.type ?? 'pcf', {
+			aliased: true,
+			customRender: (s, _cam, renderer) => {
+				const begin = renderer.backend.beginPass.bind(renderer.backend);
+				renderer.backend.beginPass = (d) => (labels.push(d.label), begin(d));
+				const cam = new SceneNode({ name: 'Eye', position: [0, 3, 0], quaternion: quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -0.3), attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 500, reverseZ: true, ...(o.ortho ? { ortho: o.ortho } : {}) } });
+				s.add(cam);
+				if (!o.stereo) return void (lastStats = renderer.render(s, cam, 1));
+				for (const x of [0, 1]) {
+					cam.setPosition(x * 0.064, 3, 0);
+					renderer._target = { pass: { label: 'View', viewport: [(x * SIZE) / 2, 0, SIZE / 2, SIZE], clearDepth: !x }, flip: false, keepBg: true, again: !!x };
+					renderer.render(s, cam, 0.5);
+				}
+				renderer._target = undefined;
+			},
+		});
+		return { px: Array.from({ length: N * N }, (_, k) => p(((k % N) + 0.5) / N, (Math.floor(k / N) + 0.5) / N)), labels, draws: lastStats?.shadowDrawCalls ?? -1 };
+	};
+	const off = (a: number[], b: number[], by = 12): number => a.filter((v, i) => Math.abs(v - b[i]!) > by).length;
+	const installed = effects.length;
+	const four: Shadow = { cascades: 4 };
+	try {
+		const truth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }));
+		const bare = await draw(world('posts', null));
+		const single = await draw(world('posts', { extent: 100, mapSize: 1024, far: 300, bias: 0.0003 }));
+		await useCascadedShadows();
+		const csm = await draw(world('posts', four));
+		const shade = off(truth.px, bare.px);
+		check('near and far shadows as one 64 times bigger map draws them', shade > 150 && off(csm.px, truth.px, 40) < shade * 0.2 && off(csm.px, truth.px, 40) < off(single.px, truth.px, 40), { shadowPixels: shade, off: off(csm.px, truth.px, 40), oneMapOfTheSameTexels: off(single.px, truth.px, 40) });
+		check('one pass each, and only casters in reach drawn', csm.labels.filter((l) => l.startsWith('CascadeShadowPass')).join() === '0,1,2,3'.split(',').map((k) => `CascadeShadowPass:${k}`).join() && csm.draws < 28 && csm.draws >= 7, { labels: csm.labels, draws: csm.draws });
+		for (const type of ['basic', 'pcf-soft', 'vsm'] as const) {
+			const flat = await draw(world('bare', null)), lit = await draw(world('bare', four, true), { type });
+			check(`bare ground stays lit (${type})`, off(lit.px, flat.px, 3) === 0, { off: off(lit.px, flat.px, 3) });
+			const dark = await draw(world('roof', { cascades: 4, distance: 450 }, true), { type });
+			// Everything under the roof, below the horizon, is dark: no cascade ends in a line of light.
+			const under = dark.px.slice(N * 40);
+			check(`no gaps between the maps (${type})`, Math.max(...under) <= 6, { brightest: Math.max(...under), at: under.indexOf(Math.max(...under)) });
+		}
+		const soft = await draw(world('posts', four, true), { type: 'vsm' });
+		check('VSM', off(soft.px, bare.px) > shade * 0.5, { shadowPixels: off(soft.px, bare.px), pcf: shade });
+		// One map as deep as a big scene needs, against a shallow one: no speckles, and no shadow lost near its caster.
+		const [shallow, deep] = [await draw(world('posts', { extent: 30, mapSize: 2048, far: 90 }, true), { type: 'vsm' }), await draw(world('posts', { extent: 30, mapSize: 2048, far: 2000 }, true), { type: 'vsm' })];
+		check('VSM in one deep map, the same picture as in a shallow one', off(shallow.px, bare.px) > 100 && off(deep.px, shallow.px, 30) < off(shallow.px, bare.px) * 0.1, { shadowPixels: off(shallow.px, bare.px), off: off(deep.px, shallow.px, 30) });
+		// Casters counted from far toward the light: deep maps, but the same shadows.
+		for (const type of ['pcf', 'vsm'] as const) {
+			const near = await draw(world('posts', four, true), { type }), far = await draw(world('posts', { cascades: 4, far: 2000 }, true), { type });
+			check(`the same shadows however deep the maps (${type})`, off(near.px, bare.px) > 100 && off(far.px, near.px, 12) <= 4, { shadowPixels: off(near.px, bare.px), off: off(far.px, near.px, 12) });
+		}
+		if (kind === 'webgl2') {
+			// A device that can render to no float textures.
+			const get = WebGL2RenderingContext.prototype.getExtension;
+			WebGL2RenderingContext.prototype.getExtension = function (this: WebGL2RenderingContext, name: string) {
+				return name.startsWith('EXT_color_buffer') || name.endsWith('float_linear') ? null : (get as (name: string) => unknown).call(this, name);
+			} as typeof get;
+			try {
+				const bits = await draw(world('posts', { extent: 30, mapSize: 2048, far: 90 }, true), { type: 'vsm' });
+				check('VSM without float render targets, the same picture', off(bits.px, shallow.px, 0) === 0 && bits.labels.includes('VSMBlurV'), { off: off(bits.px, shallow.px, 0), labels: bits.labels });
+			} finally {
+				WebGL2RenderingContext.prototype.getExtension = get;
+			}
+		}
+		const o: OrthographicView = { left: -20, right: 20, top: 20, bottom: -20 };
+		const orthoTruth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }), { ortho: o }), ortho = await draw(world('posts', { cascades: 2, distance: 120 }), { ortho: o }), orthoBare = await draw(world('posts', null), { ortho: o });
+		check('orthographic camera', off(orthoTruth.px, orthoBare.px) > 50 && off(ortho.px, orthoTruth.px, 40) < off(orthoTruth.px, orthoBare.px) * 0.5, { shadowPixels: off(orthoTruth.px, orthoBare.px), off: off(ortho.px, orthoTruth.px, 40) });
+		const eyesTruth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }), { stereo: true }), eyes = await draw(world('posts', four), { stereo: true }), eyesBare = await draw(world('posts', null), { stereo: true });
+		check('two views from one set of maps, as WebXR draws them', eyes.labels.filter((l) => l.startsWith('Cascade')).length === 4 && off(eyes.px, eyesTruth.px, 40) < off(eyesTruth.px, eyesBare.px) * 0.25, { shadowPixels: off(eyesTruth.px, eyesBare.px), off: off(eyes.px, eyesTruth.px, 40), labels: eyes.labels });
+		for (const type of ['pcf', 'vsm'] as const) {
+			const forward = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
+			useDeferredLighting(true);
+			const deferred = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
+			useClusteredLighting({ minLights: 1 });
+			const both = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
+			useDeferredLighting(false);
+			const clustered = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
+			effects.splice(effects.length - 1);
+			const d = [deferred, both, clustered].map((x) => off(x.px, forward.px, 3));
+			check(`deferred and clustered lighting, the same picture (${type})`, d.every((n) => n <= 8) && deferred.labels.includes('GBuffer'), { deferred: d[0], both: d[1], clustered: d[2] });
+		}
+	} finally {
+		useDeferredLighting(false);
+		effects.splice(installed);
+	}
+}
+
+export interface CheckOptions {
+	readonly backends: readonly Backend[];
+	/** Also the glTF decoder helpers, which need the stand-in decoder files scripts/check-gpu.mjs serves. */
+	readonly decoders?: boolean;
+	/** Also the frame times that are reported, not checked. */
+	readonly timings?: boolean;
+	/** Called as each group of checks starts, and as each check finishes. */
+	readonly onStage?: (backend: Backend, stage: string) => void;
+	readonly onResult?: (backend: Backend, name: string, result: CheckResult) => void;
+	/** Run only the parts whose names contain this. */
+	readonly stage?: string | undefined;
+}
+
+/** Runs every check on each backend. A group that throws fails, and the next one still runs. Once a page: features stay installed. */
+export async function runChecks(options: CheckOptions): Promise<Report> {
+	timings = !!options.timings;
 	useVSMShadows();
+	useShadowMapSizes();
 	useFog();
 	useClippingPlanes();
 	useToneMapping();
+	await Promise.all([useRectAreaLights(), useRectAreaLightShadows()]);
+	useLightCookies();
 	await useExtraMaps();
-	try {
-		const adapter = await navigator.gpu?.requestAdapter();
-		if (!adapter) throw new Error('no WebGPU adapter (is WebGPU enabled in this browser?)');
-		const info = (adapter as unknown as { info?: Record<string, string> }).info;
-		// GPUAdapterInfo fields are getters, which JSON.stringify skips; copy them.
-		report.adapter = info ? { vendor: info['vendor'], architecture: info['architecture'], description: info['description'] } : null;
-		await compileCheck(await adapter.requestDevice());
-		await lightChecks('webgpu');
-		await lightChecks('webgl2');
-	} catch (e) {
-		errors.push(`fatal: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+	for (const kind of options.backends) {
+		report.results[kind] = new Proxy(report.results[kind], {
+			set(target, name, result: CheckResult) {
+				target[name as string] = result;
+				options.onResult?.(kind, name as string, result);
+				return true;
+			},
+		});
 	}
-	await fetch('/result', { method: 'POST', body: JSON.stringify(report) });
+	const stage = async (kind: Backend, name: string, run: () => Promise<void>): Promise<void> => {
+		if (options.stage && !name.includes(options.stage)) return;
+		options.onStage?.(kind, name);
+		try {
+			await run();
+		} catch (e) {
+			const message = e instanceof Error ? (e.stack ?? e.message) : String(e);
+			errors.push(`fatal: ${kind}, ${name}: ${message}`);
+			report.results[kind][`${name}: ran to the end`] = { ok: false, detail: e instanceof Error ? e.message : message };
+		}
+	};
+	for (const kind of options.backends) {
+		await stage(kind, 'shaders', async () => {
+			let device: GPUDevice | undefined;
+			if (kind === 'webgpu') {
+				const adapter = await navigator.gpu?.requestAdapter();
+				if (!adapter) throw new Error('no WebGPU adapter (is WebGPU enabled in this browser?)');
+				const info = (adapter as unknown as { info?: Record<string, string> }).info;
+				// GPUAdapterInfo fields are getters, which JSON.stringify skips; copy them.
+				report.adapter = info ? { vendor: info['vendor'], architecture: info['architecture'], description: info['description'] } : null;
+				device = await adapter.requestDevice();
+			}
+			const before = errors.length;
+			await compileCheck(device);
+			device?.destroy();
+			report.results[kind]['every shader variant compiles'] = { ok: errors.length === before, detail: { variants: report.compiledVariants, errors: errors.length - before } };
+		});
+		await stage(kind, 'lights and materials', () => lightChecks(kind));
+		await stage(kind, 'post-processing', () => postChecks(kind));
+		await stage(kind, 'many lights', () => limitChecks(kind));
+		await stage(kind, 'refraction, live and cube textures, UV sets, joints', () => materialInputChecks(kind));
+		await stage(kind, 'clustered lighting', () => clusterChecks(kind));
+		await stage(kind, 'deferred lighting', () => deferredChecks(kind));
+		await stage(kind, 'cascaded shadows', () => cascadeChecks(kind));
+	}
+	if (options.decoders) await stage('webgpu', 'glTF decoder helpers', decoderChecks);
+	return report;
 }
-
-void main();

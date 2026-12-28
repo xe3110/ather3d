@@ -16,7 +16,9 @@ import {
 import type {
 	ClipPlane,
 	DirectionalLightAttachment,
+	LightShadowOptions,
 	PointLightAttachment,
+	RectAreaLightAttachment,
 	SpotLightAttachment,
 	GeometryData,
 	MaterialData,
@@ -28,12 +30,13 @@ import type {
 	TextureData,
 	TextureTransform,
 	ToneMapping,
+	UVSet,
 } from '../core/index.ts';
 import type { Mat4 } from '../math/index.ts';
 import type { CameraAttachment } from '../core/index.ts';
 import type { ProbeDraw } from '../shading/extra-maps.ts';
 import type { deformGeometry } from '../animation/index.ts';
-import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineTextureSlot, RenderPassDescriptor } from '../hal/index.ts';
+import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineDescriptor, PipelineTextureSlot, RenderPassDescriptor, TextureDescriptor } from '../hal/index.ts';
 import {
 	compileShadowCasterToGLSL300,
 	compileShadowCasterToWGSL,
@@ -50,6 +53,8 @@ import {
 	effects,
 	createVSMShaders,
 	MATERIAL_TEXTURE_SLOT_COUNT,
+	registerHdrOutput,
+	uvSetBit,
 	MATERIAL_UNIFORM_FLOATS,
 	materialTextureKey,
 	packModelUniforms,
@@ -57,8 +62,7 @@ import {
 	slotAllowedForModel,
 	textureSlotsOf,
 	MAX_CLIP_PLANES,
-	MAX_LIGHTS,
-	MAX_SHADOW_TILES,
+	type FrameLights, type ShadowPass,
 	type CustomShaderSpec,
 	type MaterialGraph,
 	type MaterialTextureBinding,
@@ -82,7 +86,7 @@ const POINT_SHADOW_FACES: ReadonlyArray<{ readonly dir: Vec3; readonly up: Vec3 
 
 /**
  * Shadow-map filtering, named after the matching Three.js shadow map types. `'vsm'` (variance shadow
- * maps) needs `useVSMShadows()` and 16-bit float render targets; without them it falls back to `'pcf-soft'`.
+ * maps) needs `useVSMShadows()`; without it it falls back to `'pcf-soft'`.
  */
 export type ShadowType = 'basic' | 'pcf' | 'pcf-soft' | 'vsm';
 
@@ -99,6 +103,16 @@ interface VSMResources {
 	dispose(): void;
 }
 
+let shadowPacker: typeof packShadowTiles | undefined;
+
+/**
+ * Lets each light's `shadow.mapSize` set its own shadow-map tile size, packed with the others in one atlas
+ * (`packShadowTiles`). Without it every tile has the same size and `mapSize` is ignored, with a warning.
+ */
+export function useShadowMapSizes(): void {
+	shadowPacker = packShadowTiles;
+}
+
 let vsmSupport: { readonly shaders: VSMShaders; create(b: GraphicsBackend, w: number, h: number): VSMResources } | undefined;
 
 /**
@@ -106,12 +120,16 @@ let vsmSupport: { readonly shaders: VSMShaders; create(b: GraphicsBackend, w: nu
  * frame. Call once before rendering; apps that never call it leave VSM out of their bundle.
  */
 export function useVSMShadows(): void {
+	let shaders: VSMShaders | undefined;
 	vsmSupport ??= {
-		shaders: createVSMShaders(),
+		// Made on first use: a shader fixes the frame layout, which a Renderer made after this call may still set.
+		get shaders() {
+			return (shaders ??= createVSMShaders());
+		},
 		create(b, width, height) {
 			const { depth, blur } = this.shaders;
 			const identity = createMat4();
-			const moments = (label: string): GPUTextureRef => b.createTexture({ label, width, height, format: 'rg16float', usage: 'render-target', wrapS: 'clamp-to-edge', wrapT: 'clamp-to-edge' });
+			const moments = (label: string): GPUTextureRef => b.createTexture({ label, width, height, format: 'rg32uint', usage: 'render-target', magFilter: 'nearest', minFilter: 'nearest' });
 			const pipeline = (label: string, shaderId: number, isBlur: boolean, cullMode: 'none' | 'front' | 'back' = 'none'): GPUPipelineRef =>
 				b.createPipeline({
 					label,
@@ -119,7 +137,7 @@ export function useVSMShadows(): void {
 					cullMode,
 					depthWrite: !isBlur,
 					shadowPass: true,
-					colorTarget: 'rg16float',
+					colorTarget: 'rg32uint',
 					...(isBlur ? { depthTest: false } : {}),
 				});
 			const a = moments('VSMMoments');
@@ -161,7 +179,7 @@ export function useVSMShadows(): void {
 /** Draws a `scene.background` texture over the whole view; made per renderer by `useBackgroundTextures()`. */
 interface BackgroundResources {
 	/** `mu` is scratch space for the material block (intensity, rotation, blurriness and the tone-map flag). */
-	draw(scene: SceneGraph, viewProj: Mat4, mu: Float32Array): void;
+	draw(scene: SceneGraph, viewProj: Mat4, mu: Float32Array, format?: PipelineDescriptor['colorTarget'], behind?: boolean): void;
 	dispose(): void;
 }
 
@@ -184,6 +202,70 @@ export function setReflectionSupport(fn: typeof reflectionSupport): void {
 	reflectionSupport ??= fn;
 }
 
+/** @internal Another version of a material's shader (see ./deferred.ts), with its part of the pipeline key. */
+export interface PlanRewrite {
+	readonly key: string;
+	/** Drawn into the G-buffer, with only the clipping planes of the installed effects; `false`: with all the others. */
+	readonly geometry?: boolean;
+	/** Rewrites each compiled shader: WGSL, then the GLSL vertex and fragment shaders. */
+	readonly code: (src: string, wgsl: boolean) => string;
+	/** Not blended, unless the material asks for it: its alpha says something else. */
+	readonly solid?: boolean;
+	/** The textures it samples, after the material's. */
+	readonly textures?: readonly PipelineTextureSlot[];
+}
+/** @internal What `useDeferredLighting()` installs: a frame's (or view's) deferred lighting. */
+export type DeferredSupport = (backend: GraphicsBackend, reverseZ: boolean, pass: Partial<RenderPassDescriptor> | undefined, size: { readonly width: number; readonly height: number } | undefined) => {
+	/** The versions of a mesh's shader to draw it with, the G-buffer's first (`undefined`: as it is); none to draw it forward. */
+	mesh(mat: MaterialData, shadows: boolean, topology: string | undefined): ReadonlyArray<PlanRewrite | undefined> | undefined;
+	/** Runs the G-buffer pass, `draw`ing its meshes, and returns its textures by slot. */
+	fill(draw: () => void): NonNullable<MaterialDrawPlan['packed']>;
+	/** Lights it, in the main pass; `bind` binds a material's pipeline, rewritten. */
+	light(viewProj: Mat4, bind: (mat: MaterialData, rewrite: PlanRewrite) => void): void;
+};
+let deferredSupport: DeferredSupport | undefined;
+/** @internal */
+export function setDeferredSupport(s: DeferredSupport | undefined): void {
+	deferredSupport = s;
+}
+
+/** @internal What `useRefraction()` installs (see ./refraction.ts). */
+export interface RefractionSupport {
+	/** Draws what is behind the scene's glass, if it has any, into textures, and tells how to draw each mesh over that. */
+	(renderer: Renderer, scene: SceneGraph, camWorld: Mat4, cam: CameraAttachment, aspect: number): readonly [See, FrameStats] | undefined;
+}
+/** How a pass draws a mesh: as it is (`undefined`), not at all (`null`), or showing what is behind it (its texture, by slot, and the shader that reads it). */
+export type See = (node: SceneNode, mat: MaterialData) => { readonly seen: ReadonlyArray<readonly [number, GPUTextureRef]>; readonly rewrite: PlanRewrite } | null | undefined;
+/** `null`: turned off by the app. */
+let refractionSupport: RefractionSupport | null | undefined;
+/**
+ * Shows what is behind a `physical` material with `transmission`, bent by its `ior` and `thickness`, split by
+ * `dispersion` and blurred by `roughness` (Three.js's transmission pass). Without it such materials let the background
+ * through by blending, straight. While one is in view the scene is drawn twice, once without them. They also show
+ * through one another, `layers` deep (default 4; `1`: not at all, as in Three.js): where they overlap on screen, each
+ * layer more takes a screen-sized texture and its blurring, but draws no other mesh again. The code loads on demand:
+ * glass bends from the first frame after the promise resolves. `loadGLB()`, `loadGLTF()` and `importThreeScene()` call
+ * it for models that need it, unless you turned it off with `useRefraction(false)`.
+ */
+export async function useRefraction(on = true, layers = 4): Promise<void> {
+	refractionSupport = on ? refractionSupport ?? undefined : null;
+	if (!on) return;
+	const { createRefraction } = await import('./refraction.ts');
+	registerHdrOutput(linearOutput);
+	if (refractionSupport !== null) refractionSupport = createRefraction(MATERIAL_TEXTURE_SLOT_COUNT + 3, FRAME_LAYOUT, layers);
+}
+/** @internal Whether glass shows what is behind it by itself, and so is drawn solid, into the depth too. */
+export const refracting = (): boolean => !!refractionSupport;
+/** @internal Installs refraction for a loaded model, unless the app chose already. */
+export async function loadRefraction(): Promise<void> {
+	if (refractionSupport !== undefined) return;
+	try {
+		await useRefraction();
+	} catch (e) {
+		console.warn(`ather3d: could not load the refraction code, so glass is see-through without bending (${e})`);
+	}
+}
+
 /**
  * Lets `scene.background` be a texture: an equirectangular sky, a cube, or (with `scene.backgroundMapping =
  * 'screen'`) an image stretched over the view. Call once before rendering; colors work without it, and apps that
@@ -201,13 +283,14 @@ export function useBackgroundTextures(): void {
 		const ib = b.createBuffer({ label: 'ather3d:backgroundTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
 		const refs: (GPUTextureRef | null)[] = new Array(MATERIAL_TEXTURE_SLOT_COUNT).fill(null);
 		return {
-			draw(scene, viewProj, mu) {
+			draw(scene, viewProj, mu, format, behind) {
 				const data = (scene.background as ResourceHandle<TextureData>).value;
 				const tex = _uploadedTextures.get(data);
 				if (!tex) return;
 				const mode = data.cube ? 'cube' : scene.backgroundMapping === 'screen' ? 'screen' : 'sky';
 				const slot = mode === 'screen' ? 0 : 23;
-				let p = pipes.get(mode);
+				const key = mode + (format ?? '');
+				let p = pipes.get(key);
 				if (!p) {
 					// Sky and cube backgrounds sample like environment maps: until that code has loaded, the clear color shows.
 					if (mode !== 'screen' && !extraMapsReady()) return;
@@ -220,14 +303,16 @@ export function useBackgroundTextures(): void {
 						depthTest: false,
 						shadowPass: false,
 						receiveShadows: false,
+						...(format ? { colorTarget: format } : {}),
 						materialTextures: [{ slot, glslName: slot ? 'u_envMapTex' : 'u_baseColorTex', fallback: 'white', ...(mode === 'cube' ? { cube: true } : {}) }],
 					});
-					pipes.set(mode, p);
+					pipes.set(key, p);
 				}
 				b.bindPipeline(p);
 				mu.fill(0, 0, MATERIAL_UNIFORM_FLOATS);
 				mu[4] = data.format.endsWith('srgb') ? 0 : 1;
 				mu[5] = scene.backgroundBlurriness;
+				mu[6] = !format ? 0 : format === 'rgba8unorm-srgb' ? 1 : behind ? 3 : 2;
 				mu[50] = scene.backgroundIntensity;
 				mu[51] = scene.backgroundRotation;
 				packUVTransform(mu, MATERIAL_UNIFORM_FLOATS, scene.backgroundTransform ?? {});
@@ -249,7 +334,7 @@ export function useBackgroundTextures(): void {
 }
 
 /** Writes `t` at `mu[o]` as `u_uvTransforms`' 2 `vec4f`s: `[a, b, c, d]`, `[tx, ty, 0, 0]`. */
-function packUVTransform(mu: Float32Array, o: number, t: TextureTransform): void {
+export function packUVTransform(mu: Float32Array, o: number, t: TextureTransform): void {
 	const r = t.rotation ?? 0;
 	const c = Math.cos(r);
 	const s = Math.sin(r);
@@ -281,7 +366,23 @@ export interface FrameStats {
 
 export interface RendererOptions {
 	readonly backend: GraphicsBackend;
+	/**
+	 * Each shadow's size in texels (default `1024`), when one light casts the frame's only shadow; with more, each
+	 * takes half that (at least 256). A light's `shadow.mapSize` sets its own, after `useShadowMapSizes()`.
+	 */
 	readonly shadowMapSize?: number;
+	/**
+	 * Optional budget: most directional, point, spot and rect area lights this renderer shades a frame (default: all
+	 * of them). Past it the extra ones are skipped, shadow-casting ones last. Each light costs every lit pixel a
+	 * little, so this caps the cost of scenes you don't control; it changes no shader.
+	 */
+	readonly maxLights?: number;
+	/**
+	 * Optional budget: most shadow-map tiles this renderer draws a frame (default: all of them). A directional or
+	 * spot light takes 1, a point light 6 (one per cube face) and a rect area light 2 (its 1 more of back faces isn't counted).
+	 * Shadow-casting lights past it draw unshadowed.
+	 */
+	readonly maxShadowTiles?: number;
 	/** Ambient light used when the scene has no ambient or hemisphere lights (default `0.14`). */
 	readonly ambientIntensity?: number;
 	/** Default depth bias for directional-light shadows (default `0.0025`). */
@@ -303,10 +404,11 @@ interface UploadedGeometry {
 	readonly vertexBuffer: GPUBufferRef;
 	readonly indexBuffer: GPUBufferRef;
 	readonly indexFormat: 'uint16' | 'uint32';
-	/** `TEXCOORD_1..3` and `COLOR_0` buffers (null when the mesh lacks one). */
+	/** `TEXCOORD_1..3`, `COLOR_0`, `TEXCOORD_4..11` and `TEXCOORD_1..16` buffers (null when the mesh lacks one). */
 	readonly uvBuffers: readonly (GPUBufferRef | null)[];
 	/** Zeros, bound for a UV set a material reads but the mesh lacks. */
 	zeroUvBuffer: GPUBufferRef | null;
+	zeroMoreUvBuffer?: GPUBufferRef;
 	/** White, bound for vertex colors a material reads but the mesh lacks. */
 	whiteBuffer?: GPUBufferRef | null;
 	/** Wide lines: each segment's ends' distances along the line (the fifth extra buffer of `segment-quads`). */
@@ -355,7 +457,9 @@ function slotTexture(
 interface MaterialDrawPlan {
 	readonly pipeline: GPUPipelineRef;
 	readonly transforms: readonly TextureTransform[];
-	/** Bit k: reads `TEXCOORD_k` (k = 1..3). */
+	/** Slots that sample a merged texture (to fit the device's texture units): their index and its GPU texture. */
+	readonly packed?: ReadonlyArray<readonly [number, GPUTextureRef]>;
+	/** Bit k: reads `TEXCOORD_k` (k = 1..3); bit 5: one past 3. */
 	readonly uvSets: number;
 	readonly def: ShadingModelDef;
 	/** The shader blends local light probes, so each draw passes the ones near it in the object uniforms. */
@@ -376,7 +480,9 @@ interface PlanOptions {
 	/** Linear HDR output into a target of this format (a reflection-probe capture or HDR render target), or `srgb`: tone-mapped linear color for an 8-bit render target, which encodes it. */
 	readonly hdr?: 'rgba16float' | 'rgba8unorm' | 'srgb' | undefined;
 	/** Explicit color attachment format when rendering into an offscreen `RenderTarget`. */
-	readonly colorTarget?: 'rgba16float' | 'rgba8unorm' | 'rgba8unorm-srgb' | undefined;
+	readonly colorTarget?: 'rgba16float' | 'rgba8unorm' | 'rgba8unorm-srgb' | 'rgba32uint' | undefined;
+	/** Deferred lighting's version of the shader. */
+	readonly rewrite?: PlanRewrite | undefined;
 	/** The geometry's `topology`, past triangles. */
 	readonly topology?: 'lines' | 'points' | 'sprite' | undefined;
 	/** Points and segments with their quads' corners as vertices (instanced meshes, see `cornersOf`). */
@@ -391,7 +497,9 @@ interface CpuDeformScratch {
 
 interface DeformedBufferEntry {
 	readonly geometry: GeometryData;
-	readonly vertexBuffer: GPUBufferRef;
+	vertexBuffer: GPUBufferRef;
+	/** Its vertices in the frame a post-processor drew before (`[buffer, frame]`), kept for their motion. */
+	previous?: [GPUBufferRef, number];
 	/** Morphed vertex colors, for a mesh whose morph targets have colors: the buffer, and the weights it holds. */
 	colors?: MorphedColors;
 	/** Allocated the first time this mesh is deformed on the CPU. */
@@ -469,9 +577,46 @@ export type ColorMorpher = (backend: GraphicsBackend, entry: { colors?: MorphedC
 let _colorMorpher: ColorMorpher | null = null;
 let _warnedNoDeformer = false;
 const _warnedEffects = new Set<string>();
-/** Warns once when something is `on` that the effect `fx` draws, and `use()` hasn't installed it. */
-function needsEffect(on: unknown, fx: 'fog' | 'clip' | 'tone', use: string): void {
-	if (on && !_warnedEffects.has(fx) && !effects.some((e) => e[fx])) _warnedEffects.add(fx), console.warn(`ather3d: ${fx === 'fog' ? 'scene.fog' : fx === 'clip' ? 'clipping planes' : 'tone mapping options'} need ${use}() from 'ather3d/shading'`);
+/** The texture packer (`./texture-pack.ts`), loaded the first time a material has more textures than fit. */
+let _packer: typeof import('./texture-pack.ts') | Promise<unknown> | undefined;
+/** Warns once when something is `on` that the effect `fx` draws, and it isn't installed: what `needs` which call. */
+function needsEffect(on: unknown, fx: 'fog' | 'clip' | 'tone' | 'lut' | 'cookies' | 'cascades' | 'mapSize', needs: string, from = 'shading'): void {
+	if (on && !_warnedEffects.has(fx) && (fx === 'mapSize' || !effects.some((e) => e[fx] !== undefined))) _warnedEffects.add(fx), console.warn(`ather3d: ${needs}() from 'ather3d/${from}'`);
+}
+
+/**
+ * Places square shadow tiles of `sizes` texels in an atlas: each is snapped to the smallest times a power of two,
+ * and they go largest first along a Z-order curve, which packs such squares without gaps. While the atlas would
+ * be over `maxDim` on a side, the largest tiles are halved. Returns each tile's `[x, y, size]` and the atlas size.
+ */
+export function packShadowTiles(sizes: readonly number[], maxDim: number): { at: Array<readonly [number, number, number]>; w: number; h: number } {
+	if (!sizes.length) return { at: [], w: 0, h: 0 };
+	let unit = Math.min(...sizes);
+	const k = sizes.map((s) => Math.max(0, Math.round(Math.log2(s / unit))));
+	for (;;) {
+		const at: Array<readonly [number, number, number]> = [];
+		let c = 0, w = 1, h = 1;
+		for (const i of k.map((_, i) => i).sort((a, b) => k[b]! - k[a]!)) {
+			// The curve's index: its even bits are x, its odd bits y.
+			let x = 0, y = 0;
+			for (let b = 0; c >> (2 * b); b++) (x |= ((c >> (2 * b)) & 1) << b), (y |= ((c >> (2 * b + 1)) & 1) << b);
+			at[i] = [x * unit, y * unit, unit << k[i]!];
+			c += 4 ** k[i]!;
+		}
+		while (w * h < c) w === h ? (w *= 2) : (h *= 2);
+		const top = Math.max(...k);
+		if (Math.max(w, h) * unit <= maxDim || (!top && unit <= 16)) return { at, w: w * unit, h: h * unit };
+		if (top) k.forEach((v, i) => v === top && (k[i] = v - 1));
+		else unit >>= 1;
+	}
+}
+
+/** Equal tiles of `size` in a grid as wide as it is tall, or twice as wide, shrunk to fit `maxDim`. */
+function gridShadowTiles(n: number, size: number, maxDim: number): ReturnType<typeof packShadowTiles> {
+	let w = n && 1, h = w;
+	while (w * h < n) w === h ? (w *= 2) : (h *= 2);
+	while (w * size > maxDim && size > 16) size >>= 1;
+	return { at: Array.from({ length: n }, (_, i) => [(i % w) * size, Math.floor(i / w) * size, size] as const), w: w * size, h: h * size };
 }
 
 /** @internal Called by `useMeshDeformation()` in `ather3d/animation`. */
@@ -539,32 +684,38 @@ export class Renderer implements Disposable {
 	private _warnedPrimitives = false;
 	private _warnedWideLines = false;
 	private _warnedVSM = false;
+	private _lut: object | null = null;
 	private readonly _pipelineCache = new Map<string, GPUPipelineRef>();
 	private readonly _shaderCache = new Map<string, number>();
-	private readonly _instanceBuffers = new Map<Float32Array, GPUBufferRef>();
-	private readonly _deformedBuffers = new Map<SceneNode, DeformedBufferEntry>();
+	private readonly _instanceBuffers = new Map<Float32Array, { ref: GPUBufferRef; frame: number }>();
+	/** @internal */
+	readonly _deformedBuffers = new Map<SceneNode, DeformedBufferEntry>();
 	private _frameNumber = 0;
 	private _disposed = false;
 	private readonly _shadowMapSize: number;
-	private _shadowAtlasCols = 1;
-	private _shadowAtlasRows = 1;
 	private _shadowAtlasW: number;
 	private _shadowAtlasH: number;
-	private _shadowTileSize: number;
+	private readonly _maxLights: number;
+	private readonly _maxTiles: number;
 	private readonly _ambientIntensity: number;
 	private readonly _shadowBias: number;
 
-	private readonly _proj = createMat4();
+	/** @internal The last frame's projection. */
+	readonly _proj = createMat4();
 	private readonly _view = createMat4();
-	private readonly _viewProj = createMat4();
+	/** @internal */
+	readonly _viewProj = createMat4();
 	private readonly _lightProj = createMat4();
 	private readonly _lightView = createMat4();
 	private readonly _lightVP = createMat4();
 	private readonly _normalMat = createMat4();
 	private readonly _frameUniforms = new Float32Array(FRAME_LAYOUT.size);
+	/** The light table (`LIGHT_TABLE_WIDTH` in ather3d/shading), grown 4096 floats (a row) at a time. */
+	private _lightData = new Float32Array(4096);
 	private readonly _matUniforms = new Float32Array(MATERIAL_UNIFORM_FLOATS + MATERIAL_TEXTURE_SLOT_COUNT * 8 + MAX_CLIP_PLANES * 4);
 	private readonly _matTexRefs: Array<GPUTextureRef | null> = new Array(MATERIAL_TEXTURE_SLOT_COUNT).fill(null);
-	private _warnedTexLimit = false;
+	/** Textures merged to fit the device's texture units (`./texture-pack.ts`) on the GPU, with what they were made from. */
+	private readonly _packed = new Map<TextureData, readonly [readonly TextureData[], GPUTextureRef]>();
 	private readonly _customKeyBySpec = new WeakMap<CustomShaderSpec, string>();
 	private readonly _customIdBySource = new Map<string, number>();
 	private readonly _frustum = new Frustum();
@@ -582,7 +733,8 @@ export class Renderer implements Disposable {
 		| {
 				readonly pass: Partial<RenderPassDescriptor>;
 				readonly flip: boolean;
-				readonly flipProjY?: boolean;
+				/** Changes the projection before it is used. */
+				adjust?(projection: Mat4): void;
 				/** `rgba8unorm-srgb`: a render target's tone-mapped color, which the texture encodes; otherwise linear HDR. */
 				readonly format?: 'rgba16float' | 'rgba8unorm' | 'rgba8unorm-srgb';
 				/** Draw `scene.background` texture into this target when set (false for reflection-probe captures). */
@@ -591,6 +743,8 @@ export class Renderer implements Disposable {
 				readonly projection?: Mat4;
 				/** Another view of the frame just drawn (an XR eye): its deformed meshes and shadow maps are reused. */
 				readonly again?: boolean;
+				/** What shows through transmissive meshes (./refraction.ts): which meshes this pass draws. */
+				readonly behind?: See;
 		  }
 		| undefined;
 
@@ -599,20 +753,19 @@ export class Renderer implements Disposable {
 		this._shadowMapSize = options.shadowMapSize ?? 1024;
 		this._shadowAtlasW = this._shadowMapSize;
 		this._shadowAtlasH = this._shadowMapSize;
-		this._shadowTileSize = this._shadowMapSize;
+		this._maxLights = Math.max(Math.round(options.maxLights ?? Infinity), 0);
+		this._maxTiles = Math.max(Math.round(options.maxShadowTiles ?? Infinity), 0);
 		this._ambientIntensity = options.ambientIntensity ?? 0.14;
 		this._shadowBias = options.shadowBias ?? 0.0025;
 		this.shadowType = options.shadowType ?? 'pcf';
 		this.meshDeformation = options.meshDeformation ?? 'gpu';
 	}
 
-	private _ensureShadowAtlas(neededTiles: number): void {
-		if (neededTiles <= 1 || this._shadowAtlasCols > 1) return;
-		const tile = Math.max(256, Math.floor(this._shadowMapSize / 2));
-		const cols = 4;
-		const rows = 2;
-		const w = tile * cols;
-		const h = tile * rows;
+	/** Grows the shadow atlas to at least `w` × `h` (it never shrinks, so frames don't remake it back and forth). */
+	private _ensureShadowAtlas(w: number, h: number): void {
+		if (w <= this._shadowAtlasW && h <= this._shadowAtlasH) return;
+		w = Math.max(w, this._shadowAtlasW);
+		h = Math.max(h, this._shadowAtlasH);
 		if (this._shadowMap) this.backend.destroyTexture(this._shadowMap);
 		this._disposeVSM();
 		this._shadowMap = this.backend.createTexture({
@@ -622,21 +775,18 @@ export class Renderer implements Disposable {
 			format: 'depth32float',
 			usage: 'shadow-map',
 		});
-		this._shadowAtlasCols = cols;
-		this._shadowAtlasRows = rows;
-		this._shadowTileSize = tile;
 		this._shadowAtlasW = w;
 		this._shadowAtlasH = h;
 	}
 
 	/** Creates the VSM resources at the atlas size, or returns `false` (warning once) when VSM can't run. */
 	private _ensureVSM(): boolean {
-		if (!this._vsm && vsmSupport && this.backend.floatRenderTargets !== false) {
+		if (!this._vsm && vsmSupport) {
 			this._vsm = vsmSupport.create(this.backend, this._shadowAtlasW, this._shadowAtlasH);
 		}
 		if (!this._vsm && !this._warnedVSM) {
 			this._warnedVSM = true;
-			console.warn("ather3d: 'vsm' shadows need useVSMShadows() and EXT_color_buffer_float; using 'pcf-soft'.");
+			console.warn("ather3d: 'vsm' shadows need useVSMShadows(); using 'pcf-soft'.");
 		}
 		return this._vsm !== null;
 	}
@@ -660,7 +810,7 @@ export class Renderer implements Disposable {
 			glslFragment: shadowGlsl.fragment,
 		});
 		this._shadowMap = this.backend.createTexture({
-			label: 'DirectionalShadowMap',
+			label: 'ShadowAtlas',
 			width: this._shadowMapSize,
 			height: this._shadowMapSize,
 			format: 'depth32float',
@@ -678,7 +828,8 @@ export class Renderer implements Disposable {
 		);
 	}
 
-	private _effectiveAlphaMode(mat: MaterialData): 'opaque' | 'mask' | 'blend' {
+	/** @internal */
+	_effectiveAlphaMode(mat: MaterialData): 'opaque' | 'mask' | 'blend' {
 		if (mat.alphaMode !== undefined) return mat.alphaMode;
 		if ((mat.shading ?? 'pbr') === 'physical' && (mat.transmission ?? 0) > 0) return 'blend';
 		return 'opaque';
@@ -713,7 +864,7 @@ export class Renderer implements Disposable {
 		sceneEnv: ResourceHandle<TextureData> | null = null,
 		caster?: 'depth' | 'moments',
 		mirrored = false,
-		{ probe = false, localProbes = false, reflections = false, hdr, colorTarget, topology, corners: cornerOption = false }: PlanOptions = {},
+		{ probe = false, localProbes = false, reflections = false, hdr, colorTarget, topology, corners: cornerOption = false, rewrite }: PlanOptions = {},
 	): MaterialDrawPlan {
 		const quad = topology === 'points' || topology === 'sprite' ? topology : undefined;
 		// Wide lines need useWideLines(); without it they draw a pixel wide (the cull loop warns).
@@ -725,7 +876,7 @@ export class Renderer implements Disposable {
 		const customSpec = shading === 'custom' ? mat.customShader : undefined;
 		const customKey = customSpec ? this._customShaderKey(customSpec) : '';
 		const doubleSided = mat.doubleSided === true || mat.clipCaps === true;
-		const alphaMode = this._effectiveAlphaMode(mat);
+		const alphaMode = rewrite?.solid ? mat.alphaMode ?? 'opaque' : this._effectiveAlphaMode(mat);
 		const usesShadows = receiveShadows && def.lit;
 		const envCombine = shading === 'unlit' || shading === 'lambert' || shading === 'phong' ? mat.envMapCombine ?? (mat.envMapMode === 'refraction' ? 'multiply' : undefined) : undefined;
 		const envRefraction = !!envCombine && mat.envMapMode === 'refraction';
@@ -734,17 +885,21 @@ export class Renderer implements Disposable {
 		// Vertex colors tint the base color in the main pass (shadows, as in Three.js, ignore them).
 		const vertexColors = mat.vertexColors === true && !caster && customSpec?.kind !== 'raw';
 		const local = lightProbe && localProbes;
-		// WebGPU and WebGL 2 guarantee 16 sampled textures per fragment stage (1 reserved for shadowMap when active).
-		const maxDeclared = usesShadows ? 15 : 16;
+		// Fog, clipping planes, tone mapping, rect lights and cookies, when installed: their part of the key and the graph.
+		let fxKey = '';
+		let lookups = 0;
+		const fxGraph: Partial<MaterialGraph> = {};
+		const output = caster ? undefined : hdr;
+		needsEffect(mat.clippingPlanes?.length, 'clip', 'clipping planes need useClippingPlanes');
+		needsEffect(mat.toneMapped === false, 'tone', 'tone mapping options need useToneMapping');
+		if (customSpec?.kind !== 'raw') for (const e of effects) {
+			if (rewrite?.geometry === !e.clip) continue;
+			const d = e.draw(mat, !!caster, !!output && output !== 'srgb');
+			if (d) (fxKey += d[0]), Object.assign(fxGraph, d[1]), (lookups |= d[2] ?? 0);
+		}
 
-		const bindings: MaterialTextureBinding[] = [];
-		const declaredSlots: PipelineTextureSlot[] = [];
-		const leaderByTexture = new Map<TextureData, { slot: MaterialTextureSlot; index: number }>();
-		const transforms: TextureTransform[] = [];
-		const transformIndexByKey = new Map<string, number>();
-		const slotKeyParts: string[] = [];
-		let uvSets = 0;
-
+		// The slots it samples, each texture once.
+		const entries: Array<{ readonly meta: (typeof def.textures & {})[number]; readonly texData: TextureData; readonly uvSet: UVSet; readonly xf: TextureTransform | undefined; readonly cube: boolean }> = [];
 		for (const meta of textureSlotsOf(def)) {
 			// A shadow caster samples only what shapes its silhouette.
 			if (caster && meta.slot !== 'displacement' && !(alphaMode === 'mask' && (meta.slot === 'baseColor' || meta.slot === 'alpha'))) continue;
@@ -753,28 +908,50 @@ export class Renderer implements Disposable {
 			const handle = slotTexture(mat, meta.slot, def, sceneEnv);
 			if (!handle || !slotAllowedForModel(meta.slot, def)) continue;
 			const texData = handle.value;
-			// Only environment maps sample cube textures.
+			// Environment maps, custom materials (not their shadows) and, with useCubeMaps(), other maps can be cube textures.
 			const cube = !!texData.cube;
-			if (cube && meta.slot !== 'envMap') continue;
-			const existingLeader = leaderByTexture.get(texData);
-			if (!existingLeader && declaredSlots.length >= maxDeclared) {
-				if (!this._warnedTexLimit) {
-					this._warnedTexLimit = true;
-					console.warn(
-						`ather3d: material exceeds the 16-texture fragment stage limit; skipping extra texture slot "${meta.slot}" and using its factor.`,
-					);
-				}
-				continue;
+			if (cube && meta.slot !== 'envMap' && (customSpec ? caster : !effects.some((e) => e.cubes?.(meta.slot)))) continue;
+			const xf = mat.textureTransforms?.[meta.slot];
+			const tc = xf?.texCoord ?? 0;
+			entries.push({ meta, texData, uvSet: tc > 3 && wide ? 0 : tc, xf, cube });
+		}
+		// The device's texture units, less those the renderer binds itself: the shadow map, the light table, the probe
+		// tables, the lookup textures and (WebGL 2, rect light soft shadows) the shadow map's raw depths.
+		const env = reflections && !caster && entries.some((e) => e.meta.slot === 'envMap');
+		const units = [...new Set(entries.map((e) => e.texData))];
+		const budget = (this.backend.maxFragmentTextures ?? 16) - (caster ? 0 : +usesShadows + +(def.lit || shading === 'custom') + +(local || env) + +env + (lookups & 1 && usesShadows && !vsm ? 1 : 0) + [...lookups.toString(2)].filter((b) => b === '1').length) - (rewrite?.textures?.length ?? 0);
+		const packed: Array<readonly [number, GPUTextureRef]> = [];
+		/** What each texture is sampled from: itself, or the texture it was merged into (none: left out). */
+		let sampled: ReadonlyMap<TextureData, TextureData> | undefined;
+		if (units.length > budget) {
+			// Until the packer has loaded, the first that fit.
+			if (_packer && 'fitTextures' in _packer) {
+				sampled = _packer.fitTextures(entries.map((e) => ({ slot: e.meta.slot, texture: e.texData, uv: `${e.uvSet}${e.xf ? JSON.stringify(e.xf) : ''}` })), budget, shading, this.backend.maxFragmentTextures ?? 16, rewrite && rewrite.geometry === undefined ? 1 : 0);
+				// Drawn after the G-buffer pass (./deferred.ts), it needed the unit its hidden pixels are found with.
+				if (new Set(sampled.values()).size > budget) rewrite = undefined;
+			} else {
+				_packer ??= import('./texture-pack.ts').then((m) => (_packer = m));
+				sampled = new Map(units.slice(0, Math.max(budget, 0)).map((t) => [t, t]));
 			}
+		}
+
+		const bindings: MaterialTextureBinding[] = [];
+		const declaredSlots: PipelineTextureSlot[] = [];
+		const leaderByTexture = new Map<TextureData, { slot: MaterialTextureSlot; index: number }>();
+		const transforms: TextureTransform[] = [];
+		const transformIndexByKey = new Map<string, number>();
+		const slotKeyParts: string[] = [];
+		let uvSets = 0;
+		for (const { meta, texData: original, uvSet, xf, cube } of entries) {
+			const texData = sampled ? sampled.get(original) : original;
+			if (!texData) continue;
+			const existingLeader = leaderByTexture.get(texData);
 			if (!existingLeader) {
 				leaderByTexture.set(texData, { slot: meta.slot, index: meta.index });
 				declaredSlots.push({ slot: meta.index, glslName: `u_${meta.slot}Tex`, fallback: meta.fallback ?? 'white', ...(cube ? { cube } : {}) });
+				if (texData !== original) packed.push([meta.index, this._packedTexture(texData, entries.filter((e) => sampled!.get(e.texData) === texData).map((e) => e.texData))]);
 			}
-
-			const xf = mat.textureTransforms?.[meta.slot];
-			const tc = xf?.texCoord;
-			const uvSet = tc === 1 || tc === 2 || tc === 3 ? tc : 0;
-			uvSets |= (1 << uvSet) & 14;
+			uvSets |= uvSetBit(uvSet);
 			let uvTransform: number | undefined;
 			if (xf && (xf.offset !== undefined || xf.rotation !== undefined || xf.scale !== undefined || xf.matrix !== undefined)) {
 				const xfKey = xf.matrix ? `m${xf.matrix.join(',')}` : `${xf.offset?.[0] ?? 0},${xf.offset?.[1] ?? 0},${xf.rotation ?? 0},${xf.scale?.[0] ?? 1},${xf.scale?.[1] ?? 1}`;
@@ -798,19 +975,9 @@ export class Renderer implements Disposable {
 
 		// Reflection probes wrap the environment lookup, so only materials with an environment can blend them.
 		const reflect = reflections && !caster && customSpec?.kind !== 'raw' && bindings.some((b) => b.slot === 'envMap');
-		const output = caster ? undefined : hdr;
-		// Fog, clipping planes and tone mapping, when installed: their part of the key and the graph.
-		let fxKey = '';
-		const fxGraph: Partial<MaterialGraph> = {};
-		needsEffect(mat.clippingPlanes?.length, 'clip', 'useClippingPlanes');
-		needsEffect(mat.toneMapped === false, 'tone', 'useToneMapping');
-		if (customSpec?.kind !== 'raw') for (const e of effects) {
-			const d = e.draw(mat, !!caster, !!output && output !== 'srgb');
-			if (d) (fxKey += d[0]), Object.assign(fxGraph, d[1]);
-		}
-		const pipeColorTarget = caster ? (caster === 'moments' ? ('rg16float' as const) : undefined) : colorTarget;
+		const pipeColorTarget = caster ? (caster === 'moments' ? ('rg32uint' as const) : undefined) : colorTarget;
 		if (vertexColors) uvSets |= 16;
-		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}|${slotKeyParts.join(',')}`;
+		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}${rewrite?.key ?? ''}|${slotKeyParts.join(',')}`;
 		const pipeKey = mirrored ? `${key}|m` : key;
 
 		let pipeline = this._pipelineCache.get(pipeKey);
@@ -857,14 +1024,15 @@ export class Renderer implements Disposable {
 					...(primitive ? { primitive } : {}),
 				};
 				const glsl = compileToGLSL300(graph, vsm);
-				const wgsl = compileToWGSL(graph, vsm);
+				const code = rewrite?.code ?? ((s: string) => s);
+				const wgsl = code(compileToWGSL(graph, vsm), true);
 				// The model may not look the environment up at all (Lambert): then it has no reflections to blend.
 				if (wgsl.includes('var reflTex')) this._reflectShaders.add(key);
 				shaderId = this.backend.createShader({
 					label: `${shading}:${key}`,
 					wgsl,
-					glslVertex: glsl.vertex,
-					glslFragment: glsl.fragment,
+					glslVertex: code(glsl.vertex, false),
+					glslFragment: code(glsl.fragment, false),
 				});
 			}
 			this._shaderCache.set(key, shaderId);
@@ -886,7 +1054,7 @@ export class Renderer implements Disposable {
 				shadowMaterial: true,
 				materialTextures: declaredSlots,
 				uvSets,
-				...(caster === 'moments' ? { colorTarget: 'rg16float' as const } : {}),
+				...(caster === 'moments' ? { colorTarget: 'rg32uint' as const } : {}),
 			} : {
 				label: `Pipeline:${pipeKey}`,
 				shaderId,
@@ -894,16 +1062,17 @@ export class Renderer implements Disposable {
 				// Quads always face the camera, whatever the mesh's winding.
 				cullMode: doubleSided || primitive ? 'none' : 'back',
 				...assembly,
-				depthWrite: mat.depthWrite ?? alphaMode !== 'blend',
+				depthWrite: mat.depthWrite ?? (alphaMode !== 'blend' || !!rewrite),
 				...(mat.depthTest === false ? { depthTest: false } : {}),
 				shadowPass: false,
 				alphaBlend: alphaMode === 'blend',
 				reverseZ,
-				materialTextures: declaredSlots,
+				materialTextures: [...declaredSlots, ...(rewrite?.textures ?? [])],
 				uvSets,
 				receiveShadows: usesShadows,
 				...(local ? { localProbes: true } : {}),
 				...(this._reflectShaders.has(key) ? { reflectionProbes: true } : {}),
+				...(lookups ? { lookupTextures: lookups } : {}),
 				...(pipeColorTarget ? { colorTarget: pipeColorTarget } : {}),
 			});
 			this._pipelineCache.set(pipeKey, pipeline);
@@ -911,6 +1080,7 @@ export class Renderer implements Disposable {
 		return {
 			pipeline,
 			transforms,
+			...(packed.length ? { packed } : {}),
 			uvSets,
 			def,
 			...(local ? { localProbes: true } : {}),
@@ -935,7 +1105,14 @@ export class Renderer implements Disposable {
 	}
 
 	/** Uploads a material's uniforms (with `transforms` as its UV-transform list) and textures for the next draws. */
-	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null, lines = false): void {
+	/** The GPU texture of `t`, merged from `from`: made the first time, and freed once one of them is. */
+	private _packedTexture(t: TextureData, from: readonly TextureData[]): GPUTextureRef {
+		let p = this._packed.get(t);
+		if (!p) this._packed.set(t, (p = [from, this.backend.createTexture(textureDescriptor('ather3d:packed', t))]));
+		return p[1];
+	}
+
+	private _setMaterial(scene: SceneGraph, mat: MaterialData, def: ShadingModelDef, transforms: readonly TextureTransform[], sceneEnv: ResourceHandle<TextureData> | null, lines = false, packed?: MaterialDrawPlan['packed']): void {
 		const mu = this._matUniforms;
 		mu[0] = mat.baseColor[0];
 		mu[1] = mat.baseColor[1];
@@ -945,9 +1122,8 @@ export class Renderer implements Disposable {
 		mu[5] = mat.roughness;
 		mu[6] = mat.ior ?? 1.5;
 		mu[7] = mat.transmission ?? 0;
-		mu[8] = mat.emissiveFactor?.[0] ?? 0;
-		mu[9] = mat.emissiveFactor?.[1] ?? 0;
-		mu[10] = mat.emissiveFactor?.[2] ?? 0;
+		// An emissive map alone glows as it is.
+		for (let i = 0; i < 3; i++) mu[8 + i] = mat.emissiveFactor?.[i] ?? +!!mat.emissiveTexture;
 		mu[11] = mat.alphaCutoff ?? 0.5;
 		mu[12] = mat.specularColor?.[0] ?? 1;
 		mu[13] = mat.specularColor?.[1] ?? 1;
@@ -990,6 +1166,7 @@ export class Renderer implements Disposable {
 			const h = slotTexture(mat, meta.slot, def, sceneEnv);
 			if (h) texRefs[meta.index] = _uploadedTextures.get(h.value) ?? null;
 		}
+		for (const [i, g] of packed ?? []) texRefs[i] = g;
 		this.backend.setMaterialUniforms(mu.subarray(0, end), ...texRefs);
 	}
 
@@ -1011,18 +1188,18 @@ export class Renderer implements Disposable {
 	}
 
 	/**
-	 * Binds a mesh's geometry for `plan` (none: the shared shadow pipeline, which reads only positions, or `noExtras`)
+	 * @internal Binds a mesh's geometry for `plan` (none: the shared shadow pipeline, which reads only positions, or `noExtras`)
 	 * and draws it: its indices once an instance; points and segments a quad's 6 indices once each, or, with their
 	 * quads' corners as vertices (instanced meshes), all their quads once an instance.
 	 */
-	private _drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, noExtras = false): void {
+	_drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, buffers: (GPUBufferRef | null)[] = []): void {
 		const geom = this._drawn(attachment);
 		const uploaded = _uploadedGeometries.get(geom);
 		const instBuf = attachment.instances ? this._getOrCreateInstanceBuffer(attachment.instances) : null;
 		const d = deformed.get(node);
 		if (uploaded) {
 			const vBuf = d?.vertexBuffer ?? uploaded.vertexBuffer;
-			const extras: (GPUBufferRef | null)[] = noExtras || !plan ? [] : this._uvBuffersFor(uploaded, geom, plan.uvSets, d?.colors?.buffer);
+			const extras: (GPUBufferRef | null)[] = !plan ? buffers : this._uvBuffersFor(uploaded, geom, plan.uvSets, d?.colors?.buffer);
 			if (plan?.segments) extras[4] = uploaded.distBuffer ?? null;
 			this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...extras);
 		}
@@ -1043,27 +1220,22 @@ export class Renderer implements Disposable {
 			const vc = Math.max(1, Math.floor(geom.positions.length / 3));
 			if (k === 3)
 				return (uploaded.whiteBuffer ??= this.backend.createBuffer({ label: 'ather3d:whiteColors', byteLength: vc * 16, usage: 'vertex', initialData: new Float32Array(vc * 4).fill(1) }));
-			return (uploaded.zeroUvBuffer ??= this.backend.createBuffer({
+			const size = k > 3 ? 32 : 2;
+			return (uploaded[k > 3 ? 'zeroMoreUvBuffer' : 'zeroUvBuffer'] ??= this.backend.createBuffer({
 				label: 'ather3d:zeroUV',
-				byteLength: vc * 8,
+				byteLength: vc * 4 * size,
 				usage: 'vertex',
-				initialData: new Float32Array(vc * 2),
+				initialData: new Float32Array(vc * size),
 			}));
 		});
 	}
 
-	private _getOrCreateInstanceBuffer(instances: Float32Array): GPUBufferRef {
-		let ref = this._instanceBuffers.get(instances);
-		if (!ref) {
-			ref = this.backend.createBuffer({
-				label: 'ather3d:instances',
-				byteLength: instances.byteLength,
-				usage: 'vertex',
-				initialData: instances,
-			});
-			this._instanceBuffers.set(instances, ref);
-		}
-		return ref;
+	/** @internal */
+	_getOrCreateInstanceBuffer(instances: Float32Array): GPUBufferRef {
+		let b = this._instanceBuffers.get(instances);
+		if (!b) this._instanceBuffers.set(instances, (b = { ref: this.backend.createBuffer({ label: 'ather3d:instances', byteLength: instances.byteLength, usage: 'vertex', initialData: instances }), frame: 0 }));
+		b.frame = this._frameNumber;
+		return b.ref;
 	}
 
 	private _updateDeformedMesh(node: SceneNode, attachment: MeshAttachment): DeformedBufferEntry | null {
@@ -1147,7 +1319,23 @@ export class Renderer implements Disposable {
 		this._gpuDeformer?.release(node);
 		this.backend.destroyBuffer(entry.vertexBuffer);
 		if (entry.colors) this.backend.destroyBuffer(entry.colors.buffer);
+		if (entry.previous) this.backend.destroyBuffer(entry.previous[0]);
 		this._deformedBuffers.delete(node);
+	}
+
+	/** Sets `_worldAABB` to a mesh's world bounds, as deformed this frame. */
+	private _bounds(node: SceneNode, { geometry, material, instances }: MeshAttachment): void {
+		const geom = geometry.value, mat = material.value;
+		let bounds = this._deformedBuffers.get(node)?.bounds ?? geom.bounds;
+		// A sprite turns to face the camera.
+		if (geom.topology === 'sprite') bounds = _spriteBounds!(bounds, node.worldMatrix);
+		if (instances) instancedBoundsAABB(this._worldAABB, bounds, node.worldMatrix, instances);
+		else transformAABB(this._worldAABB, bounds, node.worldMatrix);
+		// Lines as wide as world units reach half that past their positions.
+		if (geom.topology === 'lines' && mat.worldUnits) {
+			const r = (mat.lineWidth ?? 1) / 2;
+			for (let k = 0; k < 3; k++) (this._worldAABB.min[k]! -= r), (this._worldAABB.max[k]! += r);
+		}
 	}
 
 	render(scene: SceneGraph, cameraNode: SceneNode, aspect: number): FrameStats {
@@ -1162,6 +1350,8 @@ export class Renderer implements Disposable {
 	_render(scene: SceneGraph, camWorld: Mat4, cam: CameraAttachment, aspect: number): FrameStats {
 		const visitedNodes = scene.update();
 		const target = this._target;
+		const behind = target?.behind ? undefined : refractionSupport?.(this, scene, camWorld, cam, aspect);
+		const see = target?.behind ?? behind?.[0];
 		if (this.backend.recoveryCount !== this._recoveries) {
 			this._recoveries = this.backend.recoveryCount;
 			for (const r of _restorers.values()) if (r.backend === this.backend) r.restore();
@@ -1187,13 +1377,9 @@ export class Renderer implements Disposable {
 			}
 			orthoZeroToOne(this._proj, l, r, b, t, cam.near, cam.far, useReverseZ);
 		} else perspectiveZeroToOne(this._proj, cam.fovRad, aspect, cam.near, cam.far, useReverseZ);
-		if (target?.flipProjY) {
-			this._proj[5] = -this._proj[5]!;
-			this._proj[9] = -this._proj[9]!;
-		}
+		target?.adjust?.(this._proj);
 		invertMat4(this._view, camWorld);
 		multiplyMat4(this._viewProj, this._proj, this._view);
-		this._frustum.setFromViewProjection(this._viewProj, useReverseZ);
 
 		const meshes: Array<{ node: SceneNode; attachment: MeshAttachment }> = [];
 		const direct: Array<{ node: SceneNode; light: DirectLight }> = [];
@@ -1204,6 +1390,7 @@ export class Renderer implements Disposable {
 		const probes: SceneNode[] = [];
 		const locals: SceneNode[] = [];
 		const reflectors: SceneNode[] = [];
+		const rects: SceneNode[] = [];
 		const collect = (n: SceneNode): void => {
 			if (!n.visible) return;
 			const a = n.attachment;
@@ -1228,10 +1415,14 @@ export class Renderer implements Disposable {
 				(a.radius! > 0 ? locals : probes).push(n);
 			} else if (a?.kind === 'reflection-probe') {
 				reflectors.push(n);
+			} else if (a?.kind === 'rect-area-light') {
+				rects.push(n);
 			}
 			for (let i = 0; i < n.children.length; i++) collect(n.children[i]!);
 		};
 		collect(scene.root);
+		// Merged textures go with the first of their textures to go.
+		for (const [t, [from, g]] of this._packed) if (from.some((f) => !_uploadedTextures.has(f))) this.backend.destroyTexture(g), this._packed.delete(t);
 		// Baked reflection probes (a capture sees the others' last captures, and its own); their shader code is in the
 		// extra-map chunk too.
 		const refl = reflectors.length > 0 && extraMapsReady() ? reflectionSupport?.(scene, reflectors) : undefined;
@@ -1243,47 +1434,83 @@ export class Renderer implements Disposable {
 		// The renderer's ambientIntensity is a fallback for scenes without ambient, hemisphere or environment IBL.
 		if (!hasAmbientLight && !scene.environment) ambientR = ambientG = ambientB = this._ambientIntensity;
 
-		// Keep lights in scene order within MAX_LIGHTS, promoting any shadow-casting lights past the cap into the front.
+		// Keep lights in scene order within maxLights, promoting any shadow-casting lights past the cap into the front.
+		const maxLights = this._maxLights;
+		const maxTiles = this._maxTiles;
 		const promoted: typeof direct = [];
 		const kept: typeof direct = [];
 		for (let i = 0; i < direct.length; i++) {
 			const d = direct[i]!;
-			if (i >= MAX_LIGHTS && d.light.castShadow) promoted.push(d);
+			if (i >= maxLights && d.light.castShadow) promoted.push(d);
 			else kept.push(d);
 		}
 		const ordered = promoted.length > 0 ? [...promoted, ...kept] : direct;
-		const lightCount = Math.min(ordered.length, MAX_LIGHTS);
+		const lightCount = Math.min(ordered.length, maxLights);
+		const rectSlots = Math.min(rects.length, maxLights - lightCount);
 
-		// Pre-count shadow atlas tiles needed this frame (1 per directional/spot, 6 per point, up to MAX_SHADOW_TILES).
-		let plannedTiles = 0;
+		// Plan the frame's shadow tiles (1 per directional/spot, 6 per point, 2 per rect light, up to maxTiles, and 1 more for a rect light's back faces), in the
+		// order the lights take them, and each one's size; then pack them into the atlas.
+		const cascades = effects.find((e) => e.cascades);
+		/** The tiles `l` takes after the first `used`: cascades, as many as the budget still holds. */
+		const tilesOf = (l: DirectLight, used: number): number =>
+			l.kind === 'point-light' ? 6 : (needsEffect(l.shadow?.cascades, 'cascades', 'shadow.cascades needs useCascadedShadows', 'renderer'), (cascades && l.kind === 'directional-light' && Math.min(~~l.shadow?.cascades!, maxTiles - used)) || 1);
+		const planned: Array<readonly [number, LightShadowOptions | undefined]> = [];
+		let plannedTiles = 0, spent = 0;
+		/** `extra`: tiles the budget doesn't count. */
+		const plan = (need: number, opts: LightShadowOptions | undefined, extra = 0): void => {
+			if (spent + need <= maxTiles) planned.push([need + extra, opts]), (spent += need), (plannedTiles += need + extra);
+		};
 		for (let i = 0; i < lightCount; i++) {
 			const l = ordered[i]!.light;
-			if (!l.castShadow) continue;
-			const need = l.kind === 'point-light' ? 6 : 1;
-			if (plannedTiles + need <= MAX_SHADOW_TILES) plannedTiles += need;
+			if (l.castShadow) plan(tilesOf(l, plannedTiles), l.shadow);
 		}
-		this._ensureShadowAtlas(plannedTiles);
+		const lightTiles = plannedTiles;
+		// A rect light's front, sides, and back faces, which VSM doesn't use.
+		const rectTiles = effects.some((e) => e.rectShadows) ? (this.shadowType === 'vsm' && vsmSupport ? 2 : 3) : 0;
+		for (let i = 0; i < rectSlots; i++) {
+			const a = rects[i]!.attachment as RectAreaLightAttachment;
+			if (a.castShadow && rectTiles) plan(2, a.shadow, rectTiles - 2);
+		}
+		const S = this._shadowMapSize;
+		const fallback = plannedTiles > 1 ? Math.max(256, Math.floor(S / 2)) : S;
+		const sizes: number[] = [];
+		const maxDim = this.backend.maxTextureSize ?? 8192;
+		for (const [need, opts] of planned) for (let k = 0; k < need; k++) needsEffect(!shadowPacker && opts?.mapSize, 'mapSize', 'shadow.mapSize needs useShadowMapSizes', 'renderer'), sizes.push(Math.max(16, (shadowPacker && opts?.mapSize) || fallback));
+		const packed = shadowPacker ? shadowPacker(sizes, maxDim) : gridShadowTiles(sizes.length, fallback, maxDim);
+		this._ensureShadowAtlas(packed.w, packed.h);
 		const vsm = this.shadowType === 'vsm' && plannedTiles > 0 && this._ensureVSM() ? this._vsm : null;
-
-		const tileSize = this._shadowTileSize;
-		const cols = this._shadowAtlasCols;
-		const rows = this._shadowAtlasRows;
-		const invCols = 1 / cols;
-		const invRows = 1 / rows;
+		const atlasW = this._shadowAtlasW, atlasH = this._shadowAtlasH;
+		/** A tile's size in texels. */
+		const tileSize = (tile: number): number => packed.at[tile]![2];
 
 		const fu = this._frameUniforms;
 		fu.fill(0);
 		const probeCode = probe ? extraMapCode()! : undefined;
 		probeCode?.sumProbes(probes, fu, FRAME_LAYOUT.probe, 4);
-		const L0 = FRAME_LAYOUT.lights;
+		// The light table: the lights, then the rect lights, then the shadow tiles, 6 texels each.
+		const tileBase = (lightCount + rectSlots) * 4;
+		let need = Math.ceil(((tileBase + plannedTiles * 6) * 4) / 4096) * 4096 || 4096;
+		if (this._lightData.length < need) this._lightData = new Float32Array(need);
+		let ld = this._lightData;
+		ld.fill(0);
+		/** Where tile `t`'s 24 floats start. */
+		const tileAt = (t: number): number => (tileBase + t * 6) * 4;
 		let nextTile = 0;
 		let firstShadowLight = -1;
 		let firstShadowBias = this._shadowBias;
-		const tilePasses: Array<{ readonly tile: number; readonly label: string; readonly viewport: readonly [number, number, number, number] }> = [];
+		const tilePasses: ShadowPass[] = [];
+		const writeTile = (tile: number, label: string, bias: number, nBias: number, z: number, opts: LightShadowOptions | undefined, vp: ArrayLike<number> = this._lightVP): void => {
+			const [x, y, size] = packed.at[tile]!;
+			const at = tileAt(tile);
+			ld.set(vp, at);
+			ld.set([x / atlasW, y / atlasH, size / atlasW, size / atlasH, vsm ? Math.max(opts?.radius ?? 8, 0) : bias, nBias, z, Math.min(Math.max(opts?.intensity ?? 0.75, 0), 1)], at + 16);
+			if (tile === 0) firstShadowBias = bias;
+			tilePasses.push({ tile, label, viewport: [x, y, size, size] });
+		};
 
 		for (let i = 0; i < lightCount; i++) {
 			const { node, light } = ordered[i]!;
-			const o = L0 + i * 16;
+			const o = i * 16;
 			const m = node.worldMatrix;
 			let px = m[12]!, py = m[13]!, pz = m[14]!;
 			const aim = light.kind === 'point-light' ? undefined : light.direction;
@@ -1291,10 +1518,10 @@ export class Renderer implements Disposable {
 				// Legacy default for a directional light left at the origin.
 				px = 5; py = 10; pz = 5;
 			}
-			fu[o] = px;
-			fu[o + 1] = py;
-			fu[o + 2] = pz;
-			fu[o + 3] = light.kind === 'directional-light' ? 0 : light.kind === 'point-light' ? 1 : 2;
+			ld[o] = px;
+			ld[o + 1] = py;
+			ld[o + 2] = pz;
+			ld[o + 3] = light.kind === 'directional-light' ? 0 : light.kind === 'point-light' ? 1 : 2;
 			if (light.kind !== 'point-light') {
 				const t = light.target ?? ZERO3;
 				let dx = t[0] - px, dy = t[1] - py, dz = t[2] - pz;
@@ -1305,87 +1532,77 @@ export class Renderer implements Disposable {
 				}
 				const len = Math.hypot(dx, dy, dz);
 				if (len < 1e-6) { dx = 0; dy = -1; dz = 0; } else { dx /= len; dy /= len; dz /= len; }
-				fu[o + 4] = dx;
-				fu[o + 5] = dy;
-				fu[o + 6] = dz;
+				ld[o + 4] = dx;
+				ld[o + 5] = dy;
+				ld[o + 6] = dz;
 			}
 			if (light.kind !== 'directional-light') {
-				fu[o + 7] = Math.max(light.range ?? 0, 0);
-				fu[o + 11] = light.decay ?? 2;
+				ld[o + 7] = Math.max(light.range ?? 0, 0);
+				ld[o + 11] = light.decay ?? 2;
 			}
-			fu[o + 8] = light.color[0] * light.intensity;
-			fu[o + 9] = light.color[1] * light.intensity;
-			fu[o + 10] = light.color[2] * light.intensity;
+			ld[o + 8] = light.color[0] * light.intensity;
+			ld[o + 9] = light.color[1] * light.intensity;
+			ld[o + 10] = light.color[2] * light.intensity;
 			if (light.kind === 'spot-light') {
 				const angle = Math.min(Math.max(light.angle ?? Math.PI / 6, 1e-3), Math.PI / 2 - 1e-3);
 				const penumbra = Math.min(Math.max(light.penumbra ?? 0, 0), 1);
 				const cosOuter = Math.cos(angle);
-				fu[o + 12] = cosOuter;
-				fu[o + 13] = Math.max(Math.cos(angle * (1 - penumbra)), cosOuter + 1e-4);
+				ld[o + 12] = cosOuter;
+				ld[o + 13] = Math.max(Math.cos(angle * (1 - penumbra)), cosOuter + 1e-4);
 			}
 
 			// Default: light does not cast shadows
-			fu[o + 14] = -1;
-			fu[o + 15] = 0;
+			ld[o + 14] = -1;
+			ld[o + 15] = 0;
 
 			if (!light.castShadow) continue;
-			const need = light.kind === 'point-light' ? 6 : 1;
-			if (nextTile + need > MAX_SHADOW_TILES) continue;
+			const need = tilesOf(light, nextTile);
+			if (nextTile + need > lightTiles) continue;
 
 			const startTile = nextTile;
-			fu[o + 14] = startTile;
-			fu[o + 15] = need;
+			ld[o + 14] = startTile;
+			ld[o + 15] = need;
 			if (firstShadowLight < 0) firstShadowLight = i;
 
 			const eye: Vec3 = [px, py, pz];
 			const opts = light.shadow;
 			const near = opts?.near ?? 0.1;
 			const texels = opts?.normalBias ?? 1;
-			const strength = Math.min(Math.max(opts?.intensity ?? 0.75, 0), 1);
-
-			const writeTile = (tile: number, label: string, bias: number, nBias: number, far: number, persp: boolean): void => {
-				const col = tile % cols;
-				const row = Math.floor(tile / cols);
-				fu.set(this._lightVP, FRAME_LAYOUT.shadowMatrices + tile * 16);
-				const ro = FRAME_LAYOUT.shadowRects + tile * 4;
-				fu[ro] = col * invCols;
-				fu[ro + 1] = row * invRows;
-				fu[ro + 2] = invCols;
-				fu[ro + 3] = invRows;
-				const mo = FRAME_LAYOUT.shadowMeta + tile * 4;
-				fu[mo] = vsm ? Math.max(opts?.radius ?? 8, 0) : bias;
-				fu[mo + 1] = nBias;
-				fu[mo + 2] = persp ? 1 / far : 0;
-				fu[mo + 3] = strength;
-				if (tile === 0) firstShadowBias = bias;
-				tilePasses.push({ tile, label, viewport: [col * tileSize, row * tileSize, tileSize, tileSize] });
-			};
 
 			if (light.kind === 'point-light') {
 				const far = opts?.far ?? (light.range && light.range > 0 ? light.range : 60);
 				const bias = opts?.bias ?? 0.0002;
-				const nBias = (texels * 2) / tileSize;
+				const nBias = (texels * 2) / tileSize(startTile);
 				perspectiveZeroToOne(this._lightProj, Math.PI / 2, 1, near, far, false);
 				for (let f = 0; f < 6; f++) {
 					const face = POINT_SHADOW_FACES[f]!;
 					lookAtMat4(this._lightView, eye, [eye[0] + face.dir[0], eye[1] + face.dir[1], eye[2] + face.dir[2]], face.up);
 					multiplyMat4(this._lightVP, this._lightProj, this._lightView);
-					writeTile(startTile + f, `PointShadowPass:${f}`, bias, nBias, far, true);
+					writeTile(startTile + f, `PointShadowPass:${f}`, bias, nBias, 1 / far, opts);
 				}
 			} else if (light.kind === 'spot-light') {
-				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
+				const dir: Vec3 = [ld[o + 4]!, ld[o + 5]!, ld[o + 6]!];
 				const up: Vec3 = Math.abs(dir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
 				const far = opts?.far ?? (light.range && light.range > 0 ? light.range : 60);
-				const angle = Math.acos(fu[o + 12]!);
+				const angle = Math.acos(ld[o + 12]!);
 				perspectiveZeroToOne(this._lightProj, Math.min(angle * 2 + 0.05, Math.PI - 0.01), 1, near, far, false);
 				lookAtMat4(this._lightView, eye, [eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]], up);
 				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
-				const nBias = (texels * 2 * Math.tan(angle + 0.025)) / tileSize;
+				const nBias = (texels * 2 * Math.tan(angle + 0.025)) / tileSize(startTile);
 				const bias = opts?.bias ?? 0.0001;
-				writeTile(startTile, 'SpotShadowPass', bias, nBias, far, true);
+				writeTile(startTile, 'SpotShadowPass', bias, nBias, 1 / far, opts);
 			} else {
-				const dir: Vec3 = [fu[o + 4]!, fu[o + 5]!, fu[o + 6]!];
+				const dir: Vec3 = [ld[o + 4]!, ld[o + 5]!, ld[o + 6]!];
 				const up: Vec3 = Math.abs(dir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+				if (opts?.cascades && cascades) {
+					ld[o + 15] = -need;
+					cascades.cascades!(light, dir, up, packed.at.slice(startTile, startTile + need), camWorld, this._proj, cam, target?.again, this._shadowBias, (k, vp, bias, nBias, depth) => {
+						this._lightVP.set(vp);
+						writeTile(startTile + k, `CascadeShadowPass:${k}`, bias, nBias, -1 / depth, opts);
+					});
+					nextTile += need;
+					continue;
+				}
 				const extent = opts?.extent ?? 12;
 				const far = opts?.far ?? 60;
 				const t = light.target ?? ZERO3;
@@ -1396,9 +1613,9 @@ export class Renderer implements Disposable {
 				orthoZeroToOne(this._lightProj, -extent, extent, -extent, extent, near, far);
 				lookAtMat4(this._lightView, camPos, [camPos[0] + dir[0], camPos[1] + dir[1], camPos[2] + dir[2]], up);
 				multiplyMat4(this._lightVP, this._lightProj, this._lightView);
-				const nBias = (texels * 2 * extent) / tileSize;
+				const nBias = (texels * 2 * extent) / tileSize(startTile);
 				const bias = opts?.bias ?? this._shadowBias;
-				writeTile(startTile, 'DirectionalShadowPass', bias, nBias, far, false);
+				writeTile(startTile, 'DirectionalShadowPass', bias, nBias, -1 / far, opts);
 			}
 			nextTile += need;
 		}
@@ -1406,7 +1623,9 @@ export class Renderer implements Disposable {
 		fu.set(this._viewProj, FRAME_LAYOUT.viewProj);
 		// The shaders' view direction runs to cameraPos. An orthographic camera views along one direction everywhere,
 		// so its cameraPos is put far behind it, where those directions are all the same to float precision.
-		const back = ortho ? Math.max(cam.far, 1) * 1e3 / (Math.hypot(camWorld[8]!, camWorld[9]!, camWorld[10]!) || 1) : 0;
+		const far = ortho ? Math.max(cam.far, 1) * 1e3 : 0;
+		const back = far / (Math.hypot(camWorld[8]!, camWorld[9]!, camWorld[10]!) || 1);
+		fu[FRAME_LAYOUT.lightTable + 3] = far;
 		fu[FRAME_LAYOUT.cameraPos] = camWorld[12]! + camWorld[8]! * back;
 		fu[FRAME_LAYOUT.cameraPos + 1] = camWorld[13]! + camWorld[9]! * back;
 		fu[FRAME_LAYOUT.cameraPos + 2] = camWorld[14]! + camWorld[10]! * back;
@@ -1415,10 +1634,11 @@ export class Renderer implements Disposable {
 			const inv = 1 / (Math.hypot(x, y, z) || 1);
 			fu.set([x * inv, y * inv, z * inv, 0], c ? FRAME_LAYOUT.cameraUp : FRAME_LAYOUT.cameraRight);
 		}
+		// What the main pass draws into.
+		const into = target?.pass.colorTexture?.descriptor ?? (this.backend as { readonly canvas?: { readonly width: number; readonly height: number } }).canvas;
 		if (_spriteBounds || _segmentGeometry) {
 			// Points and lines size themselves in pixels of what the pass draws into, and shrink with distance under a
 			// perspective camera; lines in world units, and the shadows of both, need the pixels a world unit spans.
-			const into = target?.pass.colorTexture?.descriptor ?? (this.backend as { readonly canvas?: { readonly width: number; readonly height: number } }).canvas;
 			const mip = target?.pass.colorMip ?? 0;
 			const h = Math.max(1, (into?.height ?? 1) >> mip);
 			fu.set([Math.max(1, (into?.width ?? 1) >> mip), h, ortho ? 0 : useReverseZ ? 2 : 1, this._proj[5]! * h * 0.5], FRAME_LAYOUT.viewport);
@@ -1438,18 +1658,56 @@ export class Renderer implements Disposable {
 		fu[FRAME_LAYOUT.shadowFilter] = vsm ? 3 : this.shadowType === 'basic' ? 0 : this.shadowType === 'pcf' ? 1 : 2;
 		fu[FRAME_LAYOUT.shadowParams] = 1 / this._shadowAtlasW;
 		fu[FRAME_LAYOUT.shadowParams + 1] = 1 / this._shadowAtlasH;
-		fu[FRAME_LAYOUT.shadowParams + 2] = tilePasses.length;
 		const sw = FRAME_LAYOUT.shadowParams + 3;
 
 		// Fog, exposure and clipping planes, once installed; without them, a warning.
-		for (const e of effects) e.frame(fu, scene, this);
-		needsEffect(scene.fog, 'fog', 'useFog');
-		needsEffect(this.clippingPlanes?.length, 'clip', 'useClippingPlanes');
-		needsEffect((this.toneMapping ?? 'aces') !== 'aces' || (this.toneMappingExposure ?? 1) !== 1, 'tone', 'useToneMapping');
+		let extra = 0, after: (() => void) | undefined;
+		const frameLights: FrameLights = {
+			rectLights: rects,
+			lightCount,
+			rectSlots,
+			get table() {
+				return ld;
+			},
+			append: (texels) => {
+				const at = need, end = Math.ceil((at + texels * 4) / 4096) * 4096;
+				if (ld.length < end) (this._lightData = new Float32Array(end)).set(ld), (ld = this._lightData);
+				ld.fill(0, at, end);
+				need = end;
+				return at / 4;
+			},
+			compute: (rows, fill) => void ((extra = rows), (after = fill)),
+			backend: this.backend,
+			lights: ordered,
+			texture: uploadedTexture,
+			rectTiles,
+			nextTile: () => (nextTile < plannedTiles ? nextTile++ : -1),
+			tileSize,
+			writeTile,
+			tilePasses,
+		};
+		for (const e of effects) e.frame(fu, scene, this, frameLights);
+		fu[FRAME_LAYOUT.lightTable] = tileBase;
+		fu[FRAME_LAYOUT.lightTable + 1] = nextTile;
+		this.backend.setLightData(ld.subarray(0, need), extra);
+		after?.();
+		needsEffect(scene.fog, 'fog', 'scene.fog needs useFog');
+		needsEffect(rects.length, 'lut', 'rect area lights need useRectAreaLights');
+		needsEffect(ordered.some((d) => d.light.map), 'cookies', 'light maps need useLightCookies');
+		// Rect area lights' table, uploaded once it has loaded.
+		for (const e of effects) {
+			const t = e.lut?.();
+			if (t && t !== this._lut) {
+				this._lut = t;
+				this.backend.setLookupTexture(this.backend.createTexture(t));
+			}
+		}
+		needsEffect(this.clippingPlanes?.length, 'clip', 'clipping planes need useClippingPlanes');
+		needsEffect((this.toneMapping ?? 'aces') !== 'aces' || (this.toneMappingExposure ?? 1) !== 1, 'tone', 'tone mapping options need useToneMapping');
 
 		// Deform skinned / morphed meshes once, before the shadow and main passes. A second view of the same frame (an
 		// XR eye) reuses the first one's deformed meshes and shadow maps (they don't depend on the camera).
-		const again = !!target?.again;
+		const again = !!target?.again || !!behind;
 		const frame = again ? this._frameNumber : ++this._frameNumber;
 		if (!again) {
 			this._gpuDeformed = 0;
@@ -1457,6 +1715,8 @@ export class Renderer implements Disposable {
 			for (let i = 0; i < meshes.length; i++) this._updateDeformedMesh(meshes[i]!.node, meshes[i]!.attachment);
 			if (this._gpuDeformed > 0) this._gpuDeformer?.flush();
 		}
+		// Free the instances no mesh has drawn for a while: an app that moves them hands over a new array each time.
+		for (const [k, b] of this._instanceBuffers) if (b.frame < frame - 9) this.backend.destroyBuffer(b.ref), this._instanceBuffers.delete(k);
 		// Free the vertex buffers of deformed meshes that left the scene, were hidden or stopped deforming.
 		if (this._deformedBuffers.size > 0) {
 			for (const [node, d] of this._deformedBuffers) {
@@ -1465,19 +1725,25 @@ export class Renderer implements Disposable {
 		}
 		const deformed = this._deformedBuffers;
 
-		let shadowDrawCalls = 0;
+		let shadowDrawCalls = behind?.[1].shadowDrawCalls ?? 0;
 		const hasShadowLight = tilePasses.length > 0;
 		if (hasShadowLight && this._shadowPipelines !== null) {
+			const cull = effects.find((e) => e.cull)?.cull;
 			for (let p = 0; p < (again ? 0 : tilePasses.length); p++) {
 				const tp = tilePasses[p]!;
-				const matOff = FRAME_LAYOUT.shadowMatrices + tp.tile * 16;
-				fu.set(fu.subarray(matOff, matOff + 16), FRAME_LAYOUT.lightViewProj);
-				fu[sw] = vsm ? fu[FRAME_LAYOUT.shadowMeta + tp.tile * 4 + 2]! : 0;
+				const at = tileAt(tp.tile);
+				const vp = tp.vp ?? ld.slice(at, at + 16);
+				const casters = cull?.(vp as Mat4, meshes, this._frustum, (m) => (this._bounds(m.node, m.attachment), this._worldAABB)) ?? meshes;
+				// The first pass clears the atlas; another that no caster is in is left out.
+				if (p && !casters.length) continue;
+				fu.set(vp, FRAME_LAYOUT.lightViewProj);
+				fu[sw] = vsm ? ld[at + 22]! : 0;
 				this.backend.setFrameUniforms(fu, this._shadowMap);
 				this.backend.beginPass({
 					label: tp.label,
 					kind: 'shadow',
-					clearColor: [1, 1, 1, 1],
+					// The bits of 1.0, the far end, for VSM's integer maps.
+					clearColor: [0x3f800000, 0, 0, 1],
 					depthTexture: this._shadowMap,
 					colorTexture: vsm?.moments ?? null,
 					viewport: tp.viewport,
@@ -1485,8 +1751,8 @@ export class Renderer implements Disposable {
 				});
 				const shared = vsm?.depth ?? this._shadowPipelines;
 				let bound: GPUPipelineRef | null = null;
-				for (let i = 0; i < meshes.length; i++) {
-					const entry = meshes[i]!;
+				for (let i = 0; i < casters.length; i++) {
+					const entry = casters[i]!;
 					if (!entry.attachment.castShadow) continue;
 					const geom = entry.attachment.geometry.value;
 					const topo = geom.topology === 'triangles' ? undefined : geom.topology;
@@ -1499,23 +1765,24 @@ export class Renderer implements Disposable {
 					const mirrored = isMirrored(entry.node.worldMatrix);
 					const caster = this._casterPlan(mat, !!vsm, sceneEnv, mirrored, topo, cornersOf(entry.attachment));
 					// The shadow pass draws back faces; double-sided meshes draw both, as Three.js's shadowSide does.
-					const pipe = caster?.pipeline ?? shared[mat.doubleSided ? 1 : mirrored ? 2 : 0];
+					const pipe = caster?.pipeline ?? shared[mat.doubleSided || tp.both ? 1 : mirrored ? 2 : 0];
 					if (pipe !== bound) this.backend.bindPipeline((bound = pipe));
-					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv, topo === 'lines');
+					if (caster) this._setMaterial(scene, mat, caster.def, caster.transforms, sceneEnv, topo === 'lines', caster.packed);
 					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
-					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed, !caster);
+					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed);
 					shadowDrawCalls += 1;
 				}
 				this.backend.endPass();
 			}
 			if (!again) vsm?.blur(fu);
 			// Restore tile 0 matrix in lightViewProj for backward-compatible readers and upload final main-pass frame uniforms.
-			fu.set(fu.subarray(FRAME_LAYOUT.shadowMatrices, FRAME_LAYOUT.shadowMatrices + 16), FRAME_LAYOUT.lightViewProj);
+			fu.set(ld.subarray(tileAt(0), tileAt(0) + 16), FRAME_LAYOUT.lightViewProj);
 		}
 		fu[sw] = vsm ? VSM_BLEED : 0;
 		this.backend.setFrameUniforms(fu, vsm?.moments ?? this._shadowMap);
 
+		this._frustum.setFromViewProjection(this._viewProj, useReverseZ);
 		// Cull visible meshes and split into opaque (pipeline-sorted) vs transparent (back-to-front)
 		interface DrawItem {
 			readonly node: SceneNode;
@@ -1525,10 +1792,16 @@ export class Renderer implements Disposable {
 			readonly viewDepth: number;
 			/** Where the draw's lists of local light probes and reflection probes start in the probe table, and their lengths (`ObjectUniforms.probe`). */
 			probes?: Float32Array;
+			readonly glass?: ReturnType<See>;
 		}
 		const opaqueList: DrawItem[] = [];
 		const transparentList: DrawItem[] = [];
 		const overlayList: DrawItem[] = [];
+		const deferredList: DrawItem[] = [];
+		const deferred = deferredSupport?.(this.backend, useReverseZ, target?.pass, into);
+		let gbuffer: NonNullable<MaterialDrawPlan['packed']> = [];
+		const vsmShaders = vsm ? vsmSupport!.shaders : undefined;
+		const output = { hdr: target && (target.format === 'rgba8unorm-srgb' ? 'srgb' as const : target.behind ? 'rgba16float' as const : target.format), colorTarget: target?.format };
 		// Draws that blend local light probes or reflection probes, and their world bounds, which choose the probes.
 		const probeDraws: DrawItem[] = [];
 		const probeBounds: ProbeDraw[] = [];
@@ -1537,7 +1810,6 @@ export class Renderer implements Disposable {
 		for (let i = 0; i < meshes.length; i++) {
 			const entry = meshes[i]!;
 			const geom = entry.attachment.geometry.value;
-			const instances = entry.attachment.instances;
 			const instanceCount = instanceCountOf(entry.attachment);
 			if (instanceCount === 0) continue;
 			const topology = geom.topology === 'triangles' ? undefined : geom.topology;
@@ -1553,50 +1825,49 @@ export class Renderer implements Disposable {
 				this._warnedWideLines = true;
 				console.warn('ather3d: wide and dashed lines need useWideLines()');
 			}
-			let localBounds = deformed.get(entry.node)?.bounds ?? geom.bounds;
-			// A sprite turns to face the camera.
-			if (topology === 'sprite') localBounds = _spriteBounds!(localBounds, entry.node.worldMatrix);
-			if (instances) instancedBoundsAABB(this._worldAABB, localBounds, entry.node.worldMatrix, instances);
-			else transformAABB(this._worldAABB, localBounds, entry.node.worldMatrix);
-			// Lines as wide as world units reach half that past their positions.
-			if (topology === 'lines' && mat.worldUnits) {
-				const r = (mat.lineWidth ?? 1) / 2;
-				for (let k = 0; k < 3; k++) (this._worldAABB.min[k]! -= r), (this._worldAABB.max[k]! += r);
-			}
+			this._bounds(entry.node, entry.attachment);
 			if (!this._frustum.intersectsAABB(this._worldAABB)) {
 				culledNodes += 1;
 				continue;
 			}
 			const receiveSh = entry.attachment.receiveShadow && mat.receiveShadows !== false && hasShadowLight;
-			const plan = this._buildMaterialPlan(mat, receiveSh, useReverseZ, vsm ? vsmSupport!.shaders : undefined, sceneEnv, undefined, isMirrored(entry.node.worldMatrix) !== !!target?.flip, {
-				probe,
-				localProbes,
-				reflections: !!refl,
-				hdr: target && (target.format === 'rgba8unorm-srgb' ? 'srgb' : target.format),
-				colorTarget: target?.format,
-				topology,
-				corners: cornersOf(entry.attachment),
-			});
-			const wx = entry.node.worldMatrix[12]!;
-			const wy = entry.node.worldMatrix[13]!;
-			const wz = entry.node.worldMatrix[14]!;
-			// View-space Z (more negative = further away)
-			const viewZ = this._view[2]! * wx + this._view[6]! * wy + this._view[10]! * wz + this._view[14]!;
-			const { min, max } = this._worldAABB;
-			const item: DrawItem = {
-				node: entry.node,
-				attachment: entry.attachment,
-				plan,
-				instanceCount,
-				viewDepth: viewZ,
-			};
-			if (plan.localProbes || plan.reflections) {
-				probeDraws.push(item);
-				probeBounds.push({ bounds: { min: [...min], max: [...max] }, light: !!plan.localProbes, reflect: !!plan.reflections });
+			const blend = this._effectiveAlphaMode(mat) === 'blend';
+			const glass = see?.(entry.node, mat);
+			if (glass === null) continue;
+			for (const rewrite of (glass && [glass.rewrite]) || (!blend && deferred?.mesh(mat, receiveSh, topology)) || [undefined]) {
+				const geometry = rewrite?.geometry;
+				const plan = this._buildMaterialPlan(mat, receiveSh && !geometry, useReverseZ, geometry ? undefined : vsmShaders, sceneEnv, undefined, isMirrored(entry.node.worldMatrix) !== !!target?.flip, {
+					probe,
+					localProbes,
+					reflections: !!refl,
+					...(geometry ? { colorTarget: 'rgba32uint' } : output),
+					rewrite,
+					topology,
+					corners: cornersOf(entry.attachment),
+				});
+				const wx = entry.node.worldMatrix[12]!;
+				const wy = entry.node.worldMatrix[13]!;
+				const wz = entry.node.worldMatrix[14]!;
+				// View-space Z (more negative = further away)
+				const viewZ = this._view[2]! * wx + this._view[6]! * wy + this._view[10]! * wz + this._view[14]!;
+				const { min, max } = this._worldAABB;
+				const item: DrawItem = {
+					node: entry.node,
+					attachment: entry.attachment,
+					plan,
+					instanceCount,
+					viewDepth: viewZ,
+					glass,
+				};
+				if (plan.localProbes || plan.reflections) {
+					probeDraws.push(item);
+					probeBounds.push({ bounds: { min: [...min], max: [...max] }, light: !!plan.localProbes, reflect: !!plan.reflections });
+				}
+				if (geometry) deferredList.push(item);
+				else if (mat.depthTest === false) overlayList.push(item);
+				else if (blend || glass) transparentList.push(item);
+				else opaqueList.push(item);
 			}
-			if (mat.depthTest === false) overlayList.push(item);
-			else if (this._effectiveAlphaMode(mat) === 'blend') transparentList.push(item);
-			else opaqueList.push(item);
 		}
 
 		if (probeDraws.length) {
@@ -1606,42 +1877,24 @@ export class Renderer implements Disposable {
 		}
 
 		// Minimize GPU pipeline switches for opaque; back-to-front for transparent
-		opaqueList.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id);
+		for (const l of [opaqueList, deferredList]) l.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id);
 		transparentList.sort((a, b) => a.viewDepth - b.viewDepth);
 		overlayList.sort((a, b) => a.viewDepth - b.viewDepth);
 
-		let drawCalls = 0;
-		let triangles = 0;
+		let drawCalls = behind?.[1].drawCalls ?? 0;
+		let triangles = behind?.[1].triangles ?? 0;
 		let lastPipelineId = -1;
-
-		// scene.background: a color is the clear color (linear, sRGB-encoded as the shaders do); a texture is drawn first.
-		const bg = scene.background;
-		const enc = (c: number): number => (c <= 0.0031308 ? 12.92 * Math.max(0, c) : Math.min(1, 1.055 * c ** (1 / 2.4) - 0.055));
-		this.backend.beginPass({
-			label: 'MainPBRPass',
-			kind: 'main',
-			clearColor: Array.isArray(bg) ? [enc(bg[0]), enc(bg[1]), enc(bg[2]), 1] : [0.06, 0.08, 0.11, 1],
-			reverseZ: useReverseZ,
-			...target?.pass,
-		});
-		if (bg && !Array.isArray(bg) && (!target || target.keepBg)) {
-			if (backgroundSupport) (this._background ??= backgroundSupport(this.backend)).draw(scene, this._viewProj, this._matUniforms);
-			else if (!this._warnedBackground) {
-				this._warnedBackground = true;
-				console.warn('ather3d: scene.background textures need useBackgroundTextures().');
-			}
-		}
 
 		const drawList = (list: readonly DrawItem[]): void => {
 			for (let i = 0; i < list.length; i++) {
 				const item = list[i]!;
-				const { pipeline, transforms, def } = item.plan;
+				const { pipeline, transforms, def, packed } = item.plan;
 				if (pipeline.id !== lastPipelineId) {
 					this.backend.bindPipeline(pipeline);
 					lastPipelineId = pipeline.id;
 				}
 				const geom = item.attachment.geometry.value;
-				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv, geom.topology === 'lines');
+				this._setMaterial(scene, item.attachment.material.value, def, transforms, sceneEnv, geom.topology === 'lines', [...(packed ?? []), ...gbuffer, ...(item.glass?.seen ?? [])]);
 
 				normalMatrixFromMat4(this._normalMat, item.node.worldMatrix);
 				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat, item.probes);
@@ -1651,6 +1904,39 @@ export class Renderer implements Disposable {
 			}
 		};
 
+		if (deferredList.length) {
+			gbuffer = deferred!.fill(() => drawList(deferredList));
+			this.backend.setFrameUniforms(fu, vsm?.moments ?? this._shadowMap);
+		}
+
+		// scene.background: a color is the clear color (linear, sRGB-encoded as the shaders do; render targets take it
+		// linear); a texture is drawn first.
+		const bg = scene.background;
+		const enc = (c: number): number => (target?.format ? c : c <= 0.0031308 ? 12.92 * Math.max(0, c) : Math.min(1, 1.055 * c ** (1 / 2.4) - 0.055));
+		this.backend.beginPass({
+			label: 'MainPBRPass',
+			kind: 'main',
+			clearColor: Array.isArray(bg) ? [enc(bg[0]), enc(bg[1]), enc(bg[2]), +!target?.behind] : target?.format ? [0.0049, 0.0072, 0.0116, +!target.behind] : [0.06, 0.08, 0.11, 1],
+			reverseZ: useReverseZ,
+			...target?.pass,
+		});
+		if (bg && !Array.isArray(bg) && (!target || target.keepBg)) {
+			if (backgroundSupport) (this._background ??= backgroundSupport(this.backend)).draw(scene, this._viewProj, this._matUniforms, target?.format, !!target?.behind);
+			else if (!this._warnedBackground) {
+				this._warnedBackground = true;
+				console.warn('ather3d: scene.background textures need useBackgroundTextures().');
+			}
+		}
+
+		if (deferredList.length) {
+			deferred!.light(this._viewProj, (mat, rewrite) => {
+				const { pipeline, def } = this._buildMaterialPlan(mat, hasShadowLight, useReverseZ, vsmShaders, null, undefined, false, { ...output, rewrite });
+				this.backend.bindPipeline(pipeline);
+				lastPipelineId = pipeline.id;
+				this._setMaterial(scene, mat, def, [], null, false, gbuffer);
+			});
+			drawCalls++;
+		}
 		drawList(opaqueList);
 		drawList(transparentList);
 		drawList(overlayList);
@@ -1672,22 +1958,19 @@ export class Renderer implements Disposable {
 		if (this._disposed) return;
 		this._disposed = true;
 		if (this._shadowMap) this.backend.destroyTexture(this._shadowMap);
+		for (const l of this._packed.values()) this.backend.destroyTexture(l[1]);
 		this._shadowPipelines?.forEach((q) => this.backend.destroyPipeline(q));
 		this._disposeVSM();
 		this._background?.dispose();
 		this._background = null;
 		for (const p of this._pipelineCache.values()) this.backend.destroyPipeline(p);
-		for (const b of this._instanceBuffers.values()) this.backend.destroyBuffer(b);
-		for (const d of this._deformedBuffers.values()) {
-			this.backend.destroyBuffer(d.vertexBuffer);
-			if (d.colors) this.backend.destroyBuffer(d.colors.buffer);
-		}
+		for (const b of this._instanceBuffers.values()) this.backend.destroyBuffer(b.ref);
+		for (const [node, d] of this._deformedBuffers) this._releaseDeformed(node, d);
 		this._gpuDeformer?.dispose();
 		this._gpuDeformer = null;
 		this._pipelineCache.clear();
 		this._shaderCache.clear();
 		this._instanceBuffers.clear();
-		this._deformedBuffers.clear();
 		this._shadowMap = null;
 		this._shadowPipelines = null;
 		this.backend.dispose();
@@ -1830,7 +2113,7 @@ function geometryBuffers(backend: GraphicsBackend, label: string, geometry: Geom
 	// Points draw a quad a point: its 6 indices.
 	const indices = geometry.topology === 'points' && !asIs ? new Uint16Array([0, 1, 2, 0, 2, 3]) : geometry.indices;
 	const indexBuffer = buffer('indices', indices, 'index');
-	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3, geometry.colors].map((a, k) => (a ? buffer(k === 3 ? 'colors' : `uv${k + 1}`, a) : null));
+	const uvBuffers = [geometry.uvs1, geometry.uvs2, geometry.uvs3, geometry.colors, geometry.moreUVs, geometry.allUVs].map((a, k) => (a ? buffer(k === 3 ? 'colors' : `uv${k + 1}`, a) : null));
 	const distBuffer = asIs && geometry.lineDistances ? buffer('distances', geometry.lineDistances) : null;
 	const record: UploadedGeometry = {
 		vertexBuffer,
@@ -1841,7 +2124,7 @@ function geometryBuffers(backend: GraphicsBackend, label: string, geometry: Geom
 		distBuffer,
 		destroy: () => {
 			if (_uploadedGeometries.get(geometry) === record) _uploadedGeometries.delete(geometry);
-			for (const b of [vertexBuffer, indexBuffer, distBuffer, ...uvBuffers, record.zeroUvBuffer, record.whiteBuffer]) if (b) backend.destroyBuffer(b);
+			for (const b of [vertexBuffer, indexBuffer, distBuffer, ...uvBuffers, record.zeroUvBuffer, record.zeroMoreUvBuffer, record.whiteBuffer]) if (b) backend.destroyBuffer(b);
 			for (const d of record.derived ?? []) d.destroy();
 		},
 	};
@@ -1872,23 +2155,24 @@ export function adoptTexture(
 	});
 }
 
+/** @internal The GPU texture `texture` was uploaded to, until it is released. */
+export const uploadedTexture = (texture: TextureData): GPUTextureRef | undefined => _uploadedTextures.get(texture);
+
 /** @internal Points an adopted texture at another GPU texture (a resized render target) and destroys the old one. */
 export function readoptTexture(renderer: Renderer, texture: TextureData, gpuTex: GPUTextureRef): void {
 	const old = _uploadedTextures.get(texture);
 	_uploadedTextures.set(texture, gpuTex);
+	const restorer = old && _restorers.get(old);
+	if (restorer) _restorers.delete(old), _restorers.set(gpuTex, restorer);
 	if (old && old !== gpuTex) renderer.backend.destroyTexture(old);
 }
 
 /** GPU-made textures (`adoptTexture`'s `restore`) to draw again after a device loss, which leaves them empty. */
 const _restorers = new Map<GPUTextureRef, { readonly backend: GraphicsBackend; readonly restore: () => void }>();
 
-export function uploadTexture(
-	scene: SceneGraph,
-	renderer: Renderer,
-	label: string,
-	texture: TextureData,
-): ResourceHandle<TextureData> {
-	const gpuTex = renderer.backend.createTexture({
+/** What `texture` uploads as. */
+function textureDescriptor(label: string, texture: TextureData): TextureDescriptor {
+	return {
 		label,
 		width: texture.width,
 		height: texture.height,
@@ -1903,7 +2187,16 @@ export function uploadTexture(
 		...(texture.mipmaps !== undefined ? { mipLevels: texture.mipmaps } : {}),
 		...(texture.cube ? { cube: true } : {}),
 		...(texture.anisotropy !== undefined ? { anisotropy: texture.anisotropy } : {}),
-	});
+	};
+}
+
+export function uploadTexture(
+	scene: SceneGraph,
+	renderer: Renderer,
+	label: string,
+	texture: TextureData,
+): ResourceHandle<TextureData> {
+	const gpuTex = renderer.backend.createTexture(textureDescriptor(label, texture));
 	let bytes = texture.data.byteLength;
 	for (const m of texture.mipmaps ?? []) bytes += m.byteLength;
 	return adoptTexture(scene, renderer, label, texture, gpuTex, bytes);
@@ -1911,7 +2204,12 @@ export function uploadTexture(
 
 export { lightProbeFromEnvironment, prefilterEnvironment, type PrefilterOptions } from './pmrem.ts';
 export { bakeReflectionProbes, updateReflectionProbes, type BakeReflectionOptions } from './reflection.ts';
+export { useCascadedShadows } from './use-cascades.ts';
+export { useDeferredLighting } from './deferred.ts';
+import { linearOutput } from './render-target.ts';
 export { createRenderTarget, renderToTarget, type RenderTarget, type RenderTargetOptions } from './render-target.ts';
+export { createAnimatedAVIF, type AnimatedAVIF, type AnimatedAVIFOptions } from './animated-avif.ts';
+export { createLiveTexture, type LiveTexture, type LiveTextureOptions, type LiveTextureSource } from './live-texture.ts';
 export { decodeRGBE } from './hdr.ts';
 export { decodeEXR, type DecodeEXROptions } from './exr.ts';
 export { useEXRZstd } from './exr-zstd.ts';

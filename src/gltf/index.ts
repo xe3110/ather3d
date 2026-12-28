@@ -1,6 +1,7 @@
 import {
 	computeAABBFromPositions,
 	createMat4,
+	composeInstanceMatrices,
 	decomposeTRS,
 	type Quat,
 	type Vec3,
@@ -22,19 +23,22 @@ import {
 } from '../core/index.ts';
 import type { MaterialTextureSlot } from '../shading/index.ts';
 import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type NodeTrackPath } from '../animation/index.ts';
-import { registerMaterial, registerPrimitives, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
+import { loadRefraction, registerMaterial, registerPrimitives, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
 import { isCompressedFormat, type CompressedTextureFormat } from '../hal/index.ts';
 import type { KTX2Info } from './ktx2.ts';
 import type { MeshoptFilter, MeshoptMode } from './meshopt.ts';
 import {
 	extensionMaterial,
 	extractTextureTransform,
+	uvSetsOf,
 	type GLTFMaterialExtensions,
 	type GLTFTextureColorSpace,
 	type GLTFTextureInfo,
 } from './materials.ts';
 
 export type { KTX2Info } from './ktx2.ts';
+export { createKTX2Video, type KTX2Video, type KTX2VideoOptions } from './ktx2-video.ts';
+export { createBasisTranscoder, createDracoDecoder, type BasisTranscoder, type DecoderOptions, type DracoDecoder } from './decoders.ts';
 
 /** What the loader asks `decodeDraco` for: one entry per glTF attribute (`POSITION`, `NORMAL`, ...). */
 export interface DracoAttributeRequest {
@@ -81,16 +85,15 @@ export interface LoadGLTFOptions {
 	/** Load the file's `KHR_lights_punctual` lights (default `true`). */
 	readonly lights?: boolean;
 	/**
-	 * Decodes `KHR_draco_mesh_compression` data with the app's Draco decoder (ather3d bundles none; see
-	 * FEATURES.md in the ather3d repository for one built on Google's `draco3d`). Without it, Draco files load from their
-	 * uncompressed fallback if they have one, and are refused if they don't.
+	 * Decodes `KHR_draco_mesh_compression` data instead of ather3d's own decoder, which loads when a file needs it and
+	 * runs on the calling thread: `createDracoDecoder()` decodes in Web Workers.
 	 */
 	readonly decodeDraco?: (data: Uint8Array, attributes: Readonly<Record<string, DracoAttributeRequest>>) => Promise<DracoMeshData> | DracoMeshData;
 	/**
-	 * Transcodes a `KHR_texture_basisu` (KTX2) texture with the app's Basis Universal transcoder.
-	 * `formats` lists the compressed formats the device can sample, best first; return one of them
-	 * with its `mipmaps`, or `rgba8unorm` texels when the list is empty. Without it, the loader uses
-	 * the texture's PNG/JPEG fallback if it has one, and refuses files that require KTX2.
+	 * Transcodes `KHR_texture_basisu` (KTX2) textures instead of ather3d's own transcoder, which loads when a file needs
+	 * it and runs on the calling thread: `createBasisTranscoder()` transcodes in Web Workers. `formats` lists the
+	 * compressed formats the device can sample, best first; return one of them with its `mipmaps`, or `rgba8unorm`
+	 * texels when the list is empty.
 	 */
 	readonly transcodeBasis?: (ktx2: Uint8Array, info: KTX2Info, formats: readonly CompressedTextureFormat[]) => Promise<TextureData> | TextureData;
 }
@@ -219,7 +222,7 @@ interface GLTFImage {
 interface GLTFTexture {
 	readonly source?: number;
 	readonly sampler?: number;
-	readonly extensions?: { readonly KHR_texture_basisu?: { readonly source: number } };
+	readonly extensions?: { readonly [K in 'KHR_texture_basisu' | 'EXT_texture_webp' | 'EXT_texture_avif']?: { readonly source: number } };
 }
 
 interface GLTFMaterial {
@@ -283,7 +286,10 @@ interface GLTFNode {
 	readonly rotation?: [number, number, number, number];
 	readonly scale?: [number, number, number];
 	readonly matrix?: readonly number[];
-	readonly extensions?: { readonly KHR_lights_punctual?: { readonly light: number } };
+	readonly extensions?: {
+		readonly KHR_lights_punctual?: { readonly light: number };
+		readonly EXT_mesh_gpu_instancing?: { readonly attributes: Readonly<Record<string, number>> };
+	};
 }
 
 /** `KHR_lights_punctual` light: intensity in lux (directional) or candela (point, spot), shining along local -Z. */
@@ -490,16 +496,12 @@ function readAccessorAsIndices(doc: GLTFDocument, buffers: readonly Uint8Array[]
 	return out;
 }
 
-/**
- * Reads every `JOINTS_n` / `WEIGHTS_n` pair into 4 or 8 bones per vertex. Sets past the first are
- * kept only when some vertex gives them weight; past 8 bones, each vertex keeps its 8 strongest.
- */
+/** Reads every `JOINTS_n` / `WEIGHTS_n` pair, 4 bones per vertex each. Sets past the first are kept only when some vertex gives them weight. */
 function readSkinInfluences(
 	doc: GLTFDocument,
 	buffers: readonly Uint8Array[],
 	attributes: Record<string, number>,
 	vertCount: number,
-	onTrim: (bones: number) => void,
 ): { joints: Uint16Array; weights: Float32Array } | undefined {
 	const sets: Array<{ j: Uint16Array; w: Float32Array }> = [];
 	for (let n = 0; attributes[`JOINTS_${n}`] !== undefined && attributes[`WEIGHTS_${n}`] !== undefined; n++) {
@@ -509,32 +511,19 @@ function readSkinInfluences(
 	}
 	if (sets.length === 0) return undefined;
 	if (sets.length === 1) return { joints: sets[0]!.j, weights: sets[0]!.w };
-	const total = sets.length * 4;
-	if (total > 8) onTrim(total);
-	const joints = new Uint16Array(vertCount * 8);
-	const weights = new Float32Array(vertCount * 8);
-	const cj = new Array<number>(total);
-	const cw = new Array<number>(total);
-	const order = new Array<number>(total);
+	const K = sets.length * 4;
+	const joints = new Uint16Array(vertCount * K);
+	const weights = new Float32Array(vertCount * K);
 	for (let v = 0; v < vertCount; v++) {
-		for (let s = 0; s < sets.length; s++) {
-			for (let k = 0; k < 4; k++) {
-				cj[s * 4 + k] = sets[s]!.j[v * 4 + k] ?? 0;
-				cw[s * 4 + k] = sets[s]!.w[v * 4 + k] ?? 0;
-			}
-		}
-		for (let i = 0; i < total; i++) order[i] = i;
-		// Skinning divides by the weight sum, so dropping the weakest bones renormalizes the rest.
-		if (total > 8) order.sort((a, b) => cw[b]! - cw[a]!);
-		for (let i = 0; i < 8; i++) {
-			joints[v * 8 + i] = cj[order[i]!]!;
-			weights[v * 8 + i] = cw[order[i]!]!;
-		}
+		sets.forEach(({ j, w }, s) => {
+			joints.set(j.subarray(v * 4, v * 4 + 4), v * K + s * 4);
+			weights.set(w.subarray(v * 4, v * 4 + 4), v * K + s * 4);
+		});
 	}
 	return { joints, weights };
 }
 
-/** Extensions the loader reads (Draco and KTX2 only with the app's decoder). */
+/** Extensions the loader reads. */
 const SUPPORTED_EXTENSIONS = new Set([
 	'KHR_lights_punctual',
 	'KHR_materials_unlit',
@@ -544,26 +533,18 @@ const SUPPORTED_EXTENSIONS = new Set([
 	'KHR_mesh_quantization',
 	'EXT_meshopt_compression',
 	'KHR_meshopt_compression',
+	'KHR_draco_mesh_compression',
+	'KHR_texture_basisu',
+	'EXT_mesh_gpu_instancing',
+	'EXT_texture_webp',
+	'EXT_texture_avif',
 ]);
 
 /** Throws for a required extension the loader can't read; warns for an optional one it skips. */
-function checkExtensions(doc: GLTFDocument, options: LoadGLTFOptions, warn: (m: string) => void): void {
-	const supported = (name: string): boolean =>
-		SUPPORTED_EXTENSIONS.has(name) ||
-		(name === 'KHR_draco_mesh_compression' && options.decodeDraco !== undefined) ||
-		(name === 'KHR_texture_basisu' && options.transcodeBasis !== undefined);
+function checkExtensions(doc: GLTFDocument, warn: (m: string) => void): void {
 	const required = doc.extensionsRequired ?? [];
-	for (const name of required) {
-		if (supported(name)) continue;
-		if (name === 'KHR_draco_mesh_compression') throw new Error('ather3d/gltf: this file needs KHR_draco_mesh_compression; pass a Draco decoder as options.decodeDraco (see FEATURES.md in the ather3d repository)');
-		if (name === 'KHR_texture_basisu') throw new Error('ather3d/gltf: this file needs KHR_texture_basisu; pass a Basis Universal transcoder as options.transcodeBasis (see FEATURES.md in the ather3d repository)');
-		throw new Error(`ather3d/gltf: this file requires ${name}, which ather3d doesn't support`);
-	}
-	for (const name of doc.extensionsUsed ?? []) {
-		if (supported(name) || required.includes(name)) continue;
-		const fallback = name === 'KHR_draco_mesh_compression' ? '; using the uncompressed meshes' : name === 'KHR_texture_basisu' ? '; using the PNG/JPEG textures' : '';
-		warn(`${name} is not supported; ignoring it${fallback}`);
-	}
+	for (const name of required) if (!SUPPORTED_EXTENSIONS.has(name)) throw new Error(`ather3d/gltf: this file requires ${name}, which ather3d doesn't support`);
+	for (const name of doc.extensionsUsed ?? []) if (!SUPPORTED_EXTENSIONS.has(name)) warn(`${name} is not supported; ignoring it`);
 }
 
 const ARRAY_COMPONENT: ReadonlyArray<readonly [DracoAttributeRequest['type'], number]> = [
@@ -612,8 +593,10 @@ async function decompress(
 			views[i] = { buffer: out.length - 1, byteLength: bytes.byteLength, ...(v.byteStride !== undefined ? { byteStride: v.byteStride } : {}) };
 		}
 	}
-	const decodeDraco = options.decodeDraco;
-	if (decodeDraco) {
+	if (doc.meshes?.some((m) => m.primitives.some((p) => p.extensions?.KHR_draco_mesh_compression))) {
+		const decodeDraco = options.decodeDraco ?? (await import('./draco.ts')).decodeDraco;
+		// Every mesh is sent to the decoder before any is awaited, so a decoder with workers decodes them at once.
+		const pending: Array<() => Promise<void>> = [];
 		for (const mesh of doc.meshes ?? []) {
 			for (const prim of mesh.primitives) {
 				const draco = prim.extensions?.KHR_draco_mesh_compression;
@@ -629,30 +612,36 @@ async function decompress(
 					const type = ARRAY_COMPONENT.find(([, c]) => c === acc.componentType)?.[0] ?? 'Float32Array';
 					request[name] = { id, type, itemSize: TYPE_COMPONENTS[acc.type] };
 				}
-				const decoded = await decodeDraco(bytes, request);
-				const replace = (index: number, array: ArrayBufferView & { length: number }, what: string): void => {
-					const acc = accessors[index];
-					if (!acc) return;
-					const componentType = ARRAY_COMPONENT.find(([t]) => t === array.constructor.name)?.[1];
-					if (componentType === undefined) throw new Error(`ather3d/gltf: decodeDraco returned an unsupported array for ${what}`);
-					if (array.length !== acc.count * TYPE_COMPONENTS[acc.type]) {
-						throw new Error(`ather3d/gltf: decodeDraco returned ${array.length} values for ${what}; the accessor expects ${acc.count * TYPE_COMPONENTS[acc.type]}`);
+				const decoding = Promise.resolve(decodeDraco(bytes, request));
+				decoding.catch(() => {});
+				pending.push(async () => {
+					const decoded = await decoding;
+					// The data says how many vertices there are: some exporters write other counts in the accessors.
+					let vertices: number | undefined;
+					const replace = (index: number, array: ArrayBufferView & { length: number }, what: string): void => {
+						const acc = accessors[index];
+						if (!acc) return;
+						const componentType = ARRAY_COMPONENT.find(([t]) => t === array.constructor.name)?.[1];
+						if (componentType === undefined) throw new Error(`ather3d/gltf: decodeDraco returned an unsupported array for ${what}`);
+						const count = array.length / TYPE_COMPONENTS[acc.type];
+						if (what !== 'indices' && count !== (vertices ??= Math.floor(count))) throw new Error(`ather3d/gltf: decodeDraco returned ${array.length} values for ${what}, which isn't ${vertices} vertices`);
+						const raw = new Uint8Array(array.buffer, array.byteOffset, array.byteLength).slice();
+						const { sparse: _s, byteOffset: _o, ...rest } = acc;
+						accessors[index] = { ...rest, count, bufferView: add(raw), componentType, normalized: componentType !== 5126 && acc.normalized === true };
+					};
+					for (const name of Object.keys(request)) {
+						const array = decoded.attributes[name];
+						if (!array) throw new Error(`ather3d/gltf: decodeDraco returned no ${name} attribute`);
+						replace(prim.attributes[name]!, array, name);
 					}
-					const raw = new Uint8Array(array.buffer, array.byteOffset, array.byteLength).slice();
-					const { sparse: _s, byteOffset: _o, ...rest } = acc;
-					accessors[index] = { ...rest, bufferView: add(raw), componentType, normalized: componentType !== 5126 && acc.normalized === true };
-				};
-				for (const name of Object.keys(request)) {
-					const array = decoded.attributes[name];
-					if (!array) throw new Error(`ather3d/gltf: decodeDraco returned no ${name} attribute`);
-					replace(prim.attributes[name]!, array, name);
-				}
-				if (prim.indices !== undefined) {
-					if (!decoded.indices) throw new Error('ather3d/gltf: decodeDraco returned no indices for an indexed primitive');
-					replace(prim.indices, decoded.indices, 'indices');
-				}
+					if (prim.indices !== undefined) {
+						if (!decoded.indices) throw new Error('ather3d/gltf: decodeDraco returned no indices for an indexed primitive');
+						replace(prim.indices, decoded.indices, 'indices');
+					}
+				});
 			}
 		}
+		for (const apply of pending) await apply();
 	}
 	return { doc: { ...doc, bufferViews: views, accessors }, buffers: out };
 }
@@ -798,9 +787,8 @@ function mapFilter(glFilter?: number): TextureFilter {
 }
 
 async function defaultDecodeImage(bytes: Uint8Array, mimeType: string): Promise<TextureData> {
-	if (typeof createImageBitmap !== 'function') {
-		throw new Error('ather3d/gltf: image decoding requires browser createImageBitmap or options.decodeImage');
-	}
+	// Outside the browser (Node, workers without a canvas): ather3d's own PNG and JPEG decoders.
+	if (typeof createImageBitmap !== 'function' || (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined')) return (await import('../renderer/image.ts')).decodeImage(bytes);
 	const copy = new Uint8Array(bytes.byteLength);
 	copy.set(bytes);
 	const blob = new Blob([copy], { type: mimeType });
@@ -865,7 +853,7 @@ export async function loadGLTF(
 
 	try {
 		checkAborted(signal);
-		checkExtensions(doc, options, warn);
+		checkExtensions(doc, warn);
 		({ doc, buffers } = await decompress(doc, buffers, options));
 		checkAborted(signal);
 
@@ -910,26 +898,16 @@ export async function loadGLTF(
 		const srgbTextureByIndex = new Map<number, ResourceHandle<TextureData>>();
 		const linearTextureByIndex = new Map<number, ResourceHandle<TextureData>>();
 		const gltfTextures = doc.textures ?? [];
-		for (let i = 0; i < gltfTextures.length; i++) {
-			checkAborted(signal);
-			const texDef = gltfTextures[i]!;
-			const basisSource = texDef.extensions?.KHR_texture_basisu?.source;
-			const transcode = basisSource !== undefined ? options.transcodeBasis : undefined;
-			const source = transcode ? basisSource : texDef.source;
-			if (source === undefined) {
-				if (basisSource !== undefined) warn(`texture ${i} is KTX2 only and no options.transcodeBasis was given; skipping it`);
-				continue;
-			}
+		const loadImage = async (i: number, source: number, basis: boolean): Promise<TextureData | undefined> => {
 			const imgDef = doc.images?.[source];
-			if (!imgDef) continue;
+			if (!imgDef) return undefined;
 
 			let bytes: Uint8Array;
 			let mime = imgDef.mimeType ?? 'image/png';
 			if (imgDef.bufferView !== undefined) {
 				const bv = doc.bufferViews?.[imgDef.bufferView];
-				if (!bv) continue;
-				const buf = buffers[bv.buffer];
-				if (!buf) continue;
+				const buf = bv && buffers[bv.buffer];
+				if (!buf) return undefined;
 				bytes = buf.subarray(bv.byteOffset ?? 0, (bv.byteOffset ?? 0) + bv.byteLength);
 			} else if (imgDef.uri !== undefined) {
 				if (imgDef.uri.startsWith('data:')) {
@@ -945,30 +923,44 @@ export async function loadGLTF(
 					bytes = new Uint8Array(await resp.arrayBuffer());
 					if (!imgDef.mimeType) mime = resp.headers.get('content-type')?.split(';')[0]?.trim() || mime;
 				} else {
-					continue;
+					return undefined;
 				}
 			} else {
-				continue;
+				return undefined;
 			}
 			checkAborted(signal);
-			let decoded: TextureData;
-			if (transcode) {
-				const { readKTX2 } = await import('./ktx2.ts');
-				const info = readKTX2(bytes);
-				const supported = renderer.backend.compressedTextureFormats;
-				// Unorm forms only (the loader picks sRGB or linear per use), best quality first.
-				const formats = (['bc7-rgba-unorm', 'astc-4x4-unorm', 'etc2-rgba8unorm'] as const).filter((f) => supported.has(f));
-				decoded = await transcode(bytes, info, formats);
-				if (isCompressedFormat(decoded.format)) {
-					if (!supported.has(decoded.format)) throw new Error(`ather3d/gltf: transcodeBasis returned ${decoded.format}, which this device can't sample`);
-					if (decoded.width % 4 !== 0 || decoded.height % 4 !== 0) throw new Error(`ather3d/gltf: compressed texture ${i} is ${decoded.width}x${decoded.height}; compressed sizes must be multiples of 4`);
-					decoded = { ...decoded, generateMipmaps: false };
+			if (!basis) return (options.decodeImage ?? defaultDecodeImage)(bytes, mime);
+			const { readKTX2 } = await import('./ktx2.ts');
+			const transcode = options.transcodeBasis ?? (await import('./basis.ts')).transcodeBasis;
+			const info = readKTX2(bytes);
+			const supported = renderer.backend.compressedTextureFormats;
+			// Unorm forms only (the loader picks sRGB or linear per use), best quality first.
+			const formats = (['bc7-rgba-unorm', 'astc-4x4-unorm', 'etc2-rgba8unorm'] as const).filter((f) => supported.has(f));
+			const decoded = await transcode(bytes, info, formats);
+			if (!isCompressedFormat(decoded.format)) return decoded;
+			if (!supported.has(decoded.format)) throw new Error(`ather3d/gltf: transcodeBasis returned ${decoded.format}, which this device can't sample`);
+			if (decoded.width % 4 !== 0 || decoded.height % 4 !== 0) throw new Error(`ather3d/gltf: compressed texture ${i} is ${decoded.width}x${decoded.height}; compressed sizes must be multiples of 4`);
+			return { ...decoded, generateMipmaps: false };
+		};
+		for (let i = 0; i < gltfTextures.length; i++) {
+			checkAborted(signal);
+			const texDef = gltfTextures[i]!;
+			const ext = texDef.extensions;
+			const basis = ext?.KHR_texture_basisu?.source;
+			const best = basis ?? ext?.EXT_texture_webp?.source ?? ext?.EXT_texture_avif?.source;
+			const plain = texDef.source;
+			let decoded: TextureData | undefined;
+			if (best !== undefined) {
+				try {
+					decoded = await loadImage(i, best, basis !== undefined);
+				} catch (e) {
+					// A WebP or AVIF image that can't be decoded here: the PNG or JPEG beside it, if there is one.
+					if (basis !== undefined || plain === undefined || signal?.aborted) throw e;
 				}
-			} else {
-				const decode = options.decodeImage ?? defaultDecodeImage;
-				decoded = await decode(bytes, mime);
 			}
+			if (!decoded && plain !== undefined) decoded = await loadImage(i, plain, false);
 			checkAborted(signal);
+			if (!decoded) continue;
 
 			const sampler = texDef.sampler !== undefined ? doc.samplers?.[texDef.sampler] : undefined;
 			const texData: TextureData = {
@@ -996,12 +988,14 @@ export async function loadGLTF(
 
 		// 2. Register PBR and Physical materials
 		const materialByIndex = new Map<number, ResourceHandle<MaterialData>>();
+		const uvSetsByMaterial = new Map<number, readonly number[]>();
 		const gltfMaterials = doc.materials ?? [];
 		for (let i = 0; i < gltfMaterials.length; i++) {
 			checkAborted(signal);
 			const mDef = gltfMaterials[i]!;
 			const matName = mDef.name ?? `${i}`;
 			const pbr = mDef.pbrMetallicRoughness;
+			const sets = uvSetsOf(mDef, (left) => warn(`material "${matName}" reads more than 17 UV sets; its maps on TEXCOORD_${left.join(', TEXCOORD_')} use another`));
 			const textureTransforms: Partial<Record<MaterialTextureSlot, TextureTransform>> = {};
 			const resolveTex = (
 				info: GLTFTextureInfo | undefined,
@@ -1015,7 +1009,7 @@ export async function loadGLTF(
 						: space === 'linear'
 							? linearTextureByIndex.get(info.index)
 							: (linearTextureByIndex.get(info.index) ?? srgbTextureByIndex.get(info.index));
-				const xf = extractTextureTransform(info, matName, slot, warn);
+				const xf = extractTextureTransform(info, sets);
 				if (xf) textureTransforms[slot] = xf;
 				return handle;
 			};
@@ -1030,7 +1024,8 @@ export async function loadGLTF(
 				mDef.alphaMode === 'BLEND' ? 'blend' : 'opaque';
 			const ext = mDef.extensions ?? {};
 			const emissiveStrength = ext.KHR_materials_emissive_strength?.emissiveStrength ?? 1;
-			const emissiveFactor = mDef.emissiveFactor?.map((c) => c * emissiveStrength) as RGB | undefined;
+			// glTF's default is black, with a map too.
+			const emissiveFactor = (mDef.emissiveFactor?.map((c) => c * emissiveStrength) ?? (emissiveTex && [0, 0, 0])) as RGB | undefined;
 			const base: MaterialData = {
 				baseColor: pbr?.baseColorFactor ? [...pbr.baseColorFactor] : [1, 1, 1, 1],
 				metallic: pbr?.metallicFactor ?? 1.0,
@@ -1066,6 +1061,8 @@ export async function loadGLTF(
 			const handle = registerMaterial(scene, mDef.name ?? `gltf:mat:${i}`, matData);
 			materials.push(handle);
 			materialByIndex.set(i, handle);
+			uvSetsByMaterial.set(i, sets);
+			if (matData.transmission) await loadRefraction();
 		}
 
 		// Points and lines draw unlit with their material's color, texture and alpha, points 1 pixel wide whatever
@@ -1151,8 +1148,14 @@ export async function loadGLTF(
 				const indices = triangulateIndices(rawIndices, mode);
 				// Points and lines have no faces to make normals from: without NORMAL they are left zero (and drawn unlit).
 				const normals = attr(prim.attributes['NORMAL'], 3) ?? (topology ? new Float32Array(vertCount * 3) : computeSmoothNormals(positions, indices));
-				const uvs = attr(prim.attributes['TEXCOORD_0'], 2);
-				const [uvs1, uvs2, uvs3] = [1, 2, 3].map((k) => attr(prim.attributes[`TEXCOORD_${k}`], 2));
+				const uvSets = (uvSetsByMaterial.get(prim.material!) ?? [0, 1, 2, 3]).map((k) => attr(prim.attributes[`TEXCOORD_${k}`], 2));
+				// Past 12, all but the first are one array; past 4, those are.
+				const many = uvSets.length > 12;
+				const more = uvSets.splice(many ? 1 : 4);
+				const [uvs, uvs1, uvs2, uvs3] = uvSets;
+				const stride = many ? 32 : 16;
+				const moreUVs = more.length ? new Float32Array(vertCount * stride) : undefined;
+				more.forEach((a, k) => a?.forEach((x, i) => (moreUVs![(i >> 1) * stride + k * 2 + (i & 1)] = x)));
 				// COLOR_0 as linear RGBA (integer colors are always normalized, as the spec says).
 				const rgba = (acc: number | undefined, alpha: number): Float32Array | undefined => {
 					if (acc === undefined) return undefined;
@@ -1164,9 +1167,7 @@ export async function loadGLTF(
 					return out;
 				};
 				const colors = rgba(prim.attributes['COLOR_0'], 1);
-				const influences = pointOrder ? undefined : readSkinInfluences(doc, buffers, prim.attributes, vertCount, (n) =>
-					warn(`mesh "${meshDef.name ?? mi}" uses ${n} bones per vertex; keeping the 8 strongest for each vertex`),
-				);
+				const influences = pointOrder ? undefined : readSkinInfluences(doc, buffers, prim.attributes, vertCount);
 				const joints = influences?.joints;
 				const weights = influences?.weights;
 				let morphTargets: MorphTarget[] | undefined;
@@ -1187,6 +1188,7 @@ export async function loadGLTF(
 					...(uvs1 !== undefined ? { uvs1 } : {}),
 					...(uvs2 !== undefined ? { uvs2 } : {}),
 					...(uvs3 !== undefined ? { uvs3 } : {}),
+					...(moreUVs ? { [many ? 'allUVs' : 'moreUVs']: moreUVs } : {}),
 					...(colors !== undefined ? { colors } : {}),
 					indices,
 					...(topology ? { topology } : {}),
@@ -1274,6 +1276,15 @@ export async function loadGLTF(
 					}
 					return arr;
 				};
+				// EXT_mesh_gpu_instancing: a translation, rotation and scale (any of them) for each copy.
+				const copies = nDef.extensions?.EXT_mesh_gpu_instancing?.attributes;
+				let instances: Float32Array | undefined;
+				if (copies) {
+					const [t, r, s] = ['TRANSLATION', 'ROTATION', 'SCALE'].map((name) => (copies[name] === undefined ? undefined : readAccessorAsFloat32(doc, buffers, copies[name], name === 'ROTATION')));
+					const count = t ? t.length / 3 : r ? r.length / 4 : s ? s.length / 3 : 0;
+					const item = <V>(a: Float32Array | undefined, i: number, n: number, or: V): V => (a ? ([...a.subarray(i * n, i * n + n)] as V) : or);
+					instances = composeInstanceMatrices(Array.from({ length: count }, (_, i) => ({ position: item<Vec3>(t, i, 3, [0, 0, 0]), quaternion: item<Quat>(r, i, 4, [0, 0, 0, 1]), scale: item<Vec3>(s, i, 3, [1, 1, 1]) })));
+				}
 				if (prims.length === 1) {
 					const p0 = prims[0]!;
 					const morphWeights = makeWeights(p0.geometry.value);
@@ -1285,6 +1296,7 @@ export async function loadGLTF(
 						receiveShadow,
 						...(skin !== undefined ? { skin } : {}),
 						...(morphWeights !== undefined ? { morphWeights } : {}),
+						...(instances ? { instances } : {}),
 					});
 				} else {
 					for (let pi = 0; pi < prims.length; pi++) {
@@ -1300,6 +1312,7 @@ export async function loadGLTF(
 								receiveShadow,
 								...(skin !== undefined ? { skin } : {}),
 								...(morphWeights !== undefined ? { morphWeights } : {}),
+								...(instances ? { instances } : {}),
 							},
 						}));
 					}

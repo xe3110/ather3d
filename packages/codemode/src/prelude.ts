@@ -87,7 +87,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 		}
 		return false;
 	};
-	const LIGHT_KIND = { 'directional-light': 'directional', 'point-light': 'point', 'spot-light': 'spot', 'ambient-light': 'ambient', 'hemisphere-light': 'hemisphere', 'light-probe': 'probe', 'reflection-probe': 'reflection' } as const;
+	const LIGHT_KIND = { 'directional-light': 'directional', 'point-light': 'point', 'spot-light': 'spot', 'rect-area-light': 'rect', 'ambient-light': 'ambient', 'hemisphere-light': 'hemisphere', 'light-probe': 'probe', 'reflection-probe': 'reflection' } as const;
 	// A probe's first coefficient for uniform radiance 1: 2√π.
 	const SH_UNIFORM = 2 * Math.sqrt(Math.PI);
 	const lightInfo = (a: LightSnapshot): LightInfo => {
@@ -103,6 +103,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 			if (a.live) o.live = true;
 		}
 		if (a.kind === 'hemisphere-light') o.groundColor = [...a.groundColor] as Vec3;
+		if (a.kind === 'rect-area-light') (o.width = a.width), (o.height = a.height);
 		if ('target' in a && a.target) o.target = [...a.target] as Vec3;
 		const r = a as { range?: number; decay?: number; angle?: number; penumbra?: number };
 		if (r.range !== undefined) o.range = r.range;
@@ -133,6 +134,17 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 				return { kind: 'point-light', color, intensity, ...opt('range'), ...opt('decay') };
 			case 'spot':
 				return { kind: 'spot-light', color, intensity, castShadow, ...(target ? { target } : {}), ...opt('angle'), ...opt('penumbra'), ...opt('range'), ...opt('decay'), ...shadow };
+			case 'rect':
+				return {
+					kind: 'rect-area-light',
+					color,
+					intensity,
+					width: num(l.width ?? same?.width ?? 10, 'light.width'),
+					height: num(l.height ?? same?.height ?? 10, 'light.height'),
+					...(target ? { target } : {}),
+					...(castShadow ? { castShadow } : {}),
+					...shadow,
+				};
 			case 'ambient':
 				return { kind: 'ambient-light', color, intensity };
 			case 'hemisphere':
@@ -150,7 +162,7 @@ export function installCodeModeRuntime(g: Record<string, unknown>, snapshotJson:
 				return { kind: 'reflection-probe', size, intensity, ...(blend !== undefined ? { blend: num(blend, 'light.blend') } : {}), ...(live ? { live: true } : {}) };
 			}
 			default:
-				return fail(`light.kind must be one of directional | point | spot | ambient | hemisphere | probe | reflection (got ${JSON.stringify(kind)})`);
+				return fail(`light.kind must be one of directional | point | spot | rect | ambient | hemisphere | probe | reflection (got ${JSON.stringify(kind)})`);
 		}
 	};
 	const ref = (n: N): NodeRef => {

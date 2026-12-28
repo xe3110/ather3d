@@ -59,6 +59,12 @@ export function currentRoute(loc: Pick<Location, 'pathname' | 'search'> = locati
 	};
 }
 
+/** The device test: a page with its own script (examples/device-test.ts), not a route of this one. */
+const DEVICE_TEST = { title: 'Device test', blurb: 'Checks on this phone, tablet or computer that every shader compiles and every feature draws the right pixels, on WebGPU and WebGL 2.' };
+export function deviceTestHref(route: Pick<Route, 'href'>, pathRoutes = document.documentElement.dataset['routes'] === 'path'): string {
+	return pathRoutes ? `${route.href(null).split('?')[0]}device-test/` : 'device-test.html';
+}
+
 function buildUI(buttons: HTMLElement, info: HTMLElement, status: HTMLElement): DemoUI {
 	const press = (b: HTMLButtonElement, on: boolean) => b.setAttribute('aria-pressed', String(on));
 	return {
@@ -111,24 +117,75 @@ export interface DemoPage {
 	readonly panel: HTMLElement;
 }
 
+/**
+ * The sidebar: every demo (the showcase, primitives, rendering and each animation route), A to Z, under a search box
+ * that filters them by title and description. `/` focuses the search, the arrow keys move through what it found, and
+ * Enter opens it. On a narrow screen the sidebar slides in from a "Demos" button.
+ */
+function buildNav(nav: HTMLElement, demos: ReadonlyArray<{ readonly id?: RouteId | null; readonly title: string; readonly blurb: string; readonly href?: string }>, route: ReturnType<typeof currentRoute>): void {
+	nav.innerHTML = `<div class="head"><h2>Demos</h2><input type="search" placeholder="Search demos  /" aria-label="Search demos" autocomplete="off" spellcheck="false"></div><ul></ul><p class="none" hidden>No demo matches.</p>`;
+	const input = nav.querySelector('input')!;
+	const list = nav.querySelector('ul')!;
+	const none = nav.querySelector<HTMLElement>('.none')!;
+	const items = [...demos]
+		.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }))
+		.map((d) => {
+			const li = document.createElement('li');
+			const a = document.createElement('a');
+			a.href = d.href ?? route.href(d.id ?? null);
+			a.textContent = d.title;
+			if (d.blurb) a.title = d.blurb;
+			if (!d.href && d.id === route.id) a.setAttribute('aria-current', 'page');
+			li.appendChild(a);
+			list.appendChild(li);
+			return { li, a, text: `${d.title} ${d.blurb}`.toLowerCase() };
+		});
+	let active = -1;
+	const shown = () => items.filter((i) => !i.li.hidden);
+	const mark = (n: number) => {
+		const s = shown();
+		items.forEach((i) => i.a.classList.remove('active'));
+		active = s.length ? (n + s.length) % s.length : -1;
+		if (active >= 0) s[active]!.a.classList.add('active'), s[active]!.li.scrollIntoView({ block: 'nearest' });
+	};
+	input.addEventListener('input', () => {
+		const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+		for (const i of items) i.li.hidden = !words.every((w) => i.text.includes(w));
+		none.hidden = shown().length > 0;
+		mark(words.length ? 0 : -1);
+	});
+	input.addEventListener('keydown', (e) => {
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') e.preventDefault(), mark(active + (e.key === 'ArrowDown' ? 1 : -1));
+		else if (e.key === 'Enter') {
+			const s = shown();
+			const target = s[Math.max(active, 0)];
+			if (target) location.href = target.a.href;
+		} else if (e.key === 'Escape') (input.value = ''), input.dispatchEvent(new Event('input')), input.blur();
+	});
+	addEventListener('keydown', (e) => {
+		const t = e.target as HTMLElement | null;
+		if (e.key === '/' && !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) e.preventDefault(), nav.classList.add('open'), input.focus();
+	});
+	// Keep the current demo in view, and the narrow-screen toggle.
+	items.find((i) => i.a.hasAttribute('aria-current'))?.li.scrollIntoView({ block: 'center' });
+	const toggle = document.getElementById('nav-toggle');
+	toggle?.addEventListener('click', () => {
+		const open = nav.classList.toggle('open');
+		toggle.setAttribute('aria-expanded', String(open));
+		toggle.textContent = open ? 'Close' : 'Demos';
+		if (open) input.focus();
+	});
+}
+
 /** Starts the page's route. */
 export async function startDemo(page: DemoPage): Promise<{ dispose(): void; backendKind: string }> {
 	const route = currentRoute();
 	const title = ROUTES.find((d) => d.id === route.id);
-	// Navigation: the showcase, primitives, rendering and every animation route.
-	const link = (id: RouteId | null, label: string) => {
-		const a = document.createElement('a');
-		a.href = route.href(id);
-		a.textContent = label;
-		if (id === route.id) a.setAttribute('aria-current', 'page');
-		page.nav.appendChild(a);
-	};
-	link(null, 'Showcase');
-	for (const d of ROUTES) link(d.id, d.title);
+	buildNav(page.nav, [{ id: null, title: 'Showcase', blurb: '' }, ...ROUTES, { ...DEVICE_TEST, href: deviceTestHref(route) }], route);
 
 	if (route.id === undefined) {
 		page.panel.hidden = false;
-		page.panel.innerHTML = `<h2>No such demo</h2><p>There is no demo called <code></code>. Pick one above.</p>`;
+		page.panel.innerHTML = `<h2>No such demo</h2><p>There is no demo called <code></code>. Pick one from the list.</p>`;
 		page.panel.querySelector('code')!.textContent = route.requested ?? '';
 		page.status.textContent = 'ather3d — no such demo';
 		return { backendKind: page.preferred, dispose() {} };

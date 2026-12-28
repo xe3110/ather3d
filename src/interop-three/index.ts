@@ -26,6 +26,8 @@ import {
 	registerExtraMaps,
 	useClippingPlanes,
 	useFog,
+	useLightCookies,
+	useRectAreaLights,
 	useShadingModel,
 	useToneMapping,
 	type MaterialTextureSlot,
@@ -34,7 +36,8 @@ import {
 } from '../shading/index.ts';
 import { createExtraMaps } from '../shading/extra-maps.ts';
 import { imports } from './imported.ts';
-import { registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, type Renderer } from '../renderer/index.ts';
+import { playVideo } from '../renderer/live-texture.ts';
+import { loadRefraction, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, type Renderer } from '../renderer/index.ts';
 import { lineIndices, spriteGeometry, usePrimitives, useWideLines } from '../primitives/index.ts';
 
 /** Three.js material `type` → matching ather3d shading model. Anything else imports as PBR. */
@@ -116,6 +119,8 @@ export interface ThreeImageLike {
 	readonly width?: number;
 	readonly height?: number;
 	readonly data?: Uint8Array | Uint8ClampedArray | Uint16Array | Float32Array;
+	/** `<img>`: its address, which `whenThreeImagesReady` loads and decodes where there is no canvas (or a PNG or JPEG file's bytes). */
+	readonly src?: string | Uint8Array;
 	/** `<img>`: its decoded size, and whether it finished loading. */
 	readonly naturalWidth?: number;
 	readonly naturalHeight?: number;
@@ -140,15 +145,22 @@ const warnOnce = (msg: string): void => {
 	}
 };
 
+/** Images that `whenThreeImagesReady` decoded because there is no canvas (Node). */
+const decodedImages = new WeakMap<object, ThreeImageLike>();
+const hasCanvas = (): boolean => typeof OffscreenCanvas !== 'undefined' || typeof document !== 'undefined';
+
 /**
  * `img` as raw pixels: itself when it has them, else drawn on a 2D canvas and read back (8-bit RGBA, not premultiplied).
- * `null` when it isn't loaded yet, can't be read (a cross-origin image without CORS), or there is no canvas (Node).
+ * `null` when it isn't loaded yet, can't be read (a cross-origin image without CORS), or there is no canvas (Node) and
+ * `whenThreeImagesReady` didn't decode it.
  */
 function imagePixels(img: ThreeImageLike): ThreeImageLike | null {
 	if (img.data) return img;
+	const decoded = decodedImages.get(img);
+	if (decoded) return decoded;
 	const w = img.naturalWidth ?? img.videoWidth ?? img.displayWidth ?? img.width ?? 0;
 	const h = img.naturalHeight ?? img.videoHeight ?? img.displayHeight ?? img.height ?? 0;
-	if (img.complete === false || (img.readyState ?? 2) < 2 || !(w > 0 && h > 0)) {
+	if (img.complete === false || (img.readyState ?? 2) < 2 || !(w > 0 && h > 0) || !hasCanvas()) {
 		warnOnce('a Three.js texture image is not loaded yet, so it was skipped: await whenThreeImagesReady(scene) before importing.');
 		return null;
 	}
@@ -172,8 +184,9 @@ type ThreeTextureRef = Pick<ThreeTextureLike, 'image'>;
 
 /**
  * Resolves once every image in `root`'s textures (materials, `background`, `environment`) has loaded, so
- * `importThreeScene()` can read them: `<img>`s are decoded and `<video>`s have a frame. Images that fail to load are
- * skipped (the importer leaves their textures out).
+ * `importThreeScene()` can read them: `<img>`s are decoded and `<video>`s have a frame. Where there is no canvas (Node),
+ * PNG and JPEG images are loaded from their `src` and decoded here. Images that fail to load are skipped (the importer
+ * leaves their textures out).
  */
 export async function whenThreeImagesReady(root: ThreeObject3DLike): Promise<void> {
 	const waits: Promise<void>[] = [];
@@ -184,7 +197,17 @@ export async function whenThreeImagesReady(root: ThreeObject3DLike): Promise<voi
 		const image = (t as ThreeTextureRef).image;
 		for (const img of Array.isArray(image) ? image : [image]) {
 			if (!img || img.data) continue;
-			if (img.complete === false && img.decode) waits.push(img.decode().catch(() => {}));
+			if (!hasCanvas()) {
+				const src = img.src;
+				if (src)
+					waits.push(
+						(async () => {
+							const bytes = typeof src === 'string' ? new Uint8Array(await (await fetch(src)).arrayBuffer()) : src;
+							const { width, height, data } = await (await import('../renderer/image.ts')).decodeImage(bytes);
+							decodedImages.set(img, { width, height, data: data as Uint8Array });
+						})().catch((e: Error) => warnOnce(`could not decode a Three.js texture image (${e.message}).`)),
+					);
+			} else if (img.complete === false && img.decode) waits.push(img.decode().catch(() => {}));
 			else if ((img.readyState ?? 2) < 2 && img.addEventListener)
 				waits.push(new Promise((done) => {
 					img.addEventListener!('loadeddata', done, { once: true });
@@ -372,6 +395,8 @@ export interface ThreeObject3DLike {
 	readonly material?: ThreeMaterialLike | readonly ThreeMaterialLike[];
 	readonly castShadow?: boolean;
 	readonly receiveShadow?: boolean;
+	/** A `SpotLight`'s cookie. */
+	readonly map?: ThreeTextureLike | null;
 	/** Optional scene-level equirectangular environment texture (Three.js `Scene.environment`). */
 	readonly environment?: ThreeTextureLike | null;
 	readonly environmentIntensity?: number;
@@ -392,6 +417,9 @@ export interface ThreeObject3DLike {
 	readonly decay?: number;
 	readonly angle?: number;
 	readonly penumbra?: number;
+	/** `RectAreaLight`'s size. */
+	readonly width?: number;
+	readonly height?: number;
 	/** Directional / spot light target. Its `position` is read as a world position (true unless the target was re-parented). */
 	readonly target?: { readonly position: { readonly x: number; readonly y: number; readonly z: number } };
 	/** Light probe spherical harmonics (Three.js `LightProbe.sh`): 9 coefficients. */
@@ -481,7 +509,9 @@ const rgb = (c: ThreeColorLike | undefined): Vec3 => (c ? [c.r, c.g, c.b] : [1, 
  * anything that is not a supported light. Three.js multiplies ambient and hemisphere light by
  * the Lambert `1 / π` term and ather3d does not, so their intensities are divided by π to look
  * the same. Hemisphere lights always blend along world +Y here. Point-light shadows are dropped.
- * Light probes keep their coefficients as they are.
+ * Light probes keep their coefficients as they are. A `RectAreaLight` installs `useRectAreaLights()`, whose table
+ * loads on demand: await that promise before the first frame to see the light in it. A `SpotLight`'s `map` needs
+ * the scene's textures, so only `importThreeScene()` brings it (and installs `useLightCookies()`).
  */
 export function importThreeLight(src: ThreeObject3DLike): LightAttachment | null {
 	const intensity = src.intensity ?? 1;
@@ -507,6 +537,9 @@ export function importThreeLight(src: ThreeObject3DLike): LightAttachment | null
 			return { kind: 'ambient-light', color: rgb(src.color), intensity: intensity / Math.PI };
 		case 'HemisphereLight':
 			return { kind: 'hemisphere-light', skyColor: rgb(src.color), groundColor: rgb(src.groundColor), intensity: intensity / Math.PI };
+		case 'RectAreaLight':
+			void useRectAreaLights();
+			return { kind: 'rect-area-light', color: rgb(src.color), intensity, width: src.width ?? 10, height: src.height ?? 10 };
 		case 'LightProbe': {
 			const c = src.sh?.coefficients ?? [];
 			const sh = new Float32Array(27);
@@ -874,6 +907,7 @@ export function importThreeMaterial(
 	const clearcoatNormalTexture = mapSlot(src?.clearcoatNormalMap, 'clearcoatNormal', false);
 	const sheenColorTexture = mapSlot(src?.sheenColorMap, 'sheenColor', true);
 	const sheenRoughnessTexture = mapSlot(src?.sheenRoughnessMap, 'sheenRoughness', false);
+	if (shading === 'physical' && src?.transmission) void loadRefraction();
 	const transmissionTexture = mapSlot(src?.transmissionMap, 'transmission', false);
 	const iridescenceTexture = mapSlot(src?.iridescenceMap, 'iridescence', false);
 	const iridescenceThicknessTexture = mapSlot(src?.iridescenceThicknessMap, 'iridescenceThickness', false);
@@ -922,7 +956,7 @@ export function importThreeMaterial(
 		...(src?.rotation ? { rotation: src.rotation } : {}),
 		...(src?.emissive
 			? { emissiveFactor: [src.emissive.r * emScale, src.emissive.g * emScale, src.emissive.b * emScale] as [number, number, number] }
-			: {}),
+			: emissiveTexture ? { emissiveFactor: [0, 0, 0] as [number, number, number] } : {}),
 		...(src?.specular ? { specularColor: [src.specular.r, src.specular.g, src.specular.b] as [number, number, number] } : {}),
 		...(src?.specularIntensity !== undefined ? { specularFactor: src.specularIntensity } : {}),
 		...(src?.shininess !== undefined ? { shininess: src.shininess } : {}),
@@ -1128,6 +1162,7 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 	const matCache = new WeakMap<ThreeMaterialLike, ReturnType<typeof target.registry.create<MaterialData>>>();
 	const texSrgbCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
 	const texLinearCache = new WeakMap<ThreeTextureLike, ResourceHandle<TextureData>>();
+	const cookieTextures = new WeakMap<ThreeTextureLike, ThreeTextureLike>();
 	const builderHandles: Array<{ release(): void }> = [];
 	const nodes = new Map<ThreeObject3DLike, SceneNode>();
 	const materials = new Map<ThreeMaterialLike, ResourceHandle<MaterialData>>();
@@ -1140,8 +1175,13 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 		const cache = srgb ? texSrgbCache : texLinearCache;
 		let handle = cache.get(tex);
 		if (!handle) {
-			const data = importThreeTexture(tex, srgb);
+			const video = options.renderer && (tex.image as ThreeImageLike | undefined)?.videoWidth !== undefined ? (tex.image as unknown as HTMLVideoElement) : undefined;
+			// A video plays into its texture, its rows as they are (flipY turns the UVs over); until then, black (more
+			// bytes than pixels, so the texture packer leaves it alone).
+			const data = importThreeTexture(video ? (Object.create(tex, { flipY: { value: false }, image: { value: { width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 255, 0, 0, 0, 0) } } }) as ThreeTextureLike) : tex, srgb);
 			if (!data) return undefined;
+			if (video)
+				playVideo(options.renderer!, data, video).catch((e: unknown) => warnOnce(`could not play a Three.js VideoTexture, so it stays black (${e})`));
 			handle = options.renderer
 				? uploadTexture(target, options.renderer, 'three:tex', data)
 				: target.registry.create('three:tex', data, data.data.byteLength, () => {});
@@ -1194,7 +1234,16 @@ export function importThreeScene(root: ThreeObject3DLike, target: SceneGraph, op
 			scale: [obj.scale.x, obj.scale.y, obj.scale.z],
 		});
 
-		const light = importThreeLight(obj);
+		let light = importThreeLight(obj);
+		// A spot light's cookie needs the scene's textures, so it is added here. Three.js projects it with v up, and
+		// ather3d with v down (row 0 at the top), so it is read with flipY the other way.
+		const map = light?.kind === 'spot-light' && obj.map;
+		if (map) {
+			let flipped = cookieTextures.get(map);
+			if (!flipped) cookieTextures.set(map, (flipped = Object.create(map, { flipY: { value: !map.flipY } }) as ThreeTextureLike));
+			const cookie = resolveTexture(flipped, true);
+			if (cookie) useLightCookies(), (light = { ...light, map: cookie } as LightAttachment);
+		}
 		if (light) node.attach(light);
 		else if (obj.type === 'PerspectiveCamera' || obj.type === 'OrthographicCamera') node.attach(importThreeCamera(obj));
 		else if (obj.geometry) {

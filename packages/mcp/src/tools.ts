@@ -58,7 +58,7 @@ const nonNeg = { type: 'number', minimum: 0 };
 const lightShadow = {
 	type: 'object',
 	description: 'shadow-map settings',
-	properties: { bias: nonNeg, normalBias: nonNeg, intensity: { type: 'number', minimum: 0, maximum: 1 }, extent: nonNeg, near: nonNeg, far: nonNeg },
+	properties: { bias: nonNeg, normalBias: nonNeg, intensity: { type: 'number', minimum: 0, maximum: 1 }, extent: nonNeg, near: nonNeg, far: nonNeg, mapSize: { type: 'integer', minimum: 16, maximum: 8192, description: "this light's shadow map size in texels (default: the renderer's shadowMapSize, halved when several lights cast shadows); used only if the app calls useShadowMapSizes()" } },
 	additionalProperties: false,
 };
 const light = (kind: string, extra: Record<string, unknown>): Record<string, unknown> => ({
@@ -95,6 +95,16 @@ export const attachmentSchema: JsonSchema = {
 			decay: nonNeg,
 			shadow: lightShadow,
 		}),
+		{
+			...light('rect-area-light', {
+				width: { type: 'number', exclusiveMinimum: 0, description: 'along the node\'s X axis (default 10)' },
+				height: { type: 'number', exclusiveMinimum: 0, description: 'along the node\'s Y axis (default 10)' },
+				target: vec3,
+				castShadow: { type: 'boolean', description: 'soft shadows, sharp where objects touch what they stand on (over everything in front of it; takes 2 of the renderer shadow-map tiles, 8 by default)' },
+				shadow: lightShadow,
+			}),
+			description: 'a glowing rectangle (window, softbox, screen) shining from its -Z side, or toward target; intensity is its luminance',
+		},
 		light('ambient-light', {}),
 		{ type: 'object', properties: { kind: { const: 'hemisphere-light' }, skyColor: vec3, groundColor: vec3, intensity: nonNeg }, required: ['kind'], additionalProperties: false },
 		{

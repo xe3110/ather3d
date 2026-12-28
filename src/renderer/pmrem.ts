@@ -68,7 +68,7 @@ export function prefilterEnvironment(
 			const vb = b.createBuffer({ label: 'ather3d:fullscreenTri', byteLength: 96, usage: 'vertex', initialData: new Float32Array([-1, -1, 0, 0, 0, 0, 0, 0, 3, -1, 0, 0, 0, 0, 0, 0, -1, 3, 0, 0, 0, 0, 0, 0]) });
 			const ib = b.createBuffer({ label: 'ather3d:fullscreenTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
 			const fu = new Float32Array(FRAME_LAYOUT.size);
-			for (let j = 0; j < 9; j++) fu.set(sh.subarray(j * 3, j * 3 + 3), FRAME_LAYOUT.lights + j * 4);
+			for (let j = 0; j < 9; j++) fu.set(sh.subarray(j * 3, j * 3 + 3), FRAME_LAYOUT.probe + j * 4);
 			const identity = createMat4();
 			for (let level = 0; level < levels; level++) {
 				for (let face = 0; face < 6; face++) {

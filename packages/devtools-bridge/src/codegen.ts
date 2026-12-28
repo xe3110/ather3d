@@ -159,6 +159,10 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 				props.push(`attachment: { ${head} }`);
 			}
 		} else if (a && a.kind !== 'camera') {
+			if (a.kind === 'rect-area-light') {
+				imports.add('useRectAreaLights');
+				if (a.castShadow) imports.add('useRectAreaLightShadows');
+			}
 			props.push(`attachment: { ${lightFields(a)} }`);
 		} else if (a?.kind === 'camera') {
 			props.push(`attachment: { kind: 'camera', fovRad: ${fmt(a.fovRad)}, near: ${fmt(a.near)}, far: ${fmt(a.far)}, reverseZ: ${a.reverseZ}${a.ortho ? `, ortho: { ${Object.entries(a.ortho).map(([k, v]) => `${k}: ${fmt(v as number)}`).join(', ')} }` : ''} }`);
@@ -172,6 +176,9 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 		`import { ${[...imports].sort((x, y) => x.replace('type ', '').localeCompare(y.replace('type ', ''))).join(', ')} } from 'ather3d';`,
 	];
 	if (appProvided.length) header.push(`// App-provided resources (not re-created here): ${appProvided.join(', ')}`);
+	// Rect area lights draw once their code has loaded: await this to see them in the first frame.
+	if (imports.has('useRectAreaLightShadows')) lines.unshift('void useRectAreaLightShadows();');
+	if (imports.has('useRectAreaLights')) lines.unshift('void useRectAreaLights();');
 	return [...header, '', ...lines].join('\n').replace(/\n+$/, '') + '\n';
 }
 

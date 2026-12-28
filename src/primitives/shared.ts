@@ -38,7 +38,7 @@ export function regather(geom: GeometryData, order: Uint32Array, indices: Uint16
 		for (let i = 0; i < order.length; i++) out.set(a.subarray(order[i]! * n, order[i]! * n + n), i * n);
 		return out;
 	};
-	const optional = { uvs: pick(geom.uvs), uvs1: pick(geom.uvs1), uvs2: pick(geom.uvs2), uvs3: pick(geom.uvs3), colors: pick(geom.colors), joints: pick(geom.joints), weights: pick(geom.weights), lineDistances };
+	const optional = { uvs: pick(geom.uvs), uvs1: pick(geom.uvs1), uvs2: pick(geom.uvs2), uvs3: pick(geom.uvs3), moreUVs: pick(geom.moreUVs), allUVs: pick(geom.allUVs), colors: pick(geom.colors), joints: pick(geom.joints), weights: pick(geom.weights), lineDistances };
 	return {
 		positions: pick(geom.positions)!,
 		normals: pick(geom.normals)!,

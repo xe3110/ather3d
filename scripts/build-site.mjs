@@ -2,12 +2,13 @@
 //   index.html                  the showcase: examples/browser-demo.html, with its script and logo paths rewritten
 //   primitives/index.html       lines, points and sprites (examples/primitives-demo.ts)
 //   rendering/index.html        fog, clipping, tone mapping, render targets, post-processing, WebXR (examples/rendering-demo.ts)
+//   device-test/index.html      the GPU check in any browser (examples/device-test.html), with its own device-test.js
 //   animation/<id>/index.html   one page per animation route (the ids in examples/animation-demos.ts)
 //   404.html                    any other path: finds the site's base itself, so /animation/<unknown>/ says so
 //   browser-demo.js             minified bundle of examples/demo-site.ts
 //   logo.svg                    assets/logo.svg
 //   .nojekyll                   serve files as-is (no Jekyll processing)
-// Every page loads the same script, which reads the route from the path.
+// Every page but device-test/ loads the same script, which reads the route from the path.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -21,7 +22,7 @@ mkdirSync(out, { recursive: true });
 
 execFileSync(
 	path.join(root, 'node_modules/.bin/esbuild'),
-	['examples/demo-site.ts', '--bundle', '--minify', '--format=esm', '--target=es2022', `--outfile=${path.join(out, 'browser-demo.js')}`, '--log-level=warning'],
+	['browser-demo=examples/demo-site.ts', 'device-test/device-test=examples/device-test.ts', '--bundle', '--minify', '--format=esm', '--target=es2022', `--outdir=${out}`, '--log-level=warning'],
 	{ cwd: root, stdio: 'inherit' },
 );
 
@@ -54,6 +55,14 @@ for (const { id, title } of routes) {
 	mkdirSync(path.join(out, 'animation', id), { recursive: true });
 	writeFileSync(path.join(out, 'animation', id, 'index.html'), page('../../').replace(/<title>[^<]*<\/title>/, `<title>ather3d — ${title}</title>`));
 }
+const deviceTest = readFileSync(path.join(root, 'examples/device-test.html'), 'utf8');
+writeFileSync(
+	path.join(out, 'device-test', 'index.html'),
+	[['"../dist/device-test.js"', '"./device-test.js"'], ['href="../assets/logo.svg"', 'href="../logo.svg"'], ['src="../assets/logo.svg"', 'src="../logo.svg"'], ['href="./browser-demo.html"', 'href="../"']].reduce((s, [a, b]) => {
+		if (!s.includes(a)) throw new Error(`build-site: expected ${a} in examples/device-test.html; did it change?`);
+		return s.replace(a, b);
+	}, deviceTest),
+);
 // GitHub Pages answers any other path with 404.html, at that path, so its relative links would break: it finds
 // the base (everything before /animation/, /primitives/ or /rendering/, or the site's first folder) and loads the script and logo from there.
 const notFound = page('./')
@@ -66,4 +75,4 @@ copyFileSync(path.join(root, 'assets/logo.svg'), path.join(out, 'logo.svg'));
 writeFileSync(path.join(out, '.nojekyll'), '');
 
 const size = (f) => `${(readFileSync(path.join(out, f)).length / 1024).toFixed(1)} KB`;
-console.log(`built dist/site: index.html (${size('index.html')}), primitives/, rendering/, ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}), logo.svg (${size('logo.svg')})`);
+console.log(`built dist/site: index.html (${size('index.html')}), primitives/, rendering/, device-test/ (${size('device-test/device-test.js')}), ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}), logo.svg (${size('logo.svg')})`);

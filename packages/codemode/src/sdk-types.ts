@@ -9,18 +9,21 @@ export type RGBA = [number, number, number, number];
 export type NodeKind = 'group' | 'mesh' | 'instanced-mesh' | 'light' | 'camera';
 
 export interface MeshInfo { geometry: string; material: string; castShadow: boolean; receiveShadow: boolean; instanceCount: number | null; triangles: number }
-export type LightKind = 'directional' | 'point' | 'spot' | 'ambient' | 'hemisphere' | 'probe' | 'reflection';
+export type LightKind = 'directional' | 'point' | 'spot' | 'rect' | 'ambient' | 'hemisphere' | 'probe' | 'reflection';
 /**
- * `color` is the sky color for hemisphere lights, and a light probe's average color. Only directional and spot lights cast
- * shadows (one per scene). A probe lights from all around, like ambient light that varies with direction.
+ * `color` is the sky color for hemisphere lights, and a light probe's average color. Directional, spot and rect lights
+ * cast shadows. A probe lights from all around, like ambient light that varies with direction.
  */
 export interface LightInfo {
 	kind: LightKind;
 	color: Vec3;
 	intensity: number;
 	castShadow: boolean;
-	/** directional / spot: world point the light aims at (default origin). */
+	/** directional / spot: world point the light aims at (default origin); rect: the point it faces (default: its node's -Z). */
 	target?: Vec3;
+	/** rect: the glowing rectangle's size, along the node's X and Y axes (default 10 × 10). */
+	width?: number;
+	height?: number;
 	/** point / spot: fade-out distance (0 = none) and falloff exponent (default 2). */
 	range?: number;
 	decay?: number;

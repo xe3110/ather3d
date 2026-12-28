@@ -31,11 +31,20 @@ function measure(extra) {
 		upFront.add(k);
 		for (const i of outs[k].imports) if (i.kind === 'import-statement') visit(i.path);
 	};
-	visit(Object.keys(outs).find((k) => outs[k].entryPoint));
+	visit(Object.keys(outs).find((k) => outs[k].entryPoint === 'app.ts'));
+	// What the app can load on demand: chunks its code imports with import(), and theirs. (esbuild also writes chunks
+	// for import() calls that tree-shaking removed; nothing loads those.)
+	const reachable = new Set();
+	const reach = (k) => {
+		if (reachable.has(k)) return;
+		reachable.add(k);
+		for (const i of outs[k].imports) reach(i.path);
+	};
+	for (const k of upFront) reach(k);
 	const gz = (k) => gzipSync(files.get(k), { level: 9 }).length;
 	return {
 		up: [...upFront].reduce((n, k) => n + gz(k), 0),
-		lazy: Object.keys(outs).filter((k) => !upFront.has(k) && k.endsWith('.js')).map((k) => `${path.basename(k).replace(/-[A-Z0-9]+\.js$/, '')} ${KB(gz(k))} KB`),
+		lazy: [...reachable].filter((k) => !upFront.has(k) && k.endsWith('.js')).map((k) => `${path.basename(k).replace(/-[A-Z0-9]+\.js$/, '')} ${KB(gz(k))} KB`),
 	};
 }
 
@@ -49,6 +58,11 @@ const features = [
 	['Physical shading', from('physicalMaterial', 'core')],
 	['Custom shader graphs', from('customMaterial', 'core')],
 	['VSM shadows', from('useVSMShadows', 'renderer')],
+	['Per-light shadow map sizes (useShadowMapSizes())', from('useShadowMapSizes', 'renderer')],
+	['Cascaded shadows (useCascadedShadows())', from('useCascadedShadows', 'renderer')],
+	['Refraction (useRefraction())', from('useRefraction', 'renderer')],
+	['Live textures (createLiveTexture())', from('createLiveTexture', 'renderer')],
+	['Animated AVIF (createAnimatedAVIF())', from('createAnimatedAVIF', 'renderer')],
 	['Background textures', from('useBackgroundTextures', 'renderer')],
 	['prefilterEnvironment()', from('prefilterEnvironment', 'renderer')],
 	['decodeRGBE()', from('decodeRGBE', 'renderer')],
@@ -61,10 +75,32 @@ const features = [
 	['Reflection-probe baking, next to prefilterEnvironment()', from('prefilterEnvironment, bakeReflectionProbes, updateReflectionProbes', 'renderer'), 'prefilterEnvironment()'],
 	['Fog (useFog())', from('useFog', 'shading')],
 	['Clipping planes (useClippingPlanes())', from('useClippingPlanes', 'shading')],
+	['Rect area lights (useRectAreaLights())', from('useRectAreaLights', 'shading')],
+	['Rect area light shadows (useRectAreaLightShadows()), next to rect area lights', from('useRectAreaLights, useRectAreaLightShadows', 'shading'), 'Rect area lights (useRectAreaLights())'],
+	['Shadow culling (useShadowCulling())', from('useShadowCulling', 'shading')],
+	['Light cutoff (useLightCutoff())', from('useLightCutoff', 'shading')],
+	['Light cookies (useLightCookies())', from('useLightCookies', 'shading')],
+	['Cube textures in built-in materials (useCubeMaps())', from('useCubeMaps', 'shading')],
+	['Clustered lighting (useClusteredLighting())', from('useClusteredLighting', 'shading')],
+	['Deferred lighting (useDeferredLighting())', from('useDeferredLighting', 'renderer')],
 	['Tone mapping (useToneMapping())', from('useToneMapping', 'shading')],
 	['All three effects', from('useFog, useClippingPlanes, useToneMapping', 'shading')],
 	['Render targets', from('createRenderTarget, renderToTarget', 'renderer')],
-	['Post-processing, all passes', from('PostProcessor, bloomPass, fxaaPass, vignettePass, colorGradePass, toneMapPass, shaderPass', 'postprocessing')],
+	['Post-processing, PostProcessor alone', from('PostProcessor', 'postprocessing')],
+	['Post-processing: toneMapPass()', from('PostProcessor, toneMapPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: bloomPass()', from('PostProcessor, bloomPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: fxaaPass()', from('PostProcessor, fxaaPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: smaaPass()', from('PostProcessor, smaaPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: taaPass()', from('PostProcessor, taaPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: ssaoPass()', from('PostProcessor, ssaoPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: depthOfFieldPass()', from('PostProcessor, depthOfFieldPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: motionBlurPass()', from('PostProcessor, motionBlurPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: ssrPass()', from('PostProcessor, ssrPass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: outlinePass()', from('PostProcessor, outlinePass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: vignettePass()', from('PostProcessor, vignettePass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing: colorGradePass()', from('PostProcessor, colorGradePass', 'postprocessing'), 'Post-processing, PostProcessor alone'],
+	['Post-processing, all passes', from('PostProcessor, bloomPass, fxaaPass, smaaPass, taaPass, ssaoPass, depthOfFieldPass, motionBlurPass, ssrPass, outlinePass, vignettePass, colorGradePass, toneMapPass, shaderPass', 'postprocessing')],
+	['Post-processing, the passes of 0.9.0', from('PostProcessor, bloomPass, fxaaPass, vignettePass, colorGradePass, toneMapPass, shaderPass', 'postprocessing')],
 	['Post-processing, FXAA only', from('PostProcessor, fxaaPass', 'postprocessing')],
 	['WebXR', from('WebXRManager', 'xr')],
 	['Raycasting', from('MeshBVH, Raycaster', 'spatial')],
@@ -81,6 +117,8 @@ const features = [
 	['booleanProperty, textProperty, textTrack, bezierInterpolant, next to animation', from('AnimationMixer, useMeshDeformation, booleanProperty, textProperty, textTrack, bezierInterpolant', 'animation'), 'Animation and mesh deformation'],
 	['createSkeletonHelper(), next to animation', from('AnimationMixer, useMeshDeformation, createSkeletonHelper', 'animation'), 'Animation and mesh deformation'],
 	['glTF loading', from('loadGLB, loadGLTF', 'gltf')],
+	['createKTX2Video(), next to glTF loading', from('loadGLB, loadGLTF, createKTX2Video', 'gltf'), 'glTF loading'],
+	['createDracoDecoder, createBasisTranscoder, next to glTF loading', from('loadGLB, loadGLTF, createDracoDecoder, createBasisTranscoder', 'gltf'), 'glTF loading'],
 	['Three.js scene import', from('importThreeScene', 'interop-three')],
 	['Three.js scene import + animation', `${from('importThreeScene', 'interop-three')}\n${from('AnimationMixer', 'animation')}`],
 	['importThreeAnimations(), next to scene import and animation', `${from('importThreeScene, importThreeAnimations', 'interop-three')}\n${from('AnimationMixer', 'animation')}`, 'Three.js scene import + animation'],

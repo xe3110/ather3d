@@ -6,6 +6,10 @@ export interface KTX2Info {
 	readonly width: number;
 	readonly height: number;
 	readonly levels: number;
+	/** Pictures in the file, if more than one: a video's frames. */
+	readonly layers?: number;
+	/** A video's frames per second, if the file says. */
+	readonly frameRate?: number;
 	/** `'etc1s'` and `'uastc'` are the two Basis Universal codecs; anything else is `'other'`. */
 	readonly codec: 'etc1s' | 'uastc' | 'other';
 	/** The texels are sRGB-encoded (the file's transfer function). */
@@ -30,7 +34,7 @@ export function readKTX2(bytes: Uint8Array): KTX2Info {
 	const vkFormat = u32(12);
 	const width = u32(20);
 	const height = u32(24);
-	if (u32(28) > 1 || u32(32) > 1 || u32(36) > 1) throw new Error('ather3d/gltf: KTX2 3D textures, arrays and cube maps are not supported');
+	if (u32(28) > 1 || u32(36) > 1) throw new Error('ather3d/gltf: KTX2 3D textures and cube maps are not supported');
 	const levels = Math.max(1, u32(40));
 	const supercompression = u32(44);
 	const dfd = u32(48);
@@ -51,5 +55,9 @@ export function readKTX2(bytes: Uint8Array): KTX2Info {
 			hasAlpha = channel === 3 || channel === 5; // RGBA, RRRG
 		}
 	}
-	return { width, height, levels, codec, srgb, hasAlpha, vkFormat, supercompression };
+	// A video says how long a frame lasts: `KTXanimData` holds its ticks, then the ticks in a second.
+	let frameRate = 0;
+	for (let p = u32(56), end = p + u32(60); p + 24 <= end && end <= bytes.length; p = (p + 7 + u32(p)) & ~3)
+		if (String.fromCharCode(...bytes.subarray(p + 4, p + 16)) === 'KTXanimData\0') frameRate = u32(p + 20) / u32(p + 16);
+	return { width, height, levels, ...(u32(32) > 1 ? { layers: u32(32) } : {}), ...(frameRate > 0 && frameRate < Infinity ? { frameRate } : {}), codec, srgb, hasAlpha, vkFormat, supercompression };
 }

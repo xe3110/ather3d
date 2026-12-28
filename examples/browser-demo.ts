@@ -22,6 +22,7 @@ import {
 	uploadGeometry,
 	uploadTexture,
 	useBackgroundTextures,
+	useRefraction,
 } from '../src/renderer/index.ts';
 import {
 	add,
@@ -140,6 +141,8 @@ export async function mountBrowserDemo(
 
 	// Opt-in: background textures. Apps that skip it don't bundle them.
 	useBackgroundTextures();
+	// The glass sphere shows the scene behind it, bent, as soon as this has loaded.
+	void useRefraction();
 	// Bump, environment and the other extra maps load on demand with no call; awaiting the load first only
 	// makes the very first frame show them.
 	await useExtraMaps();

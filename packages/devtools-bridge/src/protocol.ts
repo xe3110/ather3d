@@ -41,6 +41,8 @@ export interface LightShadowT {
 	readonly extent?: number;
 	readonly near?: number;
 	readonly far?: number;
+	/** The shadow map's size in texels, each side (default: the renderer's). */
+	readonly mapSize?: number;
 }
 
 /** A light as the bridge reports it. Fields match the ather3d light attachments. */
@@ -59,6 +61,12 @@ export type LightSnapshot =
 			readonly decay?: number;
 			readonly shadow?: LightShadowT;
 	  }
+	/**
+	 * A glowing `width` × `height` rectangle on the node's X and Y axes, shining from its -Z side (or toward `target`),
+	 * with soft shadows when `castShadow` is set. The app needs `useRectAreaLights()`, and for the shadows
+	 * `useRectAreaLightShadows()` (ather3d/shading); the bridge calls them when it creates one.
+	 */
+	| { readonly kind: 'rect-area-light'; readonly color: Vec3T; readonly intensity: number; readonly width: number; readonly height: number; readonly target?: Vec3T; readonly castShadow?: boolean; readonly shadow?: LightShadowT }
 	| { readonly kind: 'ambient-light'; readonly color: Vec3T; readonly intensity: number }
 	| { readonly kind: 'hemisphere-light'; readonly skyColor: Vec3T; readonly groundColor: Vec3T; readonly intensity: number }
 	/**

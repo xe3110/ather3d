@@ -1,6 +1,7 @@
 // Fog, clipping planes and tone-mapping curves: what useFog(), useClippingPlanes() and useToneMapping() install. Each is
 // a RenderEffect: its shader code, and its part in each frame (the frame block's `fx` values) and draw (pipeline key,
 // graph fields, material values). Apps that call none of them carry none of it.
+import { toWGSL } from './dual.ts';
 import type { ClipPlane, MaterialData, ToneMapping } from '../core/index.ts';
 import { effects, FRAME_LAYOUT, MAX_CLIP_PLANES, type RenderEffect } from './index.ts';
 
@@ -11,12 +12,12 @@ const install = (e: RenderEffect): void => void (effects.includes(e) || effects.
 let fogOn = false;
 const fogEffect: RenderEffect = {
 	// Before the output line: `hdr` mixed toward the fog color by distance from the camera (`smoothstep` from near to
-	// far, as Three.js's Fog, or exp2), so it doesn't shift as the camera turns (Three.js measures view depth).
+	// far, as Three.js's Fog, or exp2; from an orthographic camera, whose `cameraPos` is far behind it, by depth), so it doesn't shift as the camera turns (Three.js measures view depth).
 	fog(body, wgsl) {
 		const line = wgsl
-			? `  let fogD = length(frame.cameraPos - in.worldPos);
+			? `  let fogD = length(frame.cameraPos - in.worldPos) - frame.lightTable.w;
   hdr = mix(hdr, frame.fx[0].rgb, select(1.0 - exp(-frame.fx[1].z * frame.fx[1].z * fogD * fogD), smoothstep(frame.fx[1].x, frame.fx[1].y, fogD), frame.fx[0].w < 1.5));`
-			: `  float fogD = length(u_cameraPos - v_worldPos);
+			: `  float fogD = length(u_cameraPos - v_worldPos) - u_lightTable.w;
   hdr = mix(hdr, u_fx[0].rgb, u_fx[0].w < 1.5 ? smoothstep(u_fx[1].x, u_fx[1].y, fogD) : 1.0 - exp(-u_fx[1].z * u_fx[1].z * fogD * fogD));`;
 		const out = wgsl ? /\n\s*return vec4f\((srgbOut\(acesToneMap\()?hdr/ : /\n\s*fragColor = vec4\((srgbOut\(acesToneMap\()?hdr/;
 		return (wgsl ? body.replace(/\blet hdr =/, 'var hdr =') : body).replace(out, `\n${line}$&`);
@@ -157,48 +158,44 @@ export function useClippingPlanes(): void {
  * Rec. 2020 AgX.
  */
 export function toneMapFunction(mode: ToneMapping, wgsl: boolean, applyExposure = true): string {
-	const exp = applyExposure ? (wgsl ? 'frame.fx[1].w' : 'u_fx[1].w') : '1.0';
-	const x = applyExposure ? `let c = max(x * ${exp}, vec3f(0.0));` : 'let c = max(x, vec3f(0.0));';
-	const xg = applyExposure ? `vec3 c = max(x * ${exp}, vec3(0.0));` : 'vec3 c = max(x, vec3(0.0));';
-	if (wgsl) {
-		switch (mode) {
-			case 'none':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  return clamp(x, vec3f(0.0), vec3f(1.0));\n}`;
-			case 'linear':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  return clamp(x * ${exp}, vec3f(0.0), vec3f(1.0));\n}`;
-			case 'reinhard':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  return clamp(c / (vec3f(1.0) + c), vec3f(0.0), vec3f(1.0));\n}`;
-			case 'cineon':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  let t = max(vec3f(0.0), c - vec3f(0.004));\n  return clamp(pow((t * (6.2 * t + 0.5)) / (t * (6.2 * t + 1.7) + 0.06), vec3f(2.2)), vec3f(0.0), vec3f(1.0));\n}`;
-			case 'neutral':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  let m = min(c.r, min(c.g, c.b));\n  let o = select(0.04, m - 6.25 * m * m, m < 0.08);\n  var v = c - vec3f(o);\n  let p = max(v.r, max(v.g, v.b));\n  if (p < 0.76) { return clamp(v, vec3f(0.0), vec3f(1.0)); }\n  let d = 0.24;\n  let np = 1.0 - d * d / (p + d - 0.76);\n  v = v * (np / p);\n  let g = 1.0 / (0.15 * (p - np) + 1.0);\n  return clamp(mix(vec3f(np), v, g), vec3f(0.0), vec3f(1.0));\n}`;
-			case 'agx':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  var v = max(mat3x3f(vec3f(0.8566272, 0.1373190, 0.1118982), vec3f(0.09512124, 0.7612420, 0.07679942), vec3f(0.04825161, 0.1014390, 0.8113024)) * (mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956)) * c), vec3f(1e-10));\n  v = clamp((log2(v) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));\n  let v2 = v * v;\n  let v4 = v2 * v2;\n  v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;\n  return clamp(mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187)) * pow(max(mat3x3f(vec3f(1.127101, -0.1413298, -0.1413298), vec3f(-0.1106066, 1.157824, -0.1106066), vec3f(-0.01649394, -0.01649394, 1.251936)) * v, vec3f(0.0)), vec3f(2.2)), vec3f(0.0), vec3f(1.0));\n}`;
-			case 'aces-filmic':
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  let i = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777)) * (c / 0.6);\n  let a = i * (i + 0.0245786) - 0.000090537;\n  let b = i * (0.983729 * i + 0.4329510) + 0.238081;\n  return clamp(mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602)) * (a / b), vec3f(0.0), vec3f(1.0));\n}`;
-			default:
-				return `fn acesToneMap(x: vec3f) -> vec3f {\n  ${x}\n  return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));\n}`;
-		}
-	}
-	switch (mode) {
-		case 'none':
-			return `vec3 acesToneMap(vec3 x) {\n  return clamp(x, 0.0, 1.0);\n}`;
-		case 'linear':
-			return `vec3 acesToneMap(vec3 x) {\n  return clamp(x * ${exp}, 0.0, 1.0);\n}`;
-		case 'reinhard':
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  return clamp(c / (vec3(1.0) + c), 0.0, 1.0);\n}`;
-		case 'cineon':
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  vec3 t = max(vec3(0.0), c - vec3(0.004));\n  return clamp(pow((t * (6.2 * t + 0.5)) / (t * (6.2 * t + 1.7) + 0.06), vec3(2.2)), 0.0, 1.0);\n}`;
-		case 'neutral':
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  float m = min(c.r, min(c.g, c.b));\n  float o = m < 0.08 ? m - 6.25 * m * m : 0.04;\n  vec3 v = c - vec3(o);\n  float p = max(v.r, max(v.g, v.b));\n  if (p < 0.76) return clamp(v, 0.0, 1.0);\n  float d = 0.24;\n  float np = 1.0 - d * d / (p + d - 0.76);\n  v *= np / p;\n  float g = 1.0 / (0.15 * (p - np) + 1.0);\n  return clamp(mix(vec3(np), v, g), 0.0, 1.0);\n}`;
-		case 'agx':
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  vec3 v = max(mat3(vec3(0.8566272, 0.1373190, 0.1118982), vec3(0.09512124, 0.7612420, 0.07679942), vec3(0.04825161, 0.1014390, 0.8113024)) * (mat3(vec3(0.6274, 0.0691, 0.0164), vec3(0.3293, 0.9195, 0.0880), vec3(0.0433, 0.0113, 0.8956)) * c), vec3(1e-10));\n  v = clamp((log2(v) + 12.47393) / 16.5, vec3(0.0), vec3(1.0));\n  vec3 v2 = v * v;\n  vec3 v4 = v2 * v2;\n  v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;\n  return clamp(mat3(vec3(1.6605, -0.1246, -0.0182), vec3(-0.5876, 1.1329, -0.1006), vec3(-0.0728, -0.0083, 1.1187)) * pow(max(mat3(vec3(1.127101, -0.1413298, -0.1413298), vec3(-0.1106066, 1.157824, -0.1106066), vec3(-0.01649394, -0.01649394, 1.251936)) * v, vec3(0.0)), vec3(2.2)), vec3(0.0), vec3(1.0));\n}`;
-		case 'aces-filmic':
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  vec3 i = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777)) * (c / 0.6);\n  vec3 a = i * (i + 0.0245786) - 0.000090537;\n  vec3 b = i * (0.983729 * i + 0.4329510) + 0.238081;\n  return clamp(mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602)) * (a / b), vec3(0.0), vec3(1.0));\n}`;
-		default:
-			return `vec3 acesToneMap(vec3 x) {\n  ${xg}\n  return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);\n}`;
-	}
+	const code = `vec3 acesToneMap(vec3 x) {
+  vec3 c = max(x${applyExposure && mode !== 'none' ? ` * ${wgsl ? 'frame.' : 'u_'}fx[1].w` : ''}, vec3(0.0));
+  ${(CURVES[mode] ?? CURVES.aces).trim()}
+  return clamp(c, vec3(0.0), vec3(1.0));
+}`;
+	return wgsl ? toWGSL(code) : code;
 }
+
+/** What each does to `c`. */
+const CURVES: Readonly<Record<ToneMapping, string>> = {
+	none: '',
+	linear: '',
+	reinhard: 'c = c / (c + 1.0);',
+	cineon: `
+  c = max(c - 0.004, vec3(0.0));
+  c = pow((c * (6.2 * c + 0.5)) / (c * (6.2 * c + 1.7) + 0.06), vec3(2.2));`,
+	neutral: `
+  float m = min(c.r, min(c.g, c.b));
+  float o = 0.04;
+  if (m < 0.08) { o = m - 6.25 * m * m; }
+  c = c - o;
+  float p = max(c.r, max(c.g, c.b));
+  if (p >= 0.76) {
+    float n = 1.0 - 0.0576 / (p - 0.52);
+    c = mix(vec3(n), c * (n / p), 1.0 / (0.15 * (p - n) + 1.0));
+  }`,
+	agx: `
+  vec3 v = max(mat3(vec3(0.8566272, 0.1373190, 0.1118982), vec3(0.09512124, 0.7612420, 0.07679942), vec3(0.04825161, 0.1014390, 0.8113024)) * (mat3(vec3(0.6274, 0.0691, 0.0164), vec3(0.3293, 0.9195, 0.0880), vec3(0.0433, 0.0113, 0.8956)) * c), vec3(1e-10));
+  v = clamp((log2(v) + 12.47393) / 16.5, vec3(0.0), vec3(1.0));
+  vec3 w = v * v;
+  vec3 z = w * w;
+  v = 15.5 * z * w - 40.14 * z * v + 31.96 * z - 6.868 * w * v + 0.4298 * w + 0.1191 * v - 0.00232;
+  c = mat3(vec3(1.6605, -0.1246, -0.0182), vec3(-0.5876, 1.1329, -0.1006), vec3(-0.0728, -0.0083, 1.1187)) * pow(max(mat3(vec3(1.127101, -0.1413298, -0.1413298), vec3(-0.1106066, 1.157824, -0.1106066), vec3(-0.01649394, -0.01649394, 1.251936)) * v, vec3(0.0)), vec3(2.2));`,
+	'aces-filmic': `
+  vec3 i = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777)) * (c / 0.6);
+  c = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602)) * ((i * (i + 0.0245786) - 0.000090537) / (i * (0.983729 * i + 0.4329510) + 0.238081));`,
+	aces: 'c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);',
+};
 
 let toneMode: ToneMapping = 'aces';
 const toneEffect: RenderEffect = {

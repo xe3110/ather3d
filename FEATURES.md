@@ -28,13 +28,13 @@ The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, 
 - **Fast scene updates.** Changes mark only the path from the edited node up to the root. Updating the scene costs time proportional to what changed, not to the size of the scene.
 - **64-bit layer masks.** Layers are `bigint` values, so they don't wrap around at bit 32.
 - **Fast raycasting built in.** A flat-array SAH BVH gives sub-millisecond raycasts against 100k-triangle meshes, and it is instance-aware.
-- **One material & shader system, two outputs.** Unlit, Lambert, Blinn-Phong, Toon (quantized steps or a gradient map, plus a Fresnel rim), Matcap, PBR, Physical (clearcoat, sheen, IOR, dielectric specular, iridescence, anisotropy, transmission, Beer-Lambert volume absorption, and chromatic dispersion, with all 12 extension texture maps), and typed custom shader graphs all compile to both WGSL and GLSL 300 es. Custom graphs take per-material values through one `vec4` (`customParams()`). Physical transmission refracts direct lights analytically (with volume attenuation and RGB dispersion) and alpha-blends over the scene rather than copying a background refraction buffer; iridescence is an angle- and thickness-dependent color tint rather than a full thin-film matrix.
-- **Seven kinds of light.** Directional, point, spot, ambient and hemisphere lights, light probes (scene-wide, or local ones blended per pixel by distance) and box-projected reflection probes, with up to 8 directional, point and spot lights per frame. Directional, spot and point lights can all cast shadows, several at once, with `basic`, `pcf`, `pcf-soft` or `vsm` (variance shadow map) filtering.
+- **One material & shader system, two outputs.** Unlit, Lambert, Blinn-Phong, Toon (quantized steps or a gradient map, plus a Fresnel rim), Matcap, PBR, Physical (clearcoat, sheen, IOR, dielectric specular, iridescence, anisotropy, transmission, Beer-Lambert volume absorption, and chromatic dispersion, with all 12 extension texture maps), and typed custom shader graphs all compile to both WGSL and GLSL 300 es. Custom graphs take per-material values through one `vec4` (`customParams()`). Transmissive materials show the scene behind them bent, tinted and blurred ([refraction](#refraction)); iridescence is an angle- and thickness-dependent color tint rather than a full thin-film matrix.
+- **Eight kinds of light.** Directional, point, spot, rect area, ambient and hemisphere lights, light probes (scene-wide, or local ones blended per pixel by distance) and box-projected reflection probes, with no cap on how many directional, point, spot and rect area lights a frame shades or how many of them cast shadows. Directional, spot, point and rect area lights can all cast shadows, several at once, with `basic`, `pcf`, `pcf-soft` or `vsm` (variance shadow map) filtering. Spot, directional and point lights can project a picture (a cookie). With clustered lighting, each pixel shades only the lights that reach it, and with deferred lighting each pixel is lit once, not once for every surface drawn there.
 - **Image-based lighting without a dependency.** Equirectangular or cube environments, prefiltered into GGX reflection mips and spherical-harmonic irradiance on the GPU (with a CPU fallback), light probes made from them, reflection probes captured from the scene itself, and built-in `.hdr` and OpenEXR (`.exr`) decoders.
 - **GPU instancing.** One draw call per pass renders N copies of a mesh.
 - **Skinning, morph targets and animation.** glTF skins, morph targets (positions, normals and vertex colors) and animation clips load and play through an `AnimationMixer` with step, linear and cubic-spline keyframes. Apps that never animate don't bundle any of it.
 - **Explicit backends.** You choose `webgpu`, `webgl2` or `headless`. There are no silent fallbacks. Both GPU backends rebuild their resources automatically after a device or context loss.
-- **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`. They read lights, the common material extensions, quantized and meshopt-compressed meshes, and, with a decoder you supply, Draco meshes and KTX2 / Basis Universal textures.
+- **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`. They read lights, the common material extensions, quantized and meshopt-compressed meshes, and Draco meshes and KTX2 / Basis Universal textures, with built-in decoders that load on demand and can run in Web Workers. It works in Node too, PNG, JPEG, WebP and AVIF textures included.
 
 ## Cameras
 
@@ -84,82 +84,64 @@ const bin = new Uint8Array(await (await fetch(new URL(json.buffers[0].uri, url))
 using box = await loadGLTF(json, [bin], scene, renderer, { baseUri: url });
 ```
 
-The loaded root node is added to `scene`, and disposing the result releases its geometries, materials and textures. Skins, morph targets (with their names, from `mesh.extras.targetNames`), `COLOR_0` vertex colors, `TEXCOORD_0` to `TEXCOORD_3` UVs and animation clips load too (`loaded.skins`, `loaded.animations`); see [Animation](#animation). Base-color, emissive, sheen-color and specular-color textures are sampled as sRGB; metallic-roughness, normal, occlusion and physical scalar/vector maps as linear data. Packed textures shared across slots (such as occlusion-roughness-metallic, clearcoat R+G, sheen RGB+A or specular RGB+A) are uploaded once. Images can be embedded, data URIs or external files. Every primitive mode loads: triangle strips and fans are triangulated, line strips and loops become segments, and `POINTS` draw as one-pixel points (as glTF asks), unlit with the material's base color, texture and alpha; their code loads on demand, only for files that have points. Indexed points are put in index order, which drops their skin and morph targets, with a warning.
+The loaded root node is added to `scene`, and disposing the result releases its geometries, materials and textures. Skins, morph targets (with their names, from `mesh.extras.targetNames`), `COLOR_0` vertex colors, `TEXCOORD_n` UVs (up to 17 sets per material, whatever their numbers: one for every texture a material can have) and animation clips load too (`loaded.skins`, `loaded.animations`); see [Animation](#animation). Base-color, emissive, sheen-color and specular-color textures are sampled as sRGB; metallic-roughness, normal, occlusion and physical scalar/vector maps as linear data. Packed textures shared across slots (such as occlusion-roughness-metallic, clearcoat R+G, sheen RGB+A or specular RGB+A) are uploaded once. Images can be embedded, data URIs or external files. Where there is no `createImageBitmap` (Node), PNG, JPEG, WebP and AVIF images are decoded by ather3d's own decoders, loaded on demand (3.7 KB gzipped, and 8.0 KB more for WebP or 38.3 KB for AVIF, each only when a file has one); `options.decodeImage` replaces them. The AVIF decoder reads every still-picture feature of AV1: 8, 10 and 12 bits, all chroma formats, alpha, grids, crop, rotation, film grain and super-resolution. Of a layered (progressive) file the best layer loads, and of an animated one its still picture or first frame. HDR (PQ and HLG) and wide-gamut colors, and those of ICC profiles, become sRGB as Chrome shows them. Every primitive mode loads: triangle strips and fans are triangulated, line strips and loops become segments, and `POINTS` draw as one-pixel points (as glTF asks), unlit with the material's base color, texture and alpha; their code loads on demand, only for files that have points. Indexed points are put in index order, which drops their skin and morph targets, with a warning.
 
 ### glTF extensions
 
 | Extension | What loads |
 | --- | --- |
 | `KHR_lights_punctual` | Directional, point and spot lights, in `loaded.lights`. The units match ather3d's (lux for directional, candela for point and spot), and the lights shine along their node's −Z axis, so they follow its rotation. Spot cones become `angle` and `penumbra`. glTF has no shadow setting, so they don't cast shadows; pass `lights: false` to skip them. |
-| `KHR_materials_clearcoat`, `_sheen`, `_ior`, `_transmission`, `_specular`, `_iridescence`, `_volume`, `_anisotropy`, `_dispersion` | The material moves to the `physical` model with every extension's factors and texture maps (`clearcoatTexture`, `clearcoatRoughnessTexture`, `clearcoatNormalTexture`, `sheenColorTexture`, `sheenRoughnessTexture`, `transmissionTexture`, `specularTexture`, `specularColorTexture`, `iridescenceTexture`, `iridescenceThicknessTexture`, `thicknessTexture`, `anisotropyTexture`). |
+| `KHR_materials_clearcoat`, `_sheen`, `_ior`, `_transmission`, `_specular`, `_iridescence`, `_volume`, `_anisotropy`, `_dispersion` | The material moves to the `physical` model (and transmission loads [refraction](#refraction)) with every extension's factors and texture maps (`clearcoatTexture`, `clearcoatRoughnessTexture`, `clearcoatNormalTexture`, `sheenColorTexture`, `sheenRoughnessTexture`, `transmissionTexture`, `specularTexture`, `specularColorTexture`, `iridescenceTexture`, `iridescenceThicknessTexture`, `thicknessTexture`, `anisotropyTexture`). |
 | `KHR_materials_unlit`, `KHR_materials_emissive_strength` | The `unlit` model, and an emissive factor scaled by the strength. |
-| `KHR_texture_transform` | Per-slot UV `offset`, `rotation`, `scale` and `texCoord` override (`TEXCOORD_0` to `TEXCOORD_3`) on any core or extension texture. Identical transform matrices on a material share one uniform slot. |
+| `KHR_texture_transform` | Per-slot UV `offset`, `rotation`, `scale` and `texCoord` override on any core or extension texture. Identical transform matrices on a material share one uniform slot. |
 | `KHR_mesh_quantization` | Positions, normals, UVs, weights and animation data stored as 8- or 16-bit integers. |
 | `EXT_meshopt_compression`, `KHR_meshopt_compression` | Built in, with no dependency: meshoptimizer's vertex codecs (v0 and v1), index codecs (triangles and index sequences), and octahedral, quaternion, exponential and YCoCg `COLOR` filters, checked against the reference decoder. Its 2.8 KB gzipped are fetched on demand, only when a file uses it. |
-| `KHR_draco_mesh_compression` | With your Draco decoder as `decodeDraco`; see below. |
-| `KHR_texture_basisu` (KTX2) | With your Basis Universal transcoder as `transcodeBasis`; see below. Textures upload as BC7, ASTC or ETC2, whichever the device can sample, or as RGBA when it can sample none. |
+| `KHR_draco_mesh_compression` | Built in, loaded on demand; `decodeDraco: createDracoDecoder()` decodes in Web Workers. See below. |
+| `KHR_texture_basisu` (KTX2) | Built in, loaded on demand; `transcodeBasis: createBasisTranscoder()` transcodes in Web Workers. See below. Textures upload as BC7, ASTC or ETC2, whichever the device can sample, or as RGBA when it can sample none. |
+| `EXT_mesh_gpu_instancing` | Loads as one [instanced](#instancing) draw per primitive, with each instance's translation, rotation and scale. |
+| `EXT_texture_webp`, `EXT_texture_avif` | WebP and AVIF textures. If one can't be decoded, the texture's PNG or JPEG fallback loads instead, when the file has one. |
 
-If a file requires an extension the loader can't read, loading fails with an error that names it. Optional extensions it doesn't read are skipped with a warning, and a `texCoord` past `TEXCOORD_3` falls back to `TEXCOORD_0` with a warning. Warnings go to `onWarning` (default `console.warn`) and are kept in `loaded.warnings`.
+If a file requires an extension the loader can't read, loading fails with an error that names it. Optional extensions it doesn't read are skipped with a warning. Warnings go to `onWarning` (default `console.warn`) and are kept in `loaded.warnings`.
 
-ather3d bundles no Draco decoder or Basis transcoder, because they are large WebAssembly libraries. Pass your own and the loader calls it for each compressed mesh or texture. A file with an uncompressed fallback loads without one. Hooks for Google's Draco decoder (the `draco3d` package or its browser build) and for Binomial's Basis transcoder (`basis_transcoder.js` + `.wasm` from the `basis_universal` repository), with `draco` and `basis` as their initialized modules:
+ather3d has its own Draco decoder and Basis Universal transcoder, written in TypeScript, so there are no decoder files to serve. The loader fetches each one the first time a file needs it: 6.7 KB gzipped for Draco, and 10.5 KB for KTX2 (with Zstandard).
+
+By default they decode on the page's thread, all of a file's meshes and textures in turn. For big models, decode in Web Workers instead, with two helpers (2.3 KB gzipped, only in apps that use them):
 
 ```ts
-import { loadGLB, type DracoAttributeRequest, type DracoMeshData, type KTX2Info } from 'ather3d/gltf';
-import type { CompressedTextureFormat, TextureData } from 'ather3d';
+import { createBasisTranscoder, createDracoDecoder, loadGLB } from 'ather3d/gltf';
 
-const ARRAYS = { Float32Array, Int8Array, Uint8Array, Int16Array, Uint16Array, Uint32Array };
-function decodeDraco(data: Uint8Array, attributes: Readonly<Record<string, DracoAttributeRequest>>): DracoMeshData {
-	const DRACO_TYPES = { Float32Array: draco.DT_FLOAT32, Int8Array: draco.DT_INT8, Uint8Array: draco.DT_UINT8, Int16Array: draco.DT_INT16, Uint16Array: draco.DT_UINT16, Uint32Array: draco.DT_UINT32 };
-	const decoder = new draco.Decoder();
-	const mesh = new draco.Mesh();
-	try {
-		const status = decoder.DecodeArrayToMesh(data, data.byteLength, mesh);
-		if (!status.ok()) throw new Error(status.error_msg());
-		const out: Record<string, DracoMeshData['attributes'][string]> = {};
-		for (const [name, { id, type, itemSize }] of Object.entries(attributes)) {
-			const Arr = ARRAYS[type];
-			const count = mesh.num_points() * itemSize;
-			const ptr = draco._malloc(count * Arr.BYTES_PER_ELEMENT);
-			decoder.GetAttributeDataArrayForAllPoints(mesh, decoder.GetAttributeByUniqueId(mesh, id), DRACO_TYPES[type], count * Arr.BYTES_PER_ELEMENT, ptr);
-			out[name] = new Arr(draco.HEAPF32.buffer, ptr, count).slice();
-			draco._free(ptr);
-		}
-		const n = mesh.num_faces() * 3;
-		const ptr = draco._malloc(n * 4);
-		decoder.GetTrianglesUInt32Array(mesh, n * 4, ptr);
-		const indices = new Uint32Array(draco.HEAPF32.buffer, ptr, n).slice();
-		draco._free(ptr);
-		return { indices, attributes: out };
-	} finally {
-		draco.destroy(mesh);
-		draco.destroy(decoder);
-	}
-}
-
-const BASIS_FORMAT: Partial<Record<CompressedTextureFormat, number>> = { 'bc7-rgba-unorm': 6, 'astc-4x4-unorm': 10, 'etc2-rgba8unorm': 1 };
-function transcodeBasis(ktx2: Uint8Array, info: KTX2Info, formats: readonly CompressedTextureFormat[]): TextureData {
-	const file = new basis.KTX2File(ktx2);
-	try {
-		if (!file.isValid() || !file.startTranscoding()) throw new Error('invalid KTX2 file');
-		const format = formats[0]; // best format the device can sample, if any
-		const target = format ? BASIS_FORMAT[format]! : 13; // 13: RGBA32
-		const levels: Uint8Array[] = [];
-		for (let level = 0; level < info.levels; level++) {
-			const dst = new Uint8Array(file.getImageTranscodedSizeInBytes(level, 0, 0, target));
-			if (!file.transcodeImage(dst, level, 0, 0, target, 0, -1, -1)) throw new Error('transcoding failed');
-			levels.push(dst);
-		}
-		return { width: info.width, height: info.height, format: format ?? 'rgba8unorm', data: levels[0]!, mipmaps: levels.slice(1) };
-	} finally {
-		file.close();
-		file.delete();
-	}
-}
-
+using decodeDraco = createDracoDecoder();
+using transcodeBasis = createBasisTranscoder();
 using model = await loadGLB(glb, scene, renderer, { decodeDraco, transcodeBasis });
 ```
 
-The loader picks the sRGB or linear form of the returned format for each use, as it does for PNG and JPEG textures. `info` gives the KTX2 file's size, mip levels, codec (ETC1S or UASTC), alpha and color space. The KTX2 reader is fetched on demand too (0.5 KB gzipped).
+- **In Web Workers.** They decode in workers (one fewer than the CPU's cores, from 1 to 4; set `workers`), so the page doesn't stall, and the loader sends every Draco mesh of a file before waiting on any, so the workers decode them at once. `workers: 0` decodes on the page, as it does where workers can't start (such as a content security policy that refuses `blob:` workers).
+- **Draco** meshes (Edgebreaker and sequential) and point clouds (sequential and k-d tree), every attribute type glTF allows, in bitstream 2.2, the one glTF uses, and 2.3 for k-d trees, the one Google's encoder writes.
+- **Basis** textures (ETC1S, and UASTC with or without Zstandard) transcode, every mip level, to the best format the device samples: BC7, ASTC or ETC2. They become RGBA when it samples none, or when the size isn't a multiple of 4. KTX2 videos play with `createKTX2Video()` (below).
+- **Google's and Binomial's WebAssembly decoders** work too: pass `path`, the folder your app serves their files from (`draco_wasm_wrapper.js` and `draco_decoder.wasm`; `basis_transcoder.js` and `basis_transcoder.wasm`), as for Three.js's `DRACOLoader` and `KTX2Loader`. For example, `createDracoDecoder({ path: 'https://www.gstatic.com/draco/versioned/decoders/1.5.7/' })`. Other file names go in `files: { js, wasm }`. A missing file fails with an error naming it. An already-loaded module goes in `module` (such as `await draco3d.createDecoderModule()`) and decodes on the calling thread.
+- `dispose()` (or `using`) stops the workers.
+
+`decodeDraco` and `transcodeBasis` are plain functions, so you can also write your own: `decodeDraco(data, attributes)` returns `{ indices, attributes }`, each attribute as the array type asked for, and `transcodeBasis(ktx2, info, formats)` returns a `TextureData` in one of `formats` (best first) or `rgba8unorm`, with its `mipmaps`.
+
+The loader picks the sRGB or linear form of the returned format for each use, as it does for PNG and JPEG textures. `info` gives the KTX2 file's size, mip levels, codec (ETC1S or UASTC), alpha and color space. The KTX2 reader is fetched on demand too (0.7 KB gzipped).
+
+### KTX2 video
+
+`createKTX2Video()` plays a KTX2 texture video (ETC1S or UASTC) as a texture that stays compressed on the GPU (0.9 KB gzipped, only in apps that use it):
+
+```ts
+import { createKTX2Video } from 'ather3d/gltf';
+
+using video = await createKTX2Video(scene, renderer, new Uint8Array(await (await fetch('/fire.ktx2')).arrayBuffer()));
+registerMaterial(scene, 'Fire', unlitMaterial({ baseColorTexture: video.texture }));
+// Each frame, with the time in seconds:
+video.update(time);
+```
+
+- `video.frames` and `video.duration` describe it. The frame rate comes from the file; `frameRate` overrides it, and `loop: false` stops on the last frame.
+- `update()` uploads only when the frame changes, and can jump to any time. A video with P-frames decodes the frames in between.
+- `mipmaps`: a file that holds mip levels uses them. For others, `mipmaps: true` makes them each frame, with the frames as uncompressed RGBA (4 times the GPU memory).
+- `worker: true` decodes in a Web Worker, so the page doesn't stall; a frame then shows a moment after `update()` asks for it.
 
 ## Instancing
 
@@ -202,12 +184,13 @@ Texture maps:
 - **Alpha maps** (`alphaTexture`) multiply `baseColor` alpha by the texture's green channel before `alphaCutoff` masking or alpha blending.
 - **Occlusion and light maps:** `occlusionTexture` (`occlusionStrength`, red channel) darkens indirect lighting, while `lightMapTexture` (`lightMapIntensity`) adds baked diffuse irradiance (commonly paired with `textureTransforms: { lightMap: { texCoord: 1 } }`).
 - **Drawing on top:** `depthTest: false` draws a mesh over everything, hidden by nothing, for gizmos, labels and helpers. Such meshes draw after all others, farthest first. `depthWrite` sets whether a mesh hides what draws after it: by default opaque and masked meshes do and blended ones don't.
-- **Emissive maps** (`emissiveTexture`) are multiplied by `emissiveFactor` (default black, so set a factor to see the map), including on unlit materials.
+- **Emissive maps** (`emissiveTexture`) are multiplied by `emissiveFactor` (white unless you set it, so a map glows by itself; without a map, black), including on unlit materials. Imported glTF and Three.js materials keep those formats' default, black.
 - **Metallic-roughness & Phong specular maps:** `pbrMaterial` and `physicalMaterial` accept the combined glTF `metallicRoughnessTexture` (G = roughness, B = metallic) as well as separate `roughnessTexture` (G) and `metalnessTexture` (B). `phongMaterial` accepts `specularTexture` (R channel scaling its Blinn-Phong highlight and specular environment reflection; on `unlitMaterial` and `lambertMaterial` it weights `envMapCombine`).
 - **Environment maps & image-based lighting (IBL):** set `scene.environment` (`scene.environmentIntensity`, `scene.environmentRotation`) on `SceneGraph` or `envMapTexture` (`envMapIntensity`, `envMapRotation`) per material using an equirectangular 2D texture (8-bit sRGB or 16-bit float `rgba16float` HDR with automatic linear mipmaps) or a prefiltered cube from `prefilterEnvironment()` (see below). Lit models evaluate split-sum analytical `envBRDF` + roughness-driven mip reflections, diffuse sky irradiance, clearcoat reflections and transmissive environment refraction (with chromatic dispersion).
 - **Environment blending:** on `unlitMaterial`, `lambertMaterial` and `phongMaterial`, `envMapCombine` blends the environment into the shaded color instead of lighting with it: `'multiply'` tints it, `'mix'` fades to it and `'add'` adds it, weighted by `envMapReflectivity` times the specular map's red channel. `envMapMode: 'refraction'` looks the environment up along the view ray refracted through the surface (ratio `envMapRefractionRatio`, default `0.98`). The map is sampled sharp, and `envMapIntensity` doesn't apply.
+- **More textures than the GPU samples at once:** the renderer counts a material's textures, plus its own (shadow map, light table, probes, cookies), against the device's units: 16 on WebGL 2 and most WebGPU devices, and on WebGPU as many as the adapter allows. Past that, it merges one-channel maps that read different channels (occlusion, roughness, metalness, clearcoat, sheen roughness and so on, with the same UVs and filtering) into one texture, the first time with code loaded on demand (1.5 KB). What still doesn't fit is left out, least important first, with one warning, so a material never fails to compile.
 - **Anisotropic filtering:** `anisotropy` on a texture (up to `renderer.backend.maxAnisotropy`: 16 on WebGPU, and on WebGL 2 with `EXT_texture_filter_anisotropic`) keeps it sharp at glancing angles. It needs linear filtering and mipmaps.
-- **Physical extension maps & UV transforms:** `physicalMaterial` also accepts `clearcoatTexture`, `clearcoatRoughnessTexture`, `clearcoatNormalTexture` (`clearcoatNormalScale`), `sheenColorTexture`, `sheenRoughnessTexture`, `transmissionTexture`, `specularTexture` (`specularFactor`), `specularColorTexture`, `iridescenceTexture`, `iridescenceThicknessTexture` (`iridescenceThicknessRange`), `thicknessTexture` (`thickness`, `attenuationDistance`, `attenuationColor`), `anisotropyTexture` (`anisotropy`, `anisotropyRotation`), and `dispersion`. Any material can transform a slot's UVs or pick `TEXCOORD_1` to `TEXCOORD_3` (`geometry.uvs1` to `uvs3`) for it via `textureTransforms: { baseColor: { offset, rotation, scale, texCoord: 1 } }`. A mesh without the set a material reads gets zero UVs for it.
+- **Physical extension maps & UV transforms:** `physicalMaterial` also accepts `clearcoatTexture`, `clearcoatRoughnessTexture`, `clearcoatNormalTexture` (`clearcoatNormalScale`), `sheenColorTexture`, `sheenRoughnessTexture`, `transmissionTexture`, `specularTexture` (`specularFactor`), `specularColorTexture`, `iridescenceTexture`, `iridescenceThicknessTexture` (`iridescenceThicknessRange`), `thicknessTexture` (`thickness`, `attenuationDistance`, `attenuationColor`), `anisotropyTexture` (`anisotropy`, `anisotropyRotation`), and `dispersion`. Any material can transform a slot's UVs or pick another of 12 UV sets for it via `textureTransforms: { baseColor: { offset, rotation, scale, texCoord: 1 } }`: sets 1 to 3 are `geometry.uvs1` to `uvs3`, and sets 4 to 11 share `geometry.moreUVs`, 16 numbers per vertex (u and v of set 4, then of set 5, and so on). A material that reads one of sets 12 to 16 takes sets 1 to 16 from `geometry.allUVs`, 32 numbers per vertex. Wide lines read the first four. A mesh without the set a material reads gets zero UVs for it.
 
 All of these maps work with no setup call. The shader code for bump, displacement, light and environment maps (including `scene.environment` and `envMapCombine`) and object-space normal maps (and for light and reflection probes) is in its own chunk of about 4.9 KB gzipped, which the renderer loads on demand. Your bundler splits it out of your app because the renderer reaches it through a dynamic `import()`, the same way the glTF loader reaches its meshopt and KTX2 decoders. The renderer starts the load the first time a material (or `scene.environment`) uses one of these maps or a scene has a light probe, draws without them until the code arrives, and draws them from the next frame on. An app that never uses these maps never loads the chunk, and the other maps are part of the core. `importThreeMaterial()` and `importThreeScene()` install the code at once, so imported scenes show their maps from the first frame.
 
@@ -231,7 +214,7 @@ const hdr = decodeRGBE(new Uint8Array(await (await fetch('/sky.hdr')).arrayBuffe
 scene.environment = prefilterEnvironment(scene, renderer, 'sky', hdr); // face size from the source's detail (64–256, or 64–128 on the CPU), or { size }
 ```
 
-After a device loss, a GPU-made cube is filtered again by itself, before the next frame draws: it keeps its source cube on the CPU in half floats for that, about as much memory as the result takes on the GPU (1 MB for a 128 cube, 4.2 MB for a 256 one). A CPU-made cube is restored like any texture. Cube textures are sampled only as environment maps and backgrounds.
+After a device loss, a GPU-made cube is filtered again by itself, before the next frame draws: it keeps its source cube on the CPU in half floats for that, about as much memory as the result takes on the GPU (1 MB for a 128 cube, 4.2 MB for a 256 one). A CPU-made cube is restored like any texture. Besides environment maps and backgrounds, [built-in materials](#cube-textures) and [custom ones](#shader-graphs) can sample cube textures.
 
 `decodeEXR()` reads OpenEXR images. It is synchronous and has its own zlib inflater, so it needs neither a dependency nor `DecompressionStream`:
 
@@ -274,11 +257,71 @@ registerMaterial(scene, 'Brick', pbrMaterial({
 	normalScale: 1,
 	occlusionTexture: brickAO,
 	emissiveTexture: brickGlow,
-	emissiveFactor: [1, 1, 1],
 }));
 ```
 
 The material holds references to its textures, so you can release your own handles after `registerMaterial`. A custom shader can also be raw source, `{ kind: 'raw', key, wgsl, glslVertex, glslFragment }`. Raw shaders must declare the engine's uniform layout: the frame block is described by `FRAME_LAYOUT` in `ather3d/shading`, and it changes when the lighting model changes. New fields are appended at its end (most recently `cameraRight`, `cameraUp` and `probe`), so a shader that declares an older, shorter frame block still works.
+
+### Refraction
+
+`physicalMaterial({ transmission })` shows the scene behind it once `useRefraction()` has loaded:
+
+```ts
+import { useRefraction } from 'ather3d/renderer';
+
+await useRefraction();
+registerMaterial(scene, 'Glass', physicalMaterial({ transmission: 1, roughness: 0.05, ior: 1.5, thickness: 0.5 }));
+```
+
+- `ior` and `thickness` bend it, `roughness` blurs it, `dispersion` splits its colors, and `attenuationColor` and `attenuationDistance` tint it with depth.
+- `loadGLB()`, `loadGLTF()` and `importThreeScene()` turn it on for models that need it. `useRefraction(false)` keeps it off. Without it, transmissive materials blend over the background, straight.
+- While such a mesh is in view, the scene is drawn once more without it, and that picture is blurred into mip levels. Frames without one cost nothing extra.
+- Glass shows through glass: where transmissive meshes overlap on screen, each one shows those behind it, up to four deep. `useRefraction(true, layers)` sets another depth. Each layer draws the scene once more, and only in frames where that many overlap; `useRefraction(true, 1)` never does.
+- It works with post-processing, render targets and WebXR. Only what is on screen can be seen through glass.
+
+### Cube textures
+
+After `useCubeMaps()`, the built-in materials take a cube texture (`cube: true`) in every map but the toon gradient (which is a ramp, not a surface), looked up by the direction from the mesh's center, so it wraps any shape without UVs or seams:
+
+```ts
+import { useCubeMaps } from 'ather3d/shading';
+
+useCubeMaps();
+registerMaterial(scene, 'Planet', createStandardPBRMaterial({ baseColorTexture: planetCube }));
+```
+
+Normal, clearcoat normal and anisotropy cubes hold tangent-space directions, as 2D maps do, with tangents that follow each cube face. A matcap cube is looked up by the camera-space normal. Instances each look up from their own center, and cut-out shadows follow a cube's alpha too.
+
+### Live textures
+
+`createLiveTexture()` shows a playing `<video>` (a file, a camera or a stream), or a canvas, without reading pixels back:
+
+```ts
+import { createLiveTexture } from 'ather3d/renderer';
+
+const screen = createLiveTexture(scene, renderer, video);
+registerMaterial(scene, 'Screen', unlitMaterial({ baseColorTexture: screen.texture }));
+```
+
+A video updates by itself at each new frame. For a canvas or an image, call `screen.update()` after drawing; `await screen.ready` first if the very first frame matters, because the code that copies frames loads on demand. `dispose()` stops it. Live textures have no mipmaps, and a cross-origin video needs `crossOrigin = 'anonymous'` and CORS headers.
+
+### Animated AVIF
+
+`createAnimatedAVIF()` plays an animated AVIF file as a texture, with its transparency (0.9 KB gzipped, only in apps that use it):
+
+```ts
+import { createAnimatedAVIF } from 'ather3d/renderer';
+
+using animation = await createAnimatedAVIF(scene, renderer, new Uint8Array(await (await fetch('/fire.avif')).arrayBuffer()));
+registerMaterial(scene, 'Fire', unlitMaterial({ baseColorTexture: animation.texture }));
+// Each frame, with the time in seconds:
+void animation.update(time);
+```
+
+- `animation.frames` and `animation.duration` describe it. Each frame lasts as long as the file says, and it repeats as often as the file says; `loop` overrides that.
+- `update()` decodes only when the frame changes, and can jump to any time. Frames appear when they are decoded: `await` it to be sure of the one you asked for.
+- The browser's `ImageDecoder` decodes where there is one. Elsewhere (Node, or a file the browser refuses) ather3d's own decoder does, on the calling thread, at roughly 4 to 10 million pixels per second. `native: false` always uses it.
+- These textures have no mipmaps.
 
 ## Lights and shadows
 
@@ -306,6 +349,35 @@ scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind:
 
 - **Directional** and **spot** lights shine from the node's world position toward `target` (default: the origin). Set `direction` instead, such as `[0, 0, -1]`, to aim the light with the node's rotation (glTF lights do this). A directional light's shadow box is then centered on its node.
 - **Point** and **spot** light falls off as `1 / distance^decay` (default `decay: 2`). It fades to zero at `range` when one is set.
+- **Rect area lights** are glowing rectangles, such as windows, softboxes and screens: soft light shaped by the rectangle, and highlights that take its shape. One is `width` × `height`, centered on its node along the node's X and Y axes, and shines from its -Z side, so the node's rotation aims it (or `target` does, as for a spot light). `intensity` is its luminance, as Three.js's `RectAreaLight` takes it. Diffuse light is the rectangle's exact form factor; PBR, physical and Phong materials also get its GGX highlight, through a fitted table of linearly transformed cosines (Heitz et al., 2016). Lambert and Toon materials take its diffuse light. Call `await useRectAreaLights()` (`ather3d/shading`) once: their code (3.1 KB gzipped) and table (6.9 KB) load on demand, and the light draws once they have. As with directional, point and spot lights, a scene can have any number of them. A `range` (which Three.js's lacks) fades the light out to nothing at that distance from the rectangle, and lets clustered lighting shade only the pixels it reaches.
+- **Clustered lighting:** call `useClusteredLighting()` (`ather3d/shading`) once, and each frame the view is cut into cells, 16 tiles across, 9 down and 24 depth slices. Each pixel is then shaded only with the lights that can reach its cell, so a point, spot or rect area light with a `range` costs only the pixels it can reach. A frame of 1024 small point lights draws about 13× faster in the GPU check, on WebGPU and WebGL 2, and the picture is exactly the same.
+  - On WebGPU a compute pass makes the cells' lists, with code loaded on demand (2.1 KB); on WebGL 2, and until that code has loaded, the CPU makes the same lists. They go in the light table, so clustering takes no extra texture unit. Perspective and orthographic cameras both work.
+  - The compute pass saves the page 0.1 to 0.6 ms a frame (1024 to 4096 lights, on the machine measured) and gives the GPU 0.1 to 0.4 ms more to do. If your app is held back by the GPU rather than by JavaScript, `useClusteredLighting({ compute: false })` keeps the lists on the CPU.
+  - No light is ever dropped: a cell whose list doesn't fit shades every light instead.
+  - Lights without a `range` (directional lights, and point, spot and rect area lights with `range` 0) reach every cell, unless you call `useLightCutoff()` (`ather3d/shading`, 0.3 KB): each point, spot and rect area light without a range then gets the distance at which it lights a white surface less than 0.002 (or the value you pass), and fades out to none there. It is opt-in because it dims those lights' far reaches slightly and shiny surfaces no longer mirror a rect area light from beyond it.
+  - Frames with fewer than `minLights` lights (default 8) loop over all of them, as without clustering. `grid: [x, y, z]` sets the cells.
+  - It works with shadows, cookies, every lit shading model, reflection probe captures and render targets. Until you call it, every pixel loops over every light, and its code (2.4 KB) is left out of your bundle.
+- **Deferred lighting:** call `useDeferredLighting()` (`ather3d/renderer`) once, and opaque and alpha-tested lit meshes are drawn into a G-buffer first. Each pixel is then lit once, however many surfaces were drawn over one another there. It works on WebGPU and on every WebGL 2 device (it needs no float render targets), with every light, shadow type, cookie, environment, fog and tone-mapping option, and with clustered lighting, render targets, WebXR views and reflection-probe captures.
+  - The default PBR shading is lit in one fullscreen draw. Lambert, Phong, toon and physical materials, lit lines, points and sprites, and materials with `fog: false` or `toneMapped: false` are lit by their own shader, only where they show.
+  - It helps with many lights and many overlapping surfaces, on GPUs that would otherwise shade the hidden ones. In the GPU check (256 lights over 12 alpha-tested layers, WebGL 2 on an Apple GPU), a frame drops from about 12.8 to 1.5 ms with PBR materials and from 17.7 to 1.7 ms with physical ones. Where the GPU already skips hidden surfaces, as in the same check on WebGPU, it is slightly slower (up to 0.2 ms), so measure your scene both ways: `useDeferredLighting(false)` turns it off again.
+  - Blended materials are drawn forward after it, because every layer of them shows and so has to be lit; clustered lighting is what makes those cheaper. Models without lights (unlit, matcap, custom shaders) have nothing to defer. Materials with `clipCaps` or with depth tests or writes off are drawn forward too.
+  - On WebGL 2's antialiased canvas, pixels at edges are lit as in forward shading, so edges look the same. That takes a second draw of each mesh, because only drawing the triangles tells how much of a pixel each one covers (3.5 ms instead of 1.5 in the check above; 13.2 without deferred lighting). A canvas made with `antialias: false`, or a `PostProcessor` with `fxaaPass()`, avoids it.
+  - The G-buffer takes 20 bytes a pixel. Its values are rounded, so a few pixels differ very slightly from forward shading. An antialiased WebGL 2 canvas adds 4 bytes a pixel.
+  - On WebGL 2, finding the hidden pixels of a mesh drawn a second time takes one texture unit. A material whose maps need every unit keeps them all, and its second draw is then shaded as in forward shading.
+- **Light cookies:** give a light a `map` (a texture) and it projects that picture: the light's color is multiplied by it, with or without `castShadow`. Call `useLightCookies()` (`ather3d/shading`) once; until then lights draw without their maps, with one console warning.
+  - **Spot lights** project it like a slide projector: it fills the square around the cone and shows upright as seen from the light (its up is +Y, or for a light aimed straight up or down, ±Z, as in Three.js).
+  - **Directional lights** repeat it over the whole scene, across the light's direction, as the shadows of leaves or clouds. `mapExtent` is half of one copy's size in world units (default: the shadow box's `extent`, or 12), and one copy is centered on the light's axis.
+  - **Point lights** cast it all around, like a pierced lampshade: the picture is laid out as an equirectangular environment map is, twice as wide as high, and turns with the node.
+  - Any 2D texture works, at its full size: compressed ones, playing videos and render targets too, and the light follows when their picture changes. The GPU copies every cookie into a layer of one texture array with mipmaps, so any number of them take one texture unit. The layers are as big as the biggest cookie; when they would take over 256 MB together, they are halved until they fit.
+- **Rect area light shadows** (`castShadow: true`, once the app calls `useRectAreaLightShadows()` from `ather3d/shading`, whose 2.8 KB load on demand) are soft the way an area light's are: sharp where an object meets what it stands on, wider and blurrier farther away, and stretched to the rectangle's shape. They cover everything in front of the light, out to its own plane, from 2 of the frame's shadow-map tiles: one holds the 90° view straight ahead from its center, the other the front halves of the 4 side views, in strips. A third tile, which a `maxShadowTiles` budget doesn't count, holds the same 5 views of the casters' back faces, so the filter knows where each blocker begins and ends. That is up to 10 shadow passes, but a view with no caster in it takes none: casters that are all in front of the light take 2. It finds the depths at which something can hide part of the rectangle, then follows rays from the pixel to 25 points of the rectangle through them, in up to 4 steps each, with each ray weighted by the light it brings. A step inside a blocker stops it. A ray that stays behind a blocker all the way is followed on toward the light, to see whether it passes beside the blocker there. The filter compares against the receiving surface's own plane, so slopes don't shadow themselves. In the GPU check, the shadow of a post on the floor stays within 0.1 of the exact share of light that gets past it, from the umbra at its foot to the penumbra's edge, and a shelf's shadow 63–73° off a window light's axis within 0.06. A thick post standing right beside what it shadows, 56–69° off the axis, is within 0.15 at its foot. Behind a wall that ends just under the light it is within 0.1. The map sees only from the light's center, so what hides behind a blocker from there is a guess: in simulated scenes the worst single point is 0.16 off, and the average 0.02. Pixels that nothing shadows cost less, as they stop after the search, and pixels behind the light cost no filtering at all. In a test made to be slow, a 1536 × 1536 view of 100 posts under one light, the shadows take about 4.2 ms a frame on WebGPU and 5.2 ms on WebGL 2, on an Apple GPU. With `shadowType: 'vsm'` they take the moments of the same 5 views, without the soft-shadow filter. `shadow` takes the usual `bias`, `normalBias`, `intensity`, `near` and `far` (default 60, or as far as the light's `range` reaches).
+
+  ```ts
+  import { useRectAreaLights, useRectAreaLightShadows } from 'ather3d/shading';
+
+  // The second only for castShadow. They load at the same time.
+  await Promise.all([useRectAreaLights(), useRectAreaLightShadows()]);
+  scene.add(new SceneNode({ name: 'Window', position: [0, 3, -4], attachment: { kind: 'rect-area-light', color: [1, 0.95, 0.9], intensity: 6, width: 3, height: 2, target: [0, 1, 0], castShadow: true } }));
+  ```
 - **Light probes** light the diffuse part of lit materials from all around: like ambient light whose color depends on which way the surface faces. `sh` holds 9 spherical-harmonic coefficients of RGB radiance (27 numbers). `lightProbeFromEnvironment()` (`ather3d/renderer`) makes them from a 2:1 equirectangular or cube texture on the CPU. A probe ignores its node's rotation, and ambient occlusion dims it as it dims ambient light. Without a `radius`, a probe lights the whole scene. With one, it is a **local probe** at its node's position. Local probes are blended per pixel: a probe has full weight within half its radius of the surface point and fades to none at its radius; where probes overlap, their weights are normalized, and local probes take the place of the scene-wide ones as far as they reach. So one long mesh, or the instances of one instanced mesh, can pass from one probe's light to another's. Every local probe that reaches a mesh's world bounds is blended into it, with no limit on their number. So a room can have its own light, blending into the outdoor sky at the door. The probes' sum is clamped at zero, so the ringing that 9 terms give a strongly one-sided probe never subtracts light. A scene-wide probe costs 9 uniforms and no texture. Local probes share one small float texture, uploaded each frame: 8 texels a probe, plus one for each probe a mesh lists. Each pixel's cost grows with the number of probes that reach its mesh. Either kind is a cheap stand-in for `scene.environment` when you need only diffuse light. Its shader code is in the same on-demand chunk as the environment-map code, and the renderer loads it the first time a scene has a probe.
 - **Reflection probes** give shiny surfaces local reflections. A `reflection-probe` attachment marks a box of `size` centered on its node; `bakeReflectionProbes(scene, renderer)` (`ather3d/renderer`) draws the scene six times from each probe's position into an HDR cube and prefilters it on the GPU for roughness, as `prefilterEnvironment()` does. Inside the box, every environment lookup (metallic-roughness and physical reflections, Phong's specular, environment blending) takes the probe's capture in place of `scene.environment`; past the box, the probe fades out over `blend` (default `1`), and where probes overlap their weights are normalized per pixel. Every probe that reaches a mesh is blended into it, with no limit on their number. Reflections are **box-projected**: a surface reflects the capture as if the scene sat on the box's walls, so a room's floor reflects its walls where they stand, rather than as if they were infinitely far away. Where a capture saw nothing (an open sky), surfaces reflect `scene.environment` instead, so a room with a window reflects the sky through it. A color `scene.background` is captured as it is; a background texture isn't, so set the sky as `scene.environment` too. Without a `scene.environment`, lit materials reflect black outside their probes, and the renderer's fallback ambient light stays on. The box turns and scales with its node (the capture itself stays aligned with the world).
   - **Keeping captures current.** `updateReflectionProbes(scene, probes?)` captures the baked probes again, at once, when the scene around them has changed or a probe has moved. A probe with `live: true` is captured again after every frame that draws it, so its reflections follow moving objects one frame behind, at the cost of six more scene renders a frame (use few, at a small `size`). After a device loss, the next frame captures every probe again by itself. A probe added after the bake is captured after the first frame that draws it, and a removed one gives up its place in the atlas to the next new probe. Only when no place is free does the atlas grow, and then every probe is captured again.
@@ -315,10 +387,17 @@ scene.add(new SceneNode({ name: 'Sun', position: [0, 10, 5], attachment: { kind:
   - **Without float render targets** (WebGL 2 without `EXT_color_buffer_float`), probes are captured in `rgba8unorm`, which is otherwise opt-in.
   - The blending shader code is in the on-demand chunk, and `bakeReflectionProbes()` and `updateReflectionProbes()` (about 3.9 KB gzipped, or 2.2 KB next to `prefilterEnvironment()`) ship only with apps that call them.
 - **Ambient**, **hemisphere**, **light probe** and **environment** (`scene.environment`) lighting add up. The renderer's fallback `ambientIntensity` is used only when the scene has none of them.
-- **Shadows:** directional, spot and point lights can all set `castShadow: true`. A directional or spot light takes one shadow-map tile and a point light takes six (one per cube face). Up to 8 tiles fit per frame, for example 8 directional or spot casters, or 1 point light plus 2 others; casters past that render unshadowed. With one caster it gets the full `shadowMapSize`. With more, they share a 4×2 atlas of tiles at half that size. Tune each light with `shadow: { bias, normalBias, intensity, extent, near, far, radius }`.
-- **VSM shadows** (`shadowType: 'vsm'`): each tile stores depth and depth² in 16-bit floats, blurred in two passes, and the shadow comes from Chebyshev's inequality. The edge width is set by `shadow.radius`, in shadow-map texels (default `8`; `0` is hard), and costs the same at any width. `bias` is not used. Meshes that receive VSM shadows should cast them too, such as the floor: otherwise the blur fades into empty map and the edge stays hard. Overlapping shadows are kept dark by a fixed light bleeding reduction. VSM needs `useVSMShadows()` and, on WebGL 2, `EXT_color_buffer_float`; without them the renderer warns once and uses `pcf-soft`. It costs two extra 16-bit float atlases (up to 16 MB at the default `shadowMapSize`) and two fullscreen blur passes per frame. Apps that call `useVSMShadows()` carry about 1.2 KB more gzipped.
+- **Shadows:** directional, spot and point lights can all set `castShadow: true`. A directional or spot light takes one shadow-map tile, a point light six (one per cube face, as in Three.js) and a rect area light three (two with `shadowType: 'vsm'`). There is no cap on tiles: every light gets its own. Each view is one shadow pass. Call `useShadowCulling()` (`ather3d/shading`, 0.2 KB) once, and each pass draws only the casters in its own view, and passes without any are left out; `useCascadedShadows()` and `useRectAreaLightShadows()` turn that on too. `new Renderer({ maxShadowTiles })` sets an optional budget, past which casters render unshadowed. With one tile it gets the full `shadowMapSize`; with more, each takes half that (at least 256), all in one atlas. A light can set its own size with `shadow.mapSize` (Three.js's `shadow.mapSize`), such as 2048 for a hero light and 256 for a small lamp, once the app calls `useShadowMapSizes()` from `ather3d/renderer` (about 0.26 KB gzipped; without it `mapSize` is ignored, with a warning). Then sizes are rounded to the smallest one times a power of two and packed without gaps (largest first, along a Z-order curve), the atlas grows to fit them, and when it would pass the GPU's biggest texture the largest tiles are halved (without `useShadowMapSizes()`, all of them). Normal bias stays one texel of each light's own tile. Tune each light with `shadow: { bias, normalBias, intensity, extent, near, far, radius, mapSize }`, and a directional light over a large scene with `cascades` and `distance`.
+- **Cascaded shadows:** one shadow map over a large scene is blurry up close. Call `useCascadedShadows()` (`ather3d/renderer`) once and give a directional light `shadow: { cascades: 4 }` (2 to 4 suit most scenes), and it gets that many maps that follow the camera, sharp near it and wider farther off.
+  - Shadows reach `shadow.distance` units from the camera (default `100`; the camera's `far` when it is orthographic) and fade out there. A shorter distance makes them sharper.
+  - The maps blend into one another, so no line shows where one ends, and they move in whole texels, so shadow edges don't crawl as the camera moves or turns.
+  - Each map is one shadow-map tile and one shadow pass, which skips casters out of its reach. Instanced meshes are always drawn.
+  - Casters outside the view still count, up to `shadow.far` units toward the light (default: `distance`, at least `60`). `extent` and `near` are not used, and `bias` is relative to each map's width.
+  - They work with every `shadowType`, lit material, clustered and deferred lighting, render targets and WebXR, where both eyes share one set of maps. When a `maxShadowTiles` budget has no room for all of a light's cascades, it gets as many as fit, still reaching as far.
+  - It adds about 0.2 KB gzipped up front and loads 1.3 KB on demand; `await` the call to have the maps from the first frame. Without the call, the light uses one map, with a warning.
+- **VSM shadows** (`shadowType: 'vsm'`): each tile stores depth and its variance at 32 bits each, blurred in two passes, and the shadow comes from Chebyshev's inequality. The edge width is set by `shadow.radius`, in shadow-map texels (default `8`; `0` is hard), and costs the same at any width. `bias` is not used. Meshes that receive VSM shadows should cast them too, such as the floor: otherwise the blur fades into empty map and the edge stays hard. Overlapping shadows are kept dark by a fixed light bleeding reduction. VSM needs `useVSMShadows()`; without it the renderer warns once and uses `pcf-soft`. It works on every WebGL 2 device, with or without float render targets. It costs two extra atlases (up to 32 MB at the default `shadowMapSize`) and two fullscreen blur passes per frame. A deep map (a large `shadow.far`) looks the same as a shallow one. Apps that call `useVSMShadows()` carry about 1.7 KB more gzipped.
 - **Shadow shapes:** shadows follow what the main pass draws. Alpha-tested casters (`alphaMode: 'mask'`) test `baseColor`, `baseColorTexture` alpha and `alphaTexture` against `alphaCutoff`, and displacement maps move the caster's vertices, in every shadow type. Those meshes get their own shadow pipeline; all others share one depth pipeline. Alpha-blended materials cast the mesh's full shape, and casters draw their back faces into the shadow map, or both faces when the material is `doubleSided`; so a single-sided plane facing the light casts no shadow, and a double-sided one does. Custom shaders cast their mesh's shape.
-- **Light limit:** past 8 directional, point and spot lights, the extra ones are skipped. Shadow-casting lights are kept first.
+- **No light limit:** the frame's lights and shadow tiles go in a float texture (the light table) that grows with the scene, not in fixed-size uniform arrays, so neither the light count nor the shadow count is capped, on WebGPU or WebGL 2, and adding or removing lights recompiles no shader. Each lit pixel loops over the frame's lights. To cap that cost for scenes you don't control, `new Renderer({ maxLights })` sets an optional budget per renderer: past it the extra lights are skipped, shadow-casting ones kept first. Budgets are per renderer and change no shader, so renderers on one page can each set their own.
 
 To light a scene's diffuse surfaces from an environment image with a light probe:
 
@@ -394,7 +473,7 @@ const off = mixer.on('finished', (e) => {
 - **Events and scheduling:** listeners run after the frame's pose is written, so they can start the next transition. `startAt(t)` uses the mixer's clock, `mixer.time`.
 - **Clips that play once** hold their last pose when they finish (`clampWhenFinished` is `true`). Set it to `false` to stop the action and return to the rest pose.
 - **Skinning and morphing run on the GPU.** Each frame, before the shadow and main passes, every skinned or morphed mesh that isn't hidden (off-screen ones included) is deformed once into its own vertex buffer: by a compute shader on WebGPU, and by transform feedback on WebGL 2. Every shading model, shadows and custom shaders draw that buffer unchanged. Morphed vertex colors are blended on the CPU into a buffer of their own, only in frames whose weights changed.
-- **Up to 8 joints per vertex.** `geometry.joints` and `geometry.weights` hold 4 or 8 values per vertex; the glTF loader fills them from `JOINTS_0`/`WEIGHTS_0` and `JOINTS_1`/`WEIGHTS_1`. A second set that carries no weight is dropped, so 4-joint rigs cost nothing extra. Files with more than 8 joints per vertex keep each vertex's 8 strongest, renormalized, with a warning; the dropped ones carry very little weight in practice. An 8-joint vertex takes 32 more bytes of GPU input than a 4-joint one.
+- **Any number of joints per vertex,** in fours. `geometry.joints` and `geometry.weights` hold 4, 8, 12 or more values per vertex; the glTF loader fills them from `JOINTS_0`/`WEIGHTS_0`, `JOINTS_1`/`WEIGHTS_1` and so on. Sets that carry no weight are dropped, so 4-joint rigs cost nothing extra. Each further four joints take 32 more bytes of GPU input per vertex.
 - **Cost:** for a 50,000-vertex mesh with 60 joints, measured by `npm run check:gpu` on an Apple GPU:
 
   | Where the mesh is deformed | Main-thread time per frame | Time until the GPU is done |
@@ -557,16 +636,24 @@ const wgsl = compileToWGSL(graph); // WebGPU
 const { vertex, fragment } = compileToGLSL300(graph); // WebGL 2
 ```
 
+A custom graph reads its material's `baseColorTexture` or `alphaTexture` with `sampleTexture()`: a 2D texture at a `vec2f`, or a cube texture (`cube: true`) along a `vec3f` direction. Raw custom shaders get the same two textures.
+
+```ts
+import { sampleTexture, worldNormal } from 'ather3d/shading';
+
+customMaterial({ kind: 'graph', key: 'cube', color: sampleTexture('baseColor', worldNormal()) }, { baseColorTexture: cube });
+```
+
 ## Fog, clipping planes, tone mapping, render targets, post-processing and WebXR
 
-Each of these is an opt-in call or its own subpath, so an app that doesn't use it carries none of its code. The core carries only the hooks they plug into (about 0.8 KB gzipped). Using a setting without its opt-in call (`scene.fog` without `useFog()`, say) draws without it and warns once.
+Each of these is an opt-in call or its own subpath, so an app that doesn't use it carries none of its code. The core carries only the hooks they plug into (about 1.2 KB gzipped). Using a setting without its opt-in call (`scene.fog` without `useFog()`, say) draws without it and warns once.
 
-- **Fog (`useFog()`, 0.4 KB):** `scene.fog = { kind: 'linear', color, near, far }` or `{ kind: 'exp2', color, density }`. Linear fog ramps by smoothstep from `near` to `far`, and exp2 fades as `1 − e^(−(density · d)²)`. Fog grows with the distance to the camera, not with view depth, so it doesn't shift when you turn your head. `fog: false` on a material exempts it.
+- **Fog (`useFog()`, 0.4 KB):** `scene.fog = { kind: 'linear', color, near, far }` or `{ kind: 'exp2', color, density }`. Linear fog ramps by smoothstep from `near` to `far`, and exp2 fades as `1 − e^(−(density · d)²)`. Fog grows with the distance to the camera, not with view depth, so it doesn't shift when you turn your head. Under an orthographic camera, it grows with depth. `fog: false` on a material exempts it.
 - **Clipping planes (`useClippingPlanes()`, 1.2 KB):** planes are `[nx, ny, nz, d]`, keeping the side where `dot(N, P) + d >= 0`, up to 6 each.
   - `renderer.clippingPlanes` clips every material, but never shadows.
   - A material's own `clippingPlanes` clip it. With `clipIntersection: true`, a point is cut only when it is outside all of them, and `clipShadows: true` clips the material's shadow too.
   - `clipCaps: true` closes a cut with a lid, so a solid stays solid instead of showing its hollow inside. The lid needs no stencil pass or extra draw: the material draws both faces, and an inside face seen through the cut shades and writes depth as the plane does there. It suits closed meshes; it is not supported with `clipIntersection`.
-- **Tone mapping (`useToneMapping()`, 1.3 KB):**
+- **Tone mapping (`useToneMapping()`, 1.2 KB):**
   - `renderer.toneMapping` is `'none' | 'linear' | 'reinhard' | 'cineon' | 'aces' | 'aces-filmic' | 'agx' | 'neutral'`; `renderer.toneMappingExposure` defaults to `1`.
   - `toneMapped: false` on a material leaves it untouched.
   - The default `'aces'` is Narkowicz's fit, the core's built-in curve, which apps without `useToneMapping()` get. `'aces-filmic'` is the fuller ACES fit (input and output matrices around the RRT + ODT curve), and `'agx'` the AgX base curve with a Rec. 2020 conversion. A GPU check compares each curve's pixels with its formula on both backends.
@@ -576,10 +663,34 @@ Each of these is an opt-in call or its own subpath, so an app that doesn't use i
   - The default `'rgba8unorm'` target holds tone-mapped color in an sRGB texture, encoded once. `'rgba16float'` holds linear HDR.
   - `target.resize(w, h)` keeps the same `target.texture`, so materials that use it keep working. `using` and `dispose()` release it.
 - **Post-processing (`ather3d/postprocessing`):**
-  - `new PostProcessor(renderer, { width, height, hdr: true })` renders the scene into float targets and runs passes: `bloomPass()` (blurred at half to sixteenth resolution and added back up, so the glow stays wide and soft at any screen size), `fxaaPass()`, `vignettePass()`, `colorGradePass()`, `toneMapPass()`, and your own with `shaderPass({ key, wgslBody, glslBody, params })`.
-  - Up to 16 numbers go in `params`, which the shader reads as `params[0..3]`; `params[4].xy` is the texel size.
-  - Without `hdr`, the targets are 8-bit sRGB.
-  - About 4.4 KB with one pass and 5.7 KB with all of them (the final pass carries every tone curve).
+  - `new PostProcessor(renderer, { width, height, hdr: true })` renders the scene into float targets and runs the passes you add, in order. Each pass is its own module, so an app ships only the ones it imports.
+
+    | Pass | What it does | Adds | Time at 1920 × 1080 (WebGPU / WebGL 2) |
+    | --- | --- | --- | --- |
+    | `ssaoPass()` | Ambient occlusion: darkens creases, corners and where things touch | 1.5 KB | < 0.1 / 0.1 ms |
+    | `ssrPass()` | Screen-space reflections on smooth surfaces | 3.2 KB * | 0.5 / 0.5 ms; 1.0 / 0.6 with an environment |
+    | `taaPass()` | Temporal antialiasing, which follows what moves | 2.9 KB * | 0.1 / 0.2 ms |
+    | `motionBlurPass()` | Motion blur from the motion of the camera, meshes, skinned and morphed vertices, and instances | 2.5 KB * | 0.1 / 0.1 ms |
+    | `depthOfFieldPass()` | Depth of field, with a `focus` you can change at any time | 1.2 KB | 1.8 / 1.9 ms |
+    | `bloomPass()` | A wide, soft glow around bright things, at any screen size | 0.5 KB | 0.4 / 0.1 ms |
+    | `toneMapPass()` | Tone mapping, where you want it in the order | (included) | |
+    | `smaaPass()` | SMAA: turns the steps along edges into slanted lines, and leaves textures sharp | 0.8 KB | < 0.1 / 0.2 ms |
+    | `fxaaPass()` | FXAA, the smallest antialiasing | 0.4 KB | < 0.1 ms |
+    | `outlinePass()` | An outline around `nodes`, in another color where they are hidden | 2.3 KB * | 0.1 / 0.2 ms |
+    | `vignettePass()`, `colorGradePass()` | Darker corners; brightness, contrast, saturation and tint | 0.1, 0.2 KB | |
+
+    `PostProcessor` itself is 4.1 KB, and with every pass 11.4 KB, because passes share their common parts. The passes marked * load 1.6 KB more on demand, once they draw a mesh with a displacement map (reflections: also with a color, roughness, metalness or normal map), and motion blur and temporal antialiasing 0.7 KB when something is skinned, morphed or instanced. Reflections load 0.9 KB in a scene with an environment or reflection probes, and draw the smooth meshes once more there. Times are what a pass adds to a frame of 100 boxes on an Apple M4 Max.
+  - The order in the table is a good one: ambient occlusion and reflections first, temporal antialiasing (which also smooths their grain), then blur and bloom, tone mapping, and last SMAA or FXAA and outlines, which work on the final colors.
+  - On a slightly turned white square, edge pixels differ from the share of them that is covered by 0.26 without antialiasing, 0.08 with FXAA, 0.06 with temporal antialiasing and 0.02 with SMAA (GPU check, both backends). SMAA smooths steeper edges less: 0.08 against 0.20 at 30°, 0.10 against 0.19 at 40°, and 0.15 against 0.22 at 45°, where a filter that sees only the picture can't get below 0.12.
+  - Your own passes: `shaderPass({ key, code })` takes one shader for both backends, `vec4 run(vec2 uv) { … }` in the GLSL that WGSL shares, or a body for each with `wgslBody` and `glslBody`. Up to 16 numbers go in `params`, which it reads as `params[0..3]`; `params[4].xy` is the texel size. A pass object's `execute(ctx)` can also draw into scratch textures (`ctx.texture(name, scale)`), and read depth with `drawDepthQuad(ctx, { key, code })`, whose `code` has `depthAt(uv)`, `viewPos(uv)` and `toUV(p)`.
+  - Without `hdr`, the targets are 8-bit sRGB. Reflections and the motion of single meshes use float textures of their own there. On a device that can't draw into float textures, reflections do nothing and meshes count as still; the camera's motion is still followed.
+  - Limits:
+    - Reflections show only what is on screen. Elsewhere a surface keeps what its material shows of `scene.environment`, its own `envMapTexture` or the reflection probes, and things on screen hide that where they are mirrored. For what is off screen, set an environment or place a reflection probe.
+    - Glass mirrors what is on screen once `useRefraction()` is on, and blended materials with `depthWrite: true` do. Others that blend keep only their environment reflection, as they aren't in the depth that reflections are traced from.
+    - In these passes, displacement and reflection maps count when they are 2D textures on the first UV set, and normal maps when they are in tangent space.
+    - The motion of vertices needs one `PostProcessor` a renderer; with two in the same frame, a skinned or morphed mesh moves with its node.
+    - A `clipCaps` lid keeps the depth of the hollow behind it, which passes that read depth see.
+
 - **WebXR (`ather3d/xr`, 2.5 KB):**
   - `new WebXRManager(renderer)` runs `immersive-vr` and `immersive-ar` sessions on both backends. It draws both eyes with their own projections and keeps controller `SceneNode`s in step with their poses.
   - On WebGL 2 it presents through an `XRWebGLLayer`. On WebGPU it uses the WebXR/WebGPU binding (`XRGPUBinding`): the session asks for the `'webgpu'` feature, and each eye draws into its projection-layer texture, side by side or one array layer per eye. Create the backend with `new WebGPUBackend(canvas, { xrCompatible: true })`. In browsers without `XRGPUBinding`, `isSupported()` returns `false` on WebGPU; use the WebGL 2 backend there.
@@ -608,7 +719,7 @@ pp.render(scene, camera, canvas.width / canvas.height);
 
 ## Importing a Three.js scene
 
-`ather3d/interop-three` converts anything shaped like a Three.js scene (meshes, materials, textures, lights, perspective cameras, `environment` and `background`) without importing `three`. Textures can hold pixel data or images: `<img>`, `ImageBitmap`, canvas and video-frame textures are drawn on a 2D canvas and read back. Wait for their images first, because an image that hasn't loaded is skipped with a warning:
+`ather3d/interop-three` converts anything shaped like a Three.js scene (meshes, materials, textures, lights, perspective cameras, `environment` and `background`) without importing `three`. Textures can hold pixel data or images: `<img>`, `ImageBitmap`, canvas and `VideoFrame` textures are drawn on a 2D canvas and read back, and a `VideoTexture`'s `<video>` keeps playing on the GPU (see [live textures](#live-textures)). Where there is no canvas (Node), `whenThreeImagesReady()` loads PNG, JPEG and WebP images from their `src` (a URL, a data URI or the file's bytes) and decodes them. Wait for their images first, because an image that hasn't loaded is skipped with a warning:
 
 ```ts
 import { importThreeScene, whenThreeImagesReady } from 'ather3d/interop-three';
@@ -635,11 +746,11 @@ new AnimationMixer().clipAction(clips[0]!).play();
 - **Fog, clipping and tone mapping:** `scene.fog` (`Fog` and `FogExp2`) and materials' `clippingPlanes`, `clipIntersection`, `clipShadows`, `fog` and `toneMapped` import, and the importer installs their code. Three.js clips with a material's own planes only when `renderer.localClippingEnabled` is on, which is off by default; pass that value as `localClipping` (default `true`) to match. The renderer's own settings are on the `WebGLRenderer`, not the scene: `importThreeRendererSettings(threeRenderer, renderer)` copies `toneMapping`, `toneMappingExposure` and its global `clippingPlanes`. Three.js's `ACESFilmicToneMapping` becomes `'aces-filmic'`, the same curve; every Three.js tone mapping but `CustomToneMapping` has its match.
 - **Euler rotations and fixed texture matrices:** Euler `rotation` tracks turn as their keys say, in the object's rotation order, and animated texture values win over a texture's `matrixAutoUpdate: false` matrix.
 
-Cross-origin images need `crossOrigin = 'anonymous'` and CORS headers, or their pixels can't be read. A `<video>` imports as the frame it shows. For other sources, or to upload images your own way, pass `resolveTexture`.
+Cross-origin images need `crossOrigin = 'anonymous'` and CORS headers, or their pixels can't be read. A `<video>` plays when you pass a `renderer`, and otherwise imports as the frame it shows. For other sources, or to upload images your own way, pass `resolveTexture`.
 
 ## Tree-shaking
 
-The core bundle, a lit, shadowed PBR scene with orbit controls, is 26.1 KB gzipped. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
+The core bundle, a lit, shadowed PBR scene with orbit controls, is 28.7 KB gzipped. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
 
 | Feature | How you get it | Adds (gzipped) |
 | --- | --- | ---: |
@@ -647,12 +758,25 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 26.1 KB gzipp
 | Physical shading (clearcoat, sheen, transmission, …) | `physicalMaterial()` | 3.7 KB |
 | Custom shader graphs | `customMaterial()` | 0.1 KB plus your graph |
 | Bump, displacement, light, environment and object-space normal maps, `scene.environment`, environment blending, light and reflection probes | Use one of those maps or add a probe (no call; the code loads on demand) | 4.9 KB, on demand |
-| VSM shadows | `useVSMShadows()` | 1.1 KB |
+| Refraction (transmissive materials show what is behind them) | `useRefraction()` | 0.1 KB, and 3.1 KB on demand |
+| Cube textures in built-in materials | `useCubeMaps()` | 0.7 KB |
+| Live textures (video, canvas) | `createLiveTexture()` | 0.4 KB, and 0.7 KB on demand |
+| Animated AVIF | `createAnimatedAVIF()` | 0.9 KB, and on demand 2.3 KB; where the browser has no decoder for the file, the AVIF decoder below too |
+| VSM shadows | `useVSMShadows()` | 1.7 KB |
+| Per-light shadow map sizes | `useShadowMapSizes()` | 0.3 KB |
+| Cascaded shadows | `useCascadedShadows()` | 0.2 KB, and 1.3 KB on demand |
+| Shadow passes that draw only what they see | `useShadowCulling()` | 0.2 KB |
 | Fog (`linear` and `exp2`) | `useFog()` | 0.4 KB |
+| Rect area lights | `useRectAreaLights()` | 0.3 KB, and 3.1 KB and 6.9 KB (their table) on demand |
+| Rect area light shadows | `useRectAreaLightShadows()` | under 0.1 KB next to rect area lights, and 2.8 KB on demand |
+| A range for lights without one | `useLightCutoff()` | 0.3 KB |
+| Light cookies (`map`) | `useLightCookies()` | 3.0 KB |
+| Clustered lighting | `useClusteredLighting()` | 2.4 KB, and 2.1 KB (the WebGPU compute pass) on demand |
+| Deferred lighting | `useDeferredLighting()` | 3.7 KB |
 | Clipping planes (global, local, intersection, shadows, caps) | `useClippingPlanes()` | 1.2 KB |
-| Selectable tone mapping (`none`, `linear`, `reinhard`, `cineon`, `aces`, `aces-filmic`, `agx`, `neutral`) | `useToneMapping()` | 1.3 KB |
+| Selectable tone mapping (`none`, `linear`, `reinhard`, `cineon`, `aces`, `aces-filmic`, `agx`, `neutral`) | `useToneMapping()` | 1.2 KB |
 | Offscreen render targets (`rgba8unorm`, `rgba16float`) | `createRenderTarget()`, `renderToTarget()` | 0.7 KB |
-| Post-processing (`PostProcessor` + bloom, FXAA, vignette, color grade, tone map) | `ather3d/postprocessing` | 4.4 KB with one pass, 5.7 KB with all of them |
+| Post-processing (`PostProcessor` with ambient occlusion, reflections, depth of field, motion blur, outlines, bloom, tone mapping, temporal antialiasing, SMAA, FXAA, vignette, color grading) | `ather3d/postprocessing` | 4.1 KB, and 0.1–3.2 KB a pass; 11.4 KB with all of them, and up to 3.2 KB on demand |
 | WebXR on WebGL 2 and WebGPU (`WebXRManager`, stereo `renderXR`, controllers) | `ather3d/xr` | 2.5 KB |
 | Background textures (sky, cube or screen image, blur, transform) | `useBackgroundTextures()` | 1.3 KB, and sky or cube backgrounds load the map code on demand |
 | Prefiltered environments | `prefilterEnvironment()` | 4.3 KB |
@@ -675,8 +799,10 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 26.1 KB gzipp
 | Clips as Three.js JSON | `clipToJSON()`, `clipFromJSON()` | 3.0 KB, next to animation |
 | Three.js's old JSON animations | `clipJSONFromLegacy()` | 0.3 KB, next to `clipFromJSON()` |
 | Skeleton helper | `createSkeletonHelper()` | 1.1 KB, next to animation |
-| glTF loading | `loadGLB()`, `loadGLTF()` (the meshopt decoder, KTX2 reader and point code load on demand) | 23.9 KB, and 2.8 KB (meshopt), 0.5 KB (KTX2) and 1.1 KB (files with points) on demand |
-| Three.js scene import (including image-backed textures, cameras, skins, morph targets, lines, points and sprites) | `importThreeScene()` | 23.8 KB, including the map code, the point and wide-line code, and the fog, clipping and tone-mapping code it installs at once |
+| glTF loading | `loadGLB()`, `loadGLTF()` (decoders and the code for points and refraction load on demand) | 24.5 KB, and on demand 6.7 KB (Draco), 10.5 KB (KTX2), 2.8 KB (meshopt), 3.1 KB (transmission), 1.7 KB (points), 3.7 KB (PNG and JPEG outside the browser), 8.0 KB (WebP outside the browser) and 38.3 KB (AVIF outside the browser, plus 11.7 KB for files with layers or without a still picture, 8.0 KB for quantizer matrices, 4.8 KB for film grain or super-resolution and 1.9 KB for HDR and wide-gamut colors) |
+| KTX2 video | `createKTX2Video()` | 0.9 KB, next to glTF loading |
+| Draco and KTX2 decoding in Web Workers | `createDracoDecoder()`, `createBasisTranscoder()` | 2.3 KB, next to glTF loading |
+| Three.js scene import (including image-backed textures, cameras, skins, morph targets, lines, points and sprites) | `importThreeScene()` | 28.6 KB, and on demand 10.0 KB (rect area lights and their table), 3.1 KB (transmission) and 0.7 KB (video), including the map code, the point and wide-line code, and the fog, clipping and tone-mapping code it installs at once |
 | Three.js animation clips | `importThreeAnimations()` | 5.3 KB, next to scene import and animation |
 
 Until you opt in, the renderer warns once and leaves the feature out: VSM falls back to `pcf-soft`, and background textures aren't drawn. The importers opt in for you. Features that load on demand need no opt-in, and the renderer gives no warning while their code loads. Sizes are what an app loads up front, measured with esbuild with code splitting, as most bundlers do by default; on-demand chunks are listed separately. `npm run audit:sizes` measures each row: the cube app with the feature, minus the cube app alone. `npm test` builds example apps and checks that unused shading models, every `use…()` opt-in, prefiltering, animation, the clip tools, clip timing, morph-sequence clips, old-format JSON, Bezier curves and skeleton helper, and the Three.js clip importer are absent from bundles that don't use them. It also checks that the on-demand map code, the glTF decoders and glTF's point code are never loaded up front, that the point and sprite code, and the wide-line code, ship only with apps that draw them, and that the Three.js importer installs the map code synchronously.
@@ -691,16 +817,16 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/math` | `Vec3`/`Quat`/`Mat4`, `[0, 1]` and reverse-Z projections, AABB, frustum, `composeInstanceMatrices` |
 | `ather3d/core` | `ResourceRegistry`, `ResourceHandle`, `SceneNode`, `SceneGraph`, light attachments, material factories (`lambertMaterial`, `phongMaterial`, `toonMaterial`, `matcapMaterial`, `physicalMaterial`, `customMaterial`, …) |
 | `ather3d/hal` | `GraphicsBackend` contract (including `compressedTextureFormats`), `WebGPUBackend`, `WebGL2Backend`, `HeadlessMockBackend` |
-| `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useExtraMaps` (optional: awaits the on-demand map code) |
+| `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, `sampleTexture`, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useRectAreaLights`, `useCubeMaps`, `useExtraMaps` (optional: awaits the on-demand map code) |
 | `ather3d/spatial` | `MeshBVH`, `Raycaster` (triangles, lines, points and sprites), `raycastSprite` |
 | `ather3d/primitives` | `lineGeometry`, `lineIndices`, `pointsGeometry`, `spriteGeometry`, `lineMaterial`, `pointsMaterial`, `spriteMaterial`, `usePrimitives`, `useWideLines` |
-| `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, up to 8 lights, `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useBackgroundTextures`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
-| `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `bloomPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `toneMapPass`, `shaderPass` |
+| `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, any number of lights and shadows (optional `maxLights` and `maxShadowTiles` budgets), `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useShadowMapSizes` (per-light `shadow.mapSize`, with `packShadowTiles`), `useCascadedShadows` (`shadow.cascades`), `useDeferredLighting`, `useBackgroundTextures`, `useRefraction`, `createLiveTexture`, `createAnimatedAVIF`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
+| `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `ssaoPass`, `ssrPass`, `depthOfFieldPass`, `motionBlurPass`, `taaPass`, `outlinePass`, `bloomPass`, `toneMapPass`, `smaaPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `shaderPass`; `drawDepthQuad` for your own |
 | `ather3d/xr` | `WebXRManager` (stereo multi-view `renderXR`, session & input events, controller `SceneNode` pose sync), `xrProjectionToClipSpace` |
 | `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`) |
 | `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
-| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights and the extensions above, with `decodeDraco` / `transcodeBasis` hooks) and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
-| `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes (`uv` to `uv3`), textures and `CubeTexture`s, from pixel data or from images (`<img>`, `ImageBitmap`, canvas or video frame, read back through a 2D canvas; `await whenThreeImagesReady(scene)` first so they have loaded), honoring `flipY` and `anisotropy` (`importThreeTexture`; a custom `resolveTexture` returns images as decoded and the importer flips their UVs for `flipY`), the Basic / Lambert / Phong / Toon / Matcap / Standard / Physical materials (including `alphaMap`, `lightMap`, `bumpMap`, `displacementMap`, separate `roughnessMap`/`metalnessMap`, `specularMap`, `specularIntensityMap`/`specularColorMap`, `gradientMap`, `matcap`, `envMap`, physical maps, UV transforms (`offset`, `repeat`, `rotation`, `center`, or the explicit `matrix` Three.js's glTF loader sets) and `channel`s, `normalMapType`, and Basic / Lambert / Phong `combine`, `reflectivity`, `refractionRatio` and refraction-mapped `envMap`s; it installs the map shader code at once, so imported maps show from the first frame), `Scene.environment`, `Scene.background` (a color, a texture or a cube texture, with `backgroundIntensity`, `backgroundBlurriness`, `backgroundRotation`, and a screen image's UV transform and orientation), the five light kinds, `LightProbe`s, perspective and orthographic cameras, vertex colors, skinned meshes (attached or detached) and morph targets (whole-shape or offset, with vertex colors and names), `Scene.fog` and materials' clipping and tone-mapping settings, and, through `importThreeAnimations()`, animation clips; `importThreeRendererSettings()` copies a `WebGLRenderer`'s tone mapping, exposure and clipping planes. It uses structural typing only and never imports `three`. |
+| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights and the extensions above, with `decodeDraco` / `transcodeBasis` hooks and the `createDracoDecoder` / `createBasisTranscoder` helpers that fill them), `createKTX2Video` and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
+| `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes (`uv` to `uv3`), textures and `CubeTexture`s, from pixel data or from images (`<img>`, `ImageBitmap`, canvas or `VideoFrame`, read back through a 2D canvas, and playing `<video>`s; `await whenThreeImagesReady(scene)` first so they have loaded), honoring `flipY` and `anisotropy` (`importThreeTexture`; a custom `resolveTexture` returns images as decoded and the importer flips their UVs for `flipY`), the Basic / Lambert / Phong / Toon / Matcap / Standard / Physical materials (including `alphaMap`, `lightMap`, `bumpMap`, `displacementMap`, separate `roughnessMap`/`metalnessMap`, `specularMap`, `specularIntensityMap`/`specularColorMap`, `gradientMap`, `matcap`, `envMap`, physical maps, UV transforms (`offset`, `repeat`, `rotation`, `center`, or the explicit `matrix` Three.js's glTF loader sets) and `channel`s, `normalMapType`, and Basic / Lambert / Phong `combine`, `reflectivity`, `refractionRatio` and refraction-mapped `envMap`s; it installs the map shader code at once, so imported maps show from the first frame), `Scene.environment`, `Scene.background` (a color, a texture or a cube texture, with `backgroundIntensity`, `backgroundBlurriness`, `backgroundRotation`, and a screen image's UV transform and orientation), the five light kinds, a `SpotLight`'s `map` (`importThreeScene()`, installing `useLightCookies()`), `RectAreaLight`s (installing `useRectAreaLights()`), `LightProbe`s, perspective and orthographic cameras, vertex colors, skinned meshes (attached or detached) and morph targets (whole-shape or offset, with vertex colors and names), `Scene.fog` and materials' clipping and tone-mapping settings, and, through `importThreeAnimations()`, animation clips; `importThreeRendererSettings()` copies a `WebGLRenderer`'s tone mapping, exposure and clipping planes. It uses structural typing only and never imports `three`. |
 
 The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and works with any ESM bundler or with Node ≥ 20.
 
@@ -708,7 +834,7 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 
 | | ather3d |
 | --- | ---: |
-| Shadowed PBR cube bundle | 78.5 KB minified, 26.1 KB gzipped |
+| Shadowed PBR cube bundle | 85.7 KB minified, 28.9 KB gzipped |
 | Raycast on a 100k-triangle mesh (SAH BVH), per ray | ~0.9 µs |
 | BVH build for a 100k-triangle mesh | ~43 ms |
 | Update a 10,001-node scene with 10 moved nodes (12 nodes visited) | ~0.004 ms |
@@ -717,16 +843,7 @@ Timings are medians and vary by roughly ±20% between runs. For how these compar
 
 ## Not supported yet
 
-- UV sets past `TEXCOORD_3` (a `texCoord` of 4 or more falls back to `TEXCOORD_0`)
-- Screen-space background refraction for transmissive meshes (transmission refracts direct lights with volume absorption and dispersion, and alpha-blends over the scene)
-- A built-in Draco decoder or Basis transcoder (supply your own; see [glTF extensions](#gltf-extensions))
-- More than 8 joints per vertex (each vertex keeps its 8 strongest)
-- Cascaded shadow maps, more than 8 shadow-map tiles per frame, and a shadow resolution per light (one `shadowMapSize` applies to all)
-- More than 8 directional, point and spot lights per frame (extra lights are skipped)
-- Area (rect) lights and light cookies
-- Cube textures outside environment maps and backgrounds
-- Live video textures in the Three.js importer (a `<video>` imports as the frame it shows), and image-backed textures outside the browser (Node has no canvas to read them with; pass pixel data or a `resolveTexture`)
-- Clustered or deferred lighting (planned)
+- Outside the browser, AVIF images with an ICC profile made of lookup tables, or for gray only, are read as sRGB (profiles of curves and a matrix, the usual kind, are converted)
 
 ## Agent devtools (MCP + CodeMode)
 
@@ -745,6 +862,8 @@ See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md) for setup, and [`pack
 
 ## Testing and the local demo
 
-`npm test` runs on a mock backend that never compiles shaders. Run `npm run check:gpu` after changing shaders, lighting or the backends: it opens headless Chrome with WebGPU enabled, compiles every shader variant on both backends, renders light and shadow test scenes and checks their pixels. It also checks that GPU mesh deformation matches the CPU path pixel for pixel (with 4 and 8 joints per vertex), survives a lost WebGL context, and costs less main-thread time, and it prints the timings. It draws BC7, ETC2 and ASTC textures, whichever the device supports, and checks them against the same color uncompressed. Each physical-material texture map is drawn against a texel that switches its feature off, so a map the shader ignores fails. VSM shadows are checked for edge width against the blur radius, for light bleeding where shadows overlap, for a blocker that moved, and for every light kind in the atlas. Point-light shadows (PCF and VSM) are checked across the seams between cube faces. Bump, displacement, light, alpha, roughness, metalness and specular maps each get a scene in which the map must change the pixels, alpha-tested and displaced casters must cast their silhouette (with PCF and VSM shadows, and through `TEXCOORD_1`), a double-sided plane facing the light must cast a shadow and a single-sided one must not (mirrored or not), back faces of double-sided meshes must flip their normal, normal map and bump, mirrored meshes must keep their front faces, object-space normal maps must turn with their mesh and its instances, `envMapCombine` must multiply, mix and add by its weight and refract into what lies behind, a texture seen edge-on must stay sharp with anisotropy and blur without it, and color, sky, cube and screen backgrounds must face, turn, dim, move and blur as set (with or without mipmaps), imported texture transforms must land on the right texels, and environment maps are checked for mirror and rough reflections, rotation, diffuse light on non-metals and unlit reflections. Light probes made from an environment are checked for taking the sky's color rather than the ground's, on Lambert and PBR surfaces, and an even probe must light like ambient light of its color. Local probes must light the tiles near them in place of the scene-wide probe and leave a tile outside them to it, light one long mesh red at one end, blue at the other and gray between, fading per pixel, and average where they overlap. Reflection probes must show a mirror floor the ceiling they captured (then hid), the right way round on both axes and box-projected to where it was, fade out past their box, blur on a rough floor, show `scene.environment` where the capture saw nothing, and normalize where two overlap; a one-sided shell around the probe checks that captures wind their faces right. They must also reflect the same from 8-bit captures, turn and scale with their node, read their own cell whether captures share a layer or not, show a mirror ceiling's reflection of the floor after a second bounce or an update (and not before), follow a changed scene when live, show up when added after the bake, and capture themselves again after a lost WebGL context. `TEXCOORD_2` and `TEXCOORD_3`, toon gradient maps and matcaps (one color per view-space quadrant) each get a scene too. Cube textures are checked face by face, and `prefilterEnvironment()` is checked on the GPU and the CPU for mirror, rotated, rough-metal, dielectric and Lambert lighting against the expected colors, and for agreement between the two paths; a GPU-made cube must come back after a lost WebGL context. It needs Chrome or Chromium (set `CHROME_PATH` to choose one) and a GPU, so it is not part of `npm test`.
+`npm test` runs on a mock backend that never compiles shaders. Run `npm run check:gpu` after changing shaders, lighting or the backends: it opens headless Chrome with WebGPU enabled, compiles every shader variant on both backends, renders light and shadow test scenes and checks their pixels. It also checks that GPU mesh deformation matches the CPU path pixel for pixel (with 4, 8 and 12 joints per vertex), survives a lost WebGL context, and costs less main-thread time, and it prints the timings. Glass must show exactly what is behind it when thin, bend it when thick and blur it when rough, and panes must show through one another as deep as asked; canvases, playing videos and Three.js `VideoTexture`s must show their latest frame the right way up; and the built-in Draco, Basis and JPEG decoders must match their references in Web Workers. KTX2 videos and animated AVIF files must show the right frame at each time, WebP and AVIF textures must load from glTF files, and built-in materials must take each cube face's color and cut-out. It draws BC7, ETC2 and ASTC textures, whichever the device supports, and checks them against the same color uncompressed. Each physical-material texture map is drawn against a texel that switches its feature off, so a map the shader ignores fails. VSM shadows are checked for edge width against the blur radius, for light bleeding where shadows overlap, for a blocker that moved, and for every light kind in the atlas. Point-light shadows (PCF and VSM) are checked across the seams between cube faces. Bump, displacement, light, alpha, roughness, metalness and specular maps each get a scene in which the map must change the pixels, alpha-tested and displaced casters must cast their silhouette (with PCF and VSM shadows, and through `TEXCOORD_1`), a double-sided plane facing the light must cast a shadow and a single-sided one must not (mirrored or not), back faces of double-sided meshes must flip their normal, normal map and bump, mirrored meshes must keep their front faces, object-space normal maps must turn with their mesh and its instances, `envMapCombine` must multiply, mix and add by its weight and refract into what lies behind, a texture seen edge-on must stay sharp with anisotropy and blur without it, and color, sky, cube and screen backgrounds must face, turn, dim, move and blur as set (with or without mipmaps), imported texture transforms must land on the right texels, and environment maps are checked for mirror and rough reflections, rotation, diffuse light on non-metals and unlit reflections. Light probes made from an environment are checked for taking the sky's color rather than the ground's, on Lambert and PBR surfaces, and an even probe must light like ambient light of its color. Local probes must light the tiles near them in place of the scene-wide probe and leave a tile outside them to it, light one long mesh red at one end, blue at the other and gray between, fading per pixel, and average where they overlap. Reflection probes must show a mirror floor the ceiling they captured (then hid), the right way round on both axes and box-projected to where it was, fade out past their box, blur on a rough floor, show `scene.environment` where the capture saw nothing, and normalize where two overlap; a one-sided shell around the probe checks that captures wind their faces right. They must also reflect the same from 8-bit captures, turn and scale with their node, read their own cell whether captures share a layer or not, show a mirror ceiling's reflection of the floor after a second bounce or an update (and not before), follow a changed scene when live, show up when added after the bake, and capture themselves again after a lost WebGL context. `TEXCOORD_2` to `TEXCOORD_11`, toon gradient maps and matcaps (one color per view-space quadrant) each get a scene too. Cube textures are checked face by face, and `prefilterEnvironment()` is checked on the GPU and the CPU for mirror, rotated, rough-metal, dielectric and Lambert lighting against the expected colors, and for agreement between the two paths; a GPU-made cube must come back after a lost WebGL context. It needs Chrome or Chromium (set `CHROME_PATH` to choose one) and a GPU, so it is not part of `npm test`.
 
-To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, lines, points and sprites at `/primitives/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/animation-demos.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.
+The same checks run in any browser on the demo site's **[device test](https://xe3110.github.io/ather3d/device-test/)** page (`/device-test/`): open it on a phone, tablet or another computer to see what passes there, with a report to copy or open as a GitHub issue. Nothing is sent by itself. `?run=both`, `?run=webgpu` or `?run=webgl2` starts right away. If a run is cut short (a phone can close a tab that uses too much memory), the page says at which check. Without a GPU, `npm run check:gpu:software` runs the check on Chrome's software renderer, which takes several minutes.
+
+To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, lines, points and sprites at `/primitives/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, the device test at `/device-test/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/animation-demos.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.

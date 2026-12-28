@@ -94,7 +94,7 @@ const splitBuild = (source, sourcefile = source) => {
 	});
 	const outputs = result.metafile.outputs;
 	const textOf = (rel) => result.outputFiles.find((f) => path.relative(root, f.path) === rel)?.text ?? '';
-	const entry = Object.keys(outputs).find((k) => outputs[k].entryPoint);
+	const entry = Object.keys(outputs).find((k) => outputs[k].entryPoint === sourcefile || outputs[k].entryPoint === `<${sourcefile}>`);
 	if (!entry) throw new Error(`${sourcefile}: entry chunk not found`);
 	const seen = new Set();
 	const visit = (k) => {
@@ -103,10 +103,19 @@ const splitBuild = (source, sourcefile = source) => {
 		for (const imp of outputs[k].imports) if (imp.kind === 'import-statement') visit(imp.path);
 	};
 	visit(entry);
+	// On demand: what the app's code can import(), and theirs (esbuild also writes chunks for import() calls that
+	// tree-shaking removed, which nothing loads).
+	const reachable = new Set();
+	const reach = (k) => {
+		if (reachable.has(k)) return;
+		reachable.add(k);
+		for (const imp of outputs[k].imports) reach(imp.path);
+	};
+	for (const k of seen) reach(k);
 	const join = (keys) => keys.map(textOf).join('\n');
 	return {
 		upFront: join([...seen]),
-		lazy: join(Object.keys(outputs).filter((k) => !seen.has(k))),
+		lazy: join([...reachable].filter((k) => !seen.has(k))),
 		upFrontBytes: [...seen].reduce((n, k) => n + outputs[k].bytes, 0),
 	};
 };
@@ -222,6 +231,143 @@ else ok.push('example bundle without bakeReflectionProbes(): reflection-probe ca
 		}
 	}
 }
+// Each post-processing pass is a module of its own: an app carries the ones it imports, with the shared parts they need, and no others.
+{
+	const PASSES = {
+		bloomPass: ['bloom:down'],
+		fxaaPass: ['lNW'],
+		smaaPass: ['smaa:edges'],
+		ssaoPass: ['ssaoRaw', 'viewPos'],
+		depthOfFieldPass: ['blurOf', 'viewPos'],
+		ssrPass: ['ssr:surfaces', 'viewPos', 'behind('],
+		outlinePass: ['outline:seen', 'viewPos', 'behind('],
+		motionBlurPass: ['motionBlur:', 'viewPos', 'behind(', 'velocityAt'],
+		taaPass: ['taa', 'viewPos', 'behind(', 'velocityAt'],
+	};
+	const all = [...new Set(Object.values(PASSES).flat())];
+	const sizes = [];
+	// What only some meshes need loads on demand, with the passes that draw meshes.
+	const LAZY = { 'moved(': ['ssrPass', 'outlinePass', 'motionBlurPass', 'taaPass'], ':vertices': ['motionBlurPass', 'taaPass'], 'ssr:environment': ['ssrPass'] };
+	for (const [name, own] of [['PostProcessor', []], ...Object.entries(PASSES)]) {
+		const { upFront: text, lazy } = splitBuild({ contents: `export { PostProcessor, ${name === 'PostProcessor' ? '' : name} } from './src/postprocessing/index.ts';` }, 'pass-app.ts');
+		for (const [m, users] of Object.entries(LAZY)) if (text.includes(m) || lazy.includes(m) !== users.includes(name)) errors.push(`an app with only ${name}: ${m} should ${users.includes(name) ? 'load on demand' : 'not be there'}`);
+		const wrong = all.filter((m) => text.includes(m) !== own.includes(m));
+		if (wrong.length) errors.push(`an app with only ${name}: ${wrong.map((m) => `${own.includes(m) ? 'lacks' : 'contains'} ${m}`).join(', ')}`);
+		sizes.push(`${name} ${(text.length / 1024).toFixed(1)}`);
+	}
+	ok.push(`each post-processing pass alone, without the others' code, texture, vertex motion and environment code on demand (KiB minified, with the renderer: ${sizes.join(', ')})`);
+}
+// Rect area lights and their shadows: two modules that load on demand, each only in an app that calls it. The light
+// cutoff and shadow culling: only in an app that calls them. None is in one with clustered lighting alone.
+{
+	const table = /'([A-Za-z0-9+/=]{24})/.exec(readFileSync('src/shading/ltc-table.ts', 'utf8'))[1];
+	const app = (names) => splitBuild({ contents: `import { ${names} } from './src/shading/index.ts'; export { ${names} }; export { Renderer } from './src/renderer/index.ts';` }, 'parts-app.ts');
+	const without = app('useClusteredLighting');
+	const flat = (code) => code.replace(/\s+/g, '');
+	for (const [name, lazy, marks] of [
+		['useRectAreaLights', true, ['ltcEval(', '0.8543985', 'raT2.y', table]],
+		['useRectAreaLightShadows', true, ['fn rectSpan(', 'RectShadowPass']],
+		['useLightCutoff', false, ['/Math.PI;']],
+		['useShadowCulling', false, ['displacementTexture||']],
+	]) {
+		const own = app(name), others = name === 'useRectAreaLightShadows' ? [cubeBuild, without, app('useRectAreaLights')] : name === 'useRectAreaLights' ? [cubeBuild, without, app('useRectAreaLightShadows')] : [cubeBuild, without];
+		if (marks.some((m) => others.some((b) => flat(b.upFront + b.lazy).includes(flat(m))))) errors.push(`${name}: its code is in an app that never calls it`);
+		else if (!marks.every((m) => flat(lazy ? own.lazy : own.upFront).includes(flat(m)))) errors.push(`control failed: an app that calls ${name}() should carry its code`);
+		else if (lazy && marks.some((m) => flat(own.upFront).includes(flat(m)))) errors.push(`${name}: its code loads up front`);
+		else ok.push(`${name}() tree-shaken out of apps that don't call it${lazy ? '; its code loads on demand' : ''}`);
+	}
+}
+// Light cookies: none of their code in an app that never calls useLightCookies().
+{
+	const code = ['textureSampleGrad(cookie', 'cookie(li, ', 'cookieCopy'];
+	const stray = code.filter((m) => cube.includes(m) || cubeBuild.lazy.includes(m));
+	const app = splitBuild({ contents: "import { useLightCookies } from './src/shading/index.ts'; export { useLightCookies }; export { Renderer } from './src/renderer/index.ts';" }, 'cookie-app.ts');
+	if (stray.length) errors.push(`PBR-only example bundle contains light cookie code: ${stray.join(', ')}`);
+	else if (!code.every((m) => app.upFront.includes(m))) errors.push('control failed: a cookie app should carry their code');
+	else ok.push('light cookies tree-shaken out of minimal cube');
+}
+// Cube textures in built-in materials: none of their code in an app that never calls useCubeMaps().
+{
+	const code = 'fn cubeGrad(';
+	const app = splitBuild({ contents: "import { useCubeMaps } from './src/shading/index.ts'; export { useCubeMaps }; export { Renderer } from './src/renderer/index.ts';" }, 'cubemaps-app.ts');
+	if (cube.includes(code) || cubeBuild.lazy.includes(code)) errors.push('PBR-only example bundle contains cube map code');
+	else if (!app.upFront.includes(code)) errors.push('control failed: a useCubeMaps() app should carry its code');
+	else ok.push('cube textures in built-in materials tree-shaken out of minimal cube');
+}
+// Clustered lighting: none of its code in an app that never calls useClusteredLighting().
+{
+	const code = ['clusterOf(', 'clusterLight(', 'cl.z == 1u'];
+	const compute = 'countTrailingZeros(';
+	const stray = [...code, compute].filter((m) => cube.includes(m) || cubeBuild.lazy.includes(m));
+	const app = splitBuild({ contents: "import { useClusteredLighting } from './src/shading/index.ts'; export { useClusteredLighting }; export { Renderer } from './src/renderer/index.ts';" }, 'cluster-app.ts');
+	if (stray.length) errors.push(`PBR-only example bundle contains clustered lighting code: ${stray.join(', ')}`);
+	else if (!code.every((m) => app.upFront.includes(m))) errors.push('control failed: a clustered-lighting app should carry its code');
+	else if (app.upFront.includes(compute) || !app.lazy.includes(compute)) errors.push('the light cluster compute pass should load on demand');
+	else ok.push('clustered lighting tree-shaken out of minimal cube; its compute pass loads on demand');
+}
+// Deferred lighting: none of its code in an app that never calls useDeferredLighting().
+{
+	const code = ['gPack(', 'gDir(', 'usampler2D'];
+	const stray = code.filter((m) => cube.includes(m) || cubeBuild.lazy.includes(m));
+	const app = splitBuild({ contents: "import { useDeferredLighting } from './src/renderer/index.ts'; export { useDeferredLighting }; export { Renderer } from './src/renderer/index.ts';" }, 'deferred-app.ts');
+	if (stray.length) errors.push(`PBR-only example bundle contains deferred lighting code: ${stray.join(', ')}`);
+	else if (!code.every((m) => app.upFront.includes(m))) errors.push('control failed: a deferred-lighting app should carry its code');
+	else ok.push('deferred lighting tree-shaken out of minimal cube');
+}
+// Cascaded shadows: none of their code in an app that never calls useCascadedShadows(), and on demand in one that does.
+{
+	const code = ['tileShadow(', ' part = rest * clamp('];
+	const app = splitBuild({ contents: "import { useCascadedShadows } from './src/renderer/index.ts'; export { useCascadedShadows }; export { Renderer } from './src/renderer/index.ts';" }, 'cascade-app.ts');
+	const stray = code.filter((m) => cube.includes(m) || cubeBuild.lazy.includes(m));
+	if (stray.length) errors.push(`PBR-only example bundle contains cascaded shadow code: ${stray.join(', ')}`);
+	else if (!code.every((m) => app.lazy.includes(m))) errors.push('control failed: a cascaded-shadow app should carry its code');
+	else if (code.some((m) => app.upFront.includes(m))) errors.push('cascaded shadows: their code loads up front');
+	else ok.push('cascaded shadows tree-shaken out of minimal cube; their code loads on demand');
+}
+// Per-light shadow map sizes: the atlas packer only in an app that calls useShadowMapSizes().
+{
+	const marker = 'Math.log2(';
+	const app = splitBuild({ contents: "import { useShadowMapSizes } from './src/renderer/index.ts'; export { useShadowMapSizes }; export { Renderer } from './src/renderer/index.ts';" }, 'mapsize-app.ts');
+	if (cube.includes(marker)) errors.push('example bundle without useShadowMapSizes() contains the shadow tile packer');
+	else if (!app.upFront.includes(marker)) errors.push('control failed: a useShadowMapSizes() app should carry the shadow tile packer');
+	else ok.push('shadow tile packer tree-shaken out of minimal cube');
+}
+// Refraction and live textures: none of their code in an app that uses neither; on demand in one that does, and in
+// apps that load glTF files or Three.js scenes.
+{
+	const GLASS = ['ather3d:refractionBlur', 'RefractionPass'], LIVE = ['ather3d:live', 'requestVideoFrameCallback'];
+	const app = (names) => splitBuild({ contents: `export { Renderer, ${names} } from './src/renderer/index.ts';` }, 'glass-app.ts');
+	const stray = [...GLASS, ...LIVE].filter((m) => cube.includes(m) || cubeBuild.lazy.includes(m));
+	const users = [
+		['useRefraction()', app('useRefraction'), GLASS],
+		['createLiveTexture()', app('createLiveTexture'), LIVE],
+		['loadGLB()', splitBuild({ contents: "export { loadGLB } from './src/gltf/index.ts';" }, 'glass-gltf-app.ts'), GLASS],
+		['importThreeScene()', splitBuild({ contents: "export { importThreeScene } from './src/interop-three/index.ts';" }, 'glass-three-app.ts'), [...GLASS, ...LIVE]],
+	];
+	const wrong = users.filter(([, b, markers]) => markers.some((m) => b.upFront.includes(m) || !b.lazy.includes(m))).map(([name]) => name);
+	if (stray.length) errors.push(`minimal cube bundle contains refraction or live texture code: ${stray.join(', ')}`);
+	else if (wrong.length) errors.push(`refraction and live texture code should load on demand with ${wrong.join(', ')}`);
+	else ok.push('refraction and live textures: none of their code in minimal cube, on demand in apps that use them');
+}
+// Animated AVIF: none of its code without createAnimatedAVIF(), and with it both decoders' code on demand. The code for
+// inter frames and for color conversion loads only for files that need it, so it must be in files of their own.
+{
+	const marker = 'animated-avif', LAZY = ['the AVIF file has no picture', 'the AVIF image is cut short', 'ather3d:live'];
+	const app = splitBuild({ contents: "export { Renderer, createAnimatedAVIF } from './src/renderer/index.ts';" }, 'avif-app.ts');
+	const parts = buildSync({ entryPoints: [path.join(root, 'src/renderer/avif.ts')], bundle: true, splitting: true, minify: true, format: 'esm', write: false, outdir: path.join(root, 'dist/avif-parts'), logLevel: 'silent' }).outputFiles.map((f) => path.basename(f.path));
+	const missing = ['av1-inter', 'av1-qm', 'av1-grain', 'avif-track', 'avif-color'].filter((n) => !parts.some((f) => f.startsWith(n)));
+	if ([marker, ...LAZY].some((m) => cube.includes(m) || cubeBuild.lazy.includes(m))) errors.push('minimal cube bundle contains AVIF code');
+	else if (!app.upFront.includes(marker) || LAZY.some((m) => app.upFront.includes(m) || !app.lazy.includes(m))) errors.push('createAnimatedAVIF() should load its decoders on demand');
+	else if (missing.length) errors.push(`AVIF decoder parts that should load on demand: ${missing.join(', ')}`);
+	else ok.push('animated AVIF: none of its code in minimal cube, decoders on demand in apps that use it');
+}
+// The texture packer (materials past the device's texture units) loads on demand, never up front.
+{
+	const marker = 'sheenRoughness:8';
+	if (cube.includes(marker)) errors.push('minimal cube bundle loads the texture packer up front');
+	else if (!cubeBuild.lazy.includes(marker)) errors.push('control failed: the texture packer should be an on-demand chunk of the minimal cube');
+	else ok.push('texture packer loads on demand, only when a material has more textures than fit');
+}
 // Animation and mesh deformation (CPU and GPU) must tree-shake out of an app that never animates.
 const animationMarkers = ['inverseBindMatrices', 'CUBICSPLINE', 'pingpong', 'MeshDeformPass', 'transformFeedbackVaryings', 'ather3d:morphedColors'].filter((m) => cube.includes(m));
 if (animationMarkers.length) errors.push(`PBR-only example bundle contains animation / deformation code: ${animationMarkers.join(', ')}`);
@@ -263,14 +409,33 @@ const gltfBuild = splitBuild({ contents: "export { loadGLB } from './src/gltf/in
 const POINT_CODE = ['frame.viewport.y * 0.5 / c.w', 'u_cameraUp.xyz * a.y', 'let c = vec4f(c0.xy + q * r * ax'];
 // Wide lines' vertex code (round ends), shadow casters' and segment buffers.
 const WIDE_CODE = ['lq.y - lq.z', 'dd - tot * floor(dd / tot)', 'let h = mix(', '@location(14) dist: vec2f'];
-const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file', ...POINT_CODE];
+const lazyMarkers = ['malformed EXT_meshopt_compression', 'not a KTX2 file', 'k-d trees of bitstream version', 'global codebooks are not supported', 'the PNG image is cut short', 'the WebP image is cut short', 'the AVIF image is cut short', 'the AVIF file has no picture', 'bad Zstandard bitstream', ...POINT_CODE];
 const eager = lazyMarkers.filter((m) => gltfBuild.upFront.includes(m));
 // glTF lines are 1 pixel wide: no wide-line code at all.
 const gltfWide = WIDE_CODE.filter((m) => gltfBuild.upFront.includes(m) || gltfBuild.lazy.includes(m));
 if (gltfWide.length) errors.push(`glTF app carries wide-line code: ${gltfWide.join(', ')}`);
 const lazy = lazyMarkers.filter((m) => gltfBuild.lazy.includes(m));
 if (eager.length || lazy.length !== lazyMarkers.length) errors.push(`glTF app loads on-demand decoders up front: ${eager.join(', ') || 'none'}; on demand: ${lazy.join(', ') || 'none'}`);
-else ok.push(`glTF app: meshopt decoder, KTX2 reader and point vertex code load on demand (${(gltfBuild.upFrontBytes / 1024).toFixed(1)} KiB up front)`);
+else ok.push(`glTF app: meshopt, Draco, Basis, Zstandard, PNG, JPEG, WebP and AVIF decoders, KTX2 reader and point vertex code load on demand (${(gltfBuild.upFrontBytes / 1024).toFixed(1)} KiB up front)`);
+
+// KTX2 videos: their code ships only with apps that play one, and the transcoder still loads on demand.
+{
+	const app = splitBuild({ contents: "export { loadGLB, createKTX2Video } from './src/gltf/index.ts';" }, 'ktx2-video-app.ts');
+	if (gltfBuild.upFront.includes('ktx2-video') || gltfBuild.lazy.includes('ktx2-video')) errors.push('glTF app without createKTX2Video() carries its code');
+	else if (!app.upFront.includes('ktx2-video') || app.upFront.includes('global codebooks are not supported')) errors.push('control failed: a createKTX2Video() app should carry it, and the transcoder on demand');
+	else ok.push(`glTF app without createKTX2Video(): none of its code (+${((app.upFrontBytes - gltfBuild.upFrontBytes) / 1024).toFixed(1)} KiB with it)`);
+}
+
+// The decoder helpers ship only with apps that call createDracoDecoder / createBasisTranscoder.
+{
+	const HELPERS = ['DracoDecoderModule', 'basis_transcoder.wasm'];
+	const without = HELPERS.filter((m) => gltfBuild.upFront.includes(m) || gltfBuild.lazy.includes(m));
+	const withHelpers = splitBuild({ contents: "export { loadGLB, createDracoDecoder, createBasisTranscoder } from './src/gltf/index.ts';" }, 'gltf-decoders-app.ts');
+	const missing = HELPERS.filter((m) => !withHelpers.upFront.includes(m));
+	if (without.length) errors.push(`glTF app without the decoder helpers carries them: ${without.join(', ')}`);
+	else if (missing.length) errors.push(`control failed: the decoder helpers' app lacks ${missing.join(', ')}`);
+	else ok.push(`glTF app without createDracoDecoder / createBasisTranscoder: none of their code (+${((withHelpers.upFrontBytes - gltfBuild.upFrontBytes) / 1024).toFixed(1)} KiB with them)`);
+}
 
 // Point and sprite code ships only with ather3d/primitives' points and sprites, and wide-line code only with wide
 // lines (1-pixel lines need neither).

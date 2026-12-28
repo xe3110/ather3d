@@ -1,7 +1,15 @@
-import type { ClipPlane, MaterialData, SceneFog, ToneMapping } from '../core/index.ts';
+import type { CameraAttachment, ClipPlane, DirectionalLightAttachment, LightShadowOptions, MaterialData, MeshAttachment, PointLightAttachment, SceneFog, SceneNode, SpotLightAttachment, TextureData, ToneMapping, UVSet } from '../core/index.ts';
+import type { AABB, Frustum, Mat4, Vec3 } from '../math/index.ts';
 export type { ToneMapping } from '../core/index.ts';
 export { useFog, useClippingPlanes, useToneMapping, toneMapFunction } from './effects.ts';
+export { useRectAreaLights, useRectAreaLightShadows } from './use-rect-lights.ts';
+export { useLightCutoff } from './light-cutoff.ts';
+export { useShadowCulling } from './shadow-culling.ts';
+export { useLightCookies } from './light-cookies.ts';
+export { useCubeMaps } from './cube-maps.ts';
+export { useClusteredLighting } from './clustered-lights.ts';
 import type { ExtraMapCode, ExtraMapHelpers, createExtraMaps } from './extra-maps.ts';
+import type { GPUTextureRef, GraphicsBackend, TextureDescriptor } from '../hal/index.ts';
 
 export type ShaderDataType = 'f32' | 'i32' | 'u32' | 'bool' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f';
 export type VectorDataType = 'vec2f' | 'vec3f' | 'vec4f';
@@ -29,6 +37,7 @@ export type ShaderNode<T extends ShaderDataType = ShaderDataType> =
 	| { readonly op: 'mix'; readonly type: T; readonly a: ShaderNode<T>; readonly b: ShaderNode<T>; readonly t: ShaderNode<'f32'> }
 	| { readonly op: 'smoothstep'; readonly type: T; readonly edge0: ShaderNode<T>; readonly edge1: ShaderNode<T>; readonly x: ShaderNode<T> }
 	| { readonly op: 'dot'; readonly type: T; readonly left: ShaderNode<VectorDataType>; readonly right: ShaderNode<VectorDataType> }
+	| { readonly op: 'texture'; readonly type: T; readonly slot: 'baseColor' | 'alpha'; readonly value: ShaderNode<'vec2f' | 'vec3f'> }
 	| { readonly op: 'swizzle'; readonly type: T; readonly value: ShaderNode<VectorDataType>; readonly components: string }
 	| { readonly op: 'vec3'; readonly type: T; readonly x: ShaderNode<'f32'>; readonly y: ShaderNode<'f32'>; readonly z: ShaderNode<'f32'> }
 	| { readonly op: 'vec4'; readonly type: T; readonly rgb: ShaderNode<'vec3f'>; readonly a: ShaderNode<'f32'> };
@@ -182,6 +191,14 @@ export function swizzle3(value: ShaderNode<'vec3f' | 'vec4f'>, components: 'xyz'
 	return { op: 'swizzle', type: 'vec3f', value, components };
 }
 
+/**
+ * Reads the custom material's `baseColorTexture` or `alphaTexture`, which the material must have: a 2D texture at a
+ * UV (`vec2f`), or a cube texture along a direction (`vec3f`, any length).
+ */
+export function sampleTexture(slot: 'baseColor' | 'alpha', at: ShaderNode<'vec2f' | 'vec3f'>): ShaderNode<'vec4f'> {
+	return { op: 'texture', type: 'vec4f', slot, value: at };
+}
+
 export function vec3FromScalars(x: ShaderNode<'f32'>, y: ShaderNode<'f32'>, z: ShaderNode<'f32'>): ShaderNode<'vec3f'> {
 	return { op: 'vec3', type: 'vec3f', x, y, z };
 }
@@ -265,11 +282,11 @@ export interface MaterialTextureBinding {
 	readonly slot: MaterialTextureSlot;
 	/** Reuse another active slot's bound GPU texture (for example packed ORM, clearcoat R+G, sheen RGB+A, specular RGB+A, iridescence R+G). */
 	readonly sampleFrom?: MaterialTextureSlot;
-	/** UV attribute set (`0` to `3` for `TEXCOORD_0` to `TEXCOORD_3`, default `0`). */
-	readonly uvSet?: 0 | 1 | 2 | 3;
+	/** UV attribute set (`0` to `11` for `TEXCOORD_0` to `TEXCOORD_11`, default `0`). */
+	readonly uvSet?: UVSet;
 	/** Index into `u_uvTransforms` (`0 .. uvTransformCount - 1`), or `undefined` for identity UV. */
 	readonly uvTransform?: number;
-	/** `envMap` only: the texture is a cube (`texture_cube` / `samplerCube`), sampled by direction. */
+	/** The texture is a cube (`texture_cube` / `samplerCube`), sampled by direction: `envMap`'s, or a custom material's. */
 	readonly cube?: boolean;
 }
 
@@ -344,6 +361,15 @@ export interface MaterialGraph {
 	readonly clipIntersection?: boolean;
 	/** Shade the inside seen through a cut as a flat lid on the clipping plane (`clipCaps`). Needs `doubleSided`. */
 	readonly clipCaps?: boolean;
+	/**
+	 * Add the frame's rect area lights (`useRectAreaLights()`): their diffuse light, or with `'specular'` their
+	 * highlights too, which read the LTC table bound with the pipeline's lookup texture 0.
+	 */
+	readonly rectLights?: 'diffuse' | 'specular';
+	/** Tint lights by their cookies (`useLightCookies()`): the layers of the texture array at lookup texture 1. */
+	readonly cookies?: number;
+	/** Shade only the lights of the pixel's cluster (`useClusteredLighting()`), from the light table. */
+	readonly clustered?: boolean;
 }
 
 export interface MaterialGraphBaseOptions {
@@ -548,6 +574,8 @@ function emitExpr(node: ShaderNode<ShaderDataType>, target: 'wgsl' | 'glsl'): st
 			return `dot(${emitExpr(node.left, target)}, ${emitExpr(node.right, target)})`;
 		case 'swizzle':
 			return `(${emitExpr(node.value, target)}).${node.components}`;
+		case 'texture':
+			return target === 'wgsl' ? `textureSample(${node.slot}Tex, ${node.slot}Sampler, ${emitExpr(node.value, target)})` : `texture(u_${node.slot}Tex, ${emitExpr(node.value, target)})`;
 		case 'vec3': {
 			const ctor = target === 'wgsl' ? 'vec3f' : 'vec3';
 			return `${ctor}(${emitExpr(node.x, target)}, ${emitExpr(node.y, target)}, ${emitExpr(node.z, target)})`;
@@ -583,6 +611,7 @@ function collectUniforms(node: ShaderNode<ShaderDataType> | undefined, out: Map<
 		case 'abs':
 		case 'normalize':
 		case 'swizzle':
+		case 'texture':
 			collectUniforms(node.value, out);
 			break;
 		case 'pow':
@@ -634,25 +663,18 @@ function assertMaterialUniforms(graph: MaterialGraph): void {
 
 // ---- Frame uniforms & lights ----
 
-/** Most direct (directional, point, spot) lights shaded per frame. Ambient and hemisphere lights and light probes are unlimited. */
-export const MAX_LIGHTS = 8;
-
-/** Most shadow-map tiles packed into the shadow atlas per frame (1 per directional/spot light, 6 per point light). */
-export const MAX_SHADOW_TILES = 8;
-
 /** Most global (or per-material local) clipping planes evaluated per draw. */
 export const MAX_CLIP_PLANES = 6;
 
 /**
- * Float offsets into the frame uniform block (`FrameUniforms` in WGSL, `u_*` uniforms in GLSL).
- * Each light takes 4 vec4s starting at `lights + i * 16`:
- * `[position.xyz, type]`, `[direction.xyz, range]`, `[color × intensity, decay]`, `[cosOuter, cosInner, shadowStart, shadowCount]`.
- * Light type is `0` directional, `1` point, `2` spot.
+ * Float offsets into the frame uniform block (`FrameUniforms` in WGSL, `u_*` uniforms in GLSL). The frame's lights
+ * and shadow tiles are not in it: they are in the light table (`setLightData()`), so there is no fixed cap on either.
  */
 export const FRAME_LAYOUT = {
 	viewProj: 0,
 	lightViewProj: 16,
 	cameraPos: 32,
+	/** How many directional, point and spot lights the light table holds; rect area lights follow them. */
 	lightCount: 35,
 	ambientColor: 36,
 	shadowBias: 39,
@@ -661,43 +683,49 @@ export const FRAME_LAYOUT = {
 	groundColor: 44,
 	shadowFilter: 47,
 	/**
-	 * `[1 / atlasWidth, 1 / atlasHeight, shadowTileCount, w]`. `w` is 0, except with VSM: light bleeding
-	 * reduction in the main pass, the tile's 1 / far in the moment pass, 0 or 1 (blur direction) in the blur passes.
+	 * `[1 / atlasWidth, 1 / atlasHeight, 0, w]`. `w` is 0, except with VSM: light bleeding reduction in the main
+	 * pass, the tile's 1 / far in the moment pass, 0 or 1 (blur direction) in the blur passes.
 	 */
 	shadowParams: 48,
-	lights: 52,
-	/** Per-tile light view-projection matrices (`MAX_SHADOW_TILES` × `mat4x4f`). */
-	shadowMatrices: 52 + MAX_LIGHTS * 16,
-	/** Per-tile atlas UV rects `[uOffset, vOffset, uScale, vScale]`. */
-	shadowRects: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 16,
-	/** Per-tile shadow params `[bias (VSM: blur radius in texels), normalBias, 1 / far (0 when orthographic), intensity]`. */
-	shadowMeta: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 20,
-	/** The camera's unit right vector (world space, `w` = 0). Last in the block, so shaders written before it still match. */
-	cameraRight: 52 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	/** The camera's unit right vector (world space, `w` = 0). */
+	cameraRight: 52,
 	/** The camera's unit up vector (world space, `w` = 0). */
-	cameraUp: 56 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	cameraUp: 56,
 	/**
 	 * The scene's light probes, summed: 9 `vec4`s, each the RGB factor of one term of `[1, y, z, x, xy, yz, 3z² − 1, xz, x² − y²]`
 	 * (the unit normal's components), so that the sum is the probes' irradiance ÷ π.
 	 */
-	probe: 60 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	probe: 60,
 	/**
 	 * `[width, height, projection, pixels a world unit]`: the size in pixels of what the pass draws into; 0 for an
 	 * orthographic camera, 1 for a perspective one and 2 for a reverse-Z perspective one; and how many pixels a world
 	 * unit spans at depth 1 (perspective) or anywhere (orthographic). Points and lines read it to size themselves,
 	 * and their shadow casters, drawn with the camera's `viewProj` still in the block, to cast shadows of that size.
 	 */
-	viewport: 96 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	viewport: 96,
+	/** `[the light table's first shadow-tile texel, shadow tiles, the cluster grid's first texel or 0, how far behind an orthographic camera cameraPos is]`. */
+	lightTable: 100,
 	/**
 	 * What `useFog()`, `useToneMapping()` and `useClippingPlanes()` fill in (`FrameUniforms.fx`, GLSL `u_fx`, 9 `vec4`s,
 	 * declared once one of them is installed): `[fog r, g, b, mode]` (mode 0 off, 1 linear, 2 exp2),
 	 * `[fog near, far, density, tone-mapping exposure]`, the 6 global clipping planes `[nx, ny, nz, constant]`, and
-	 * `[their count, 0, 0, 0]`.
+	 * `[their count, rect area lights, 0, 0]`.
 	 */
-	effects: 100 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
-	/** Total floats (456 floats = 1824 bytes). */
-	size: 136 + MAX_LIGHTS * 16 + MAX_SHADOW_TILES * 24,
+	effects: 104,
+	/** Total floats. */
+	size: 140,
 } as const;
+
+/**
+ * Texels to a row of the light table: rgba32float, read by `lightTexel(i)` in the shaders. Each light takes 4 texels
+ * from `i * 4`: `[position.xyz, type]`, `[direction.xyz, range]`, `[color × intensity, decay]`, `[cosOuter, cosInner,
+ * shadowStart, shadowCount (negative: cascades)]`, with type `0` directional, `1` point, `2` spot. `useRectAreaLights()` puts rect lights
+ * after the others: `[center.xyz, 3]`, `[half width.xyz, half height.x]`, `[color × intensity, half height.y]`,
+ * `[half height.z, shadow near, first of its 2 shadow tiles (-1 for none), 2]`. Shadow tile `t` takes 6 texels from
+ * `lightTable.x + t * 6`: its view-projection (4 columns), its atlas rect `[uOffset, vOffset, uScale, vScale]` and
+ * `[bias (VSM: blur radius in texels), normalBias, 1 / far (-1 / far when orthographic), intensity]`.
+ */
+export const LIGHT_TABLE_WIDTH = 1024;
 
 const frameWGSL = (): string => `struct FrameUniforms {
   viewProj: mat4x4f,
@@ -711,31 +739,39 @@ const frameWGSL = (): string => `struct FrameUniforms {
   groundColor: vec3f,
   shadowFilter: f32,
   shadowParams: vec4f,
-  lights: array<vec4f, ${MAX_LIGHTS * 4}>,
-  shadowMatrices: array<mat4x4f, ${MAX_SHADOW_TILES}>,
-  shadowRects: array<vec4f, ${MAX_SHADOW_TILES}>,
-  shadowMeta: array<vec4f, ${MAX_SHADOW_TILES}>,
   cameraRight: vec4f,
   cameraUp: vec4f,
   probe: array<vec4f, 9>,
-  viewport: vec4f,${effects.length ? '\n  fx: array<vec4f, 9>,' : ''}
+  viewport: vec4f,
+  lightTable: vec4f,${effects.length ? '\n  fx: array<vec4f, 9>,' : ''}
 }`;
+
+/** The light table (`LIGHT_TABLE_WIDTH`) and its readers; a shader that declares it reads it. */
+const LIGHT_TABLE_WGSL = `@group(0) @binding(3) var lightData: texture_2d<f32>;
+fn lightTexel(i: u32) -> vec4f { return textureLoad(lightData, vec2u(i & 1023u, i >> 10u), 0); }
+fn tileTexel(t: u32, k: u32) -> vec4f { return lightTexel(u32(frame.lightTable.x) + t * 6u + k); }
+`;
+const LIGHT_TABLE_GLSL = `precision highp int;
+uniform highp sampler2D u_lightData;
+vec4 lightTexel(int i) { return texelFetch(u_lightData, ivec2(i & 1023, i >> 10), 0); }
+vec4 tileTexel(int t, int k) { return lightTexel(int(u_lightTable.x) + t * 6 + k); }
+`;
 
 const LIGHT_HELPERS_WGSL = `// xyz: unit vector toward the light; w: distance falloff × spot cone.
 fn lightSample(i: u32, p: vec3f) -> vec4f {
-  let a = frame.lights[i * 4u];
-  let b = frame.lights[i * 4u + 1u];
+  let a = lightTexel(i * 4u);
+  let b = lightTexel(i * 4u + 1u);
   if (a.w < 0.5) { return vec4f(-b.xyz, 1.0); }
   let toL = a.xyz - p;
   let d = max(length(toL), 0.0001);
   let L = toL / d;
-  var att = 1.0 / max(pow(d, frame.lights[i * 4u + 2u].w), 0.01);
+  var att = 1.0 / max(pow(d, lightTexel(i * 4u + 2u).w), 0.01);
   if (b.w > 0.0) {
     let r = clamp(1.0 - pow(d / b.w, 4.0), 0.0, 1.0);
     att = att * r * r;
   }
   if (a.w > 1.5) {
-    let c = frame.lights[i * 4u + 3u];
+    let c = lightTexel(i * 4u + 3u);
     att = att * smoothstep(c.x, c.y, dot(-L, b.xyz));
   }
   return vec4f(L, att);
@@ -754,15 +790,15 @@ fn primaryLightDir(p: vec3f) -> vec3f {
  * one normal bias and far plane, so the offset is computed from its first tile.
  */
 const SHADOW_HEAD_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 {
-  let lc = frame.lights[li * 4u + 3u];
+  let lc = lightTexel(li * 4u + 3u);
   if (lc.z < 0.0) { return 1.0; }
   var ti = u32(lc.z);
-  let firstMeta = frame.shadowMeta[ti];
+  let firstMeta = tileTexel(ti, 5u);
   var offset = firstMeta.y;
-  if (firstMeta.z > 0.0) { offset = offset * length(frame.lights[li * 4u].xyz - p); }
+  if (firstMeta.z > 0.0) { offset = offset * length(lightTexel(li * 4u).xyz - p); }
   let q = p + N * offset;
   if (lc.w > 1.5) {
-    let d = q - frame.lights[li * 4u].xyz;
+    let d = q - lightTexel(li * 4u).xyz;
     let ad = abs(d);
     var face = 0u;
     if (ad.x >= ad.y && ad.x >= ad.z) {
@@ -774,13 +810,13 @@ const SHADOW_HEAD_WGSL = `fn shadowFactor(li: u32, p: vec3f, N: vec3f) -> f32 {
     }
     ti = ti + face;
   }
-  let tileMeta = frame.shadowMeta[ti];
-  let lp = frame.shadowMatrices[ti] * vec4f(q, 1.0);
+  let tileMeta = tileTexel(ti, 5u);
+  let lp = mat4x4f(tileTexel(ti, 0u), tileTexel(ti, 1u), tileTexel(ti, 2u), tileTexel(ti, 3u)) * vec4f(q, 1.0);
   if (lp.w <= 0.0) { return 1.0; }
   let ndc = lp.xyz / lp.w;
   let local = vec3f(ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5, 0.5), ndc.z);
   if (any(local < vec3f(0.0)) || any(local > vec3f(1.0))) { return 1.0; }
-  let rect = frame.shadowRects[ti];
+  let rect = tileTexel(ti, 4u);
   let texel = frame.shadowParams.xy;
   let uvMin = rect.xy + texel * 0.5;
   let uvMax = rect.xy + rect.zw - texel * 0.5;
@@ -811,28 +847,25 @@ uniform float u_shadowLight;
 uniform vec3 u_groundColor;
 uniform float u_shadowFilter;
 uniform vec4 u_shadowParams;
-uniform vec4 u_lights[${MAX_LIGHTS * 4}];
-uniform mat4 u_shadowMatrices[${MAX_SHADOW_TILES}];
-uniform vec4 u_shadowRects[${MAX_SHADOW_TILES}];
-uniform vec4 u_shadowMeta[${MAX_SHADOW_TILES}];
 uniform vec4 u_cameraRight;
 uniform vec4 u_cameraUp;
-uniform vec4 u_viewport;${effects.length ? '\nuniform vec4 u_fx[9];' : ''}`;
+uniform vec4 u_viewport;
+uniform vec4 u_lightTable;${effects.length ? '\nuniform vec4 u_fx[9];' : ''}`;
 
 const LIGHT_HELPERS_GLSL = `vec4 lightSample(int i, vec3 p) {
-  vec4 a = u_lights[i * 4];
-  vec4 b = u_lights[i * 4 + 1];
+  vec4 a = lightTexel(i * 4);
+  vec4 b = lightTexel(i * 4 + 1);
   if (a.w < 0.5) return vec4(-b.xyz, 1.0);
   vec3 toL = a.xyz - p;
   float d = max(length(toL), 0.0001);
   vec3 L = toL / d;
-  float att = 1.0 / max(pow(d, u_lights[i * 4 + 2].w), 0.01);
+  float att = 1.0 / max(pow(d, lightTexel(i * 4 + 2).w), 0.01);
   if (b.w > 0.0) {
     float r = clamp(1.0 - pow(d / b.w, 4.0), 0.0, 1.0);
     att *= r * r;
   }
   if (a.w > 1.5) {
-    vec4 c = u_lights[i * 4 + 3];
+    vec4 c = lightTexel(i * 4 + 3);
     att *= smoothstep(c.x, c.y, dot(-L, b.xyz));
   }
   return vec4(L, att);
@@ -845,15 +878,15 @@ vec3 primaryLightDir(vec3 p) {
 }`;
 
 const SHADOW_HEAD_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
-  vec4 lc = u_lights[li * 4 + 3];
+  vec4 lc = lightTexel(li * 4 + 3);
   if (lc.z < 0.0) return 1.0;
   int ti = int(lc.z);
-  vec4 firstMeta = u_shadowMeta[ti];
+  vec4 firstMeta = tileTexel(ti, 5);
   float offset = firstMeta.y;
-  if (firstMeta.z > 0.0) offset *= length(u_lights[li * 4].xyz - p);
+  if (firstMeta.z > 0.0) offset *= length(lightTexel(li * 4).xyz - p);
   vec3 q = p + N * offset;
   if (lc.w > 1.5) {
-    vec3 d = q - u_lights[li * 4].xyz;
+    vec3 d = q - lightTexel(li * 4).xyz;
     vec3 ad = abs(d);
     int face = 0;
     if (ad.x >= ad.y && ad.x >= ad.z) {
@@ -865,12 +898,12 @@ const SHADOW_HEAD_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
     }
     ti += face;
   }
-  vec4 tileMeta = u_shadowMeta[ti];
-  vec4 lp = u_shadowMatrices[ti] * vec4(q, 1.0);
+  vec4 tileMeta = tileTexel(ti, 5);
+  vec4 lp = mat4(tileTexel(ti, 0), tileTexel(ti, 1), tileTexel(ti, 2), tileTexel(ti, 3)) * vec4(q, 1.0);
   if (lp.w <= 0.0) return 1.0;
   vec3 local = lp.xyz / lp.w * 0.5 + 0.5;
   if (any(lessThan(local, vec3(0.0))) || any(greaterThan(local, vec3(1.0)))) return 1.0;
-  vec4 rect = u_shadowRects[ti];
+  vec4 rect = tileTexel(ti, 4);
   vec2 texel = u_shadowParams.xy;
   vec2 uvMin = rect.xy + texel * 0.5;
   vec2 uvMax = rect.xy + rect.zw - texel * 0.5;
@@ -905,7 +938,7 @@ export interface VSMShaders {
 	readonly wgsl: string;
 	/** Main-pass `shadowFactor` and its moment-atlas sampler (GLSL 300 es). */
 	readonly glsl: string;
-	/** Moment pass: writes depth and depth² of every shadow caster into the moment atlas. */
+	/** Moment pass: writes the depth (and 0, its variance) of every shadow caster into the moment atlas. */
 	readonly depth: ShaderSources;
 	/** One direction of the separable blur over the moment atlas, kept inside each tile. */
 	readonly blur: ShaderSources;
@@ -932,27 +965,49 @@ uniform mat4 u_modelMatrix;
 `;
 
 /**
- * Variance shadow map shaders. Each shadow tile stores depth and depth² (16-bit float), which are
+ * Variance shadow map shaders. Each shadow tile stores depth and its variance, which are
  * blurred, and the shadow is estimated from them with Chebyshev's inequality: wide, smooth penumbras
  * at a fixed cost. Pass the result to `compileToWGSL` / `compileToGLSL300` to sample them.
  */
 export function createVSMShaders(): VSMShaders {
+	// Each texel holds a depth and the variance around it, as the bits of 32-bit floats: every WebGL 2 device can draw
+	// to integer textures, and to float ones only some. Averages are taken of differences from one of the depths, as
+	// depth² - depth² would lose the variance of a deep map to rounding.
+	const load = (w: boolean, at: string): string => (w ? `bitcast<vec2f>(textureLoad(shadowMap, ${at}, 0).xy)` : `uintBitsToFloat(texelFetch(u_shadowMap, ${at}, 0).xy)`);
+	// The moments at an atlas uv, from the 4 texels around it. The variance's floor hides rounding up to about a quarter
+	// unit of depth, whatever the map's depth past 60, `1 / |z|`.
+	const helpers = (w: boolean): string => {
+		const v2 = w ? 'vec2f' : 'vec2', v4 = w ? 'vec4f' : 'vec4', iv = w ? 'vec2i' : 'ivec2';
+		const d = (type: string, name: string) => `  ${w ? 'let' : type} ${name} =`;
+		return `${w ? 'fn moments(uv: vec2f) -> vec2f {\n  _ = shadowSampler;' : 'vec2 moments(vec2 uv) {'}
+${d('vec2', 't')} uv / ${w ? 'frame.' : 'u_'}shadowParams.xy - 0.5;
+${d('ivec2', 'i')} ${iv}(floor(t));
+${d('vec2', 'f')} t - floor(t);
+${['a', 'b', 'c', 'd'].map((n, k) => `${d('vec2', n)} ${load(w, `i + ${iv}(${k & 1}, ${k >> 1})`)};`).join('\n')}
+${d('vec4', 'w')} ${v4}(1.0 - f.x, f.x, 1.0 - f.x, f.x) * ${v4}(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+${d('vec4', 'x')} ${v4}(a.x, b.x, c.x, d.x) - a.x;
+${d('float', 'm')} dot(w, x);
+  return ${v2}(a.x + m, dot(w, x * x + ${v4}(a.y, b.y, c.y, d.y)) - m * m);
+}
+${w ? 'fn momentVariance(m: vec2f, z: f32) -> f32' : 'float momentVariance(vec2 m, float z)'} { return max(m.y, min(0.072 * z * z, 0.00002)); }
+`;
+	};
 	return {
 		// Depth: ortho tiles store clip z, perspective tiles eye depth / far (`shadowMeta.z` = 1 / far).
 		// Light bleeding reduction (`shadowParams.w` in the main pass) cuts off the low end of the estimate.
-		wgsl: `@group(0) @binding(1) var shadowMap: texture_2d<f32>;
+		wgsl: `@group(0) @binding(1) var shadowMap: texture_2d<u32>;
 @group(0) @binding(2) var shadowSampler: sampler;
-${SHADOW_HEAD_WGSL}  let m = textureSampleLevel(shadowMap, shadowSampler, clamp(baseUV, uvMin, uvMax), 0.0).xy;
+${helpers(true)}${SHADOW_HEAD_WGSL}  let m = moments(clamp(baseUV, uvMin, uvMax));
   let e = select(lp.z, lp.w * tileMeta.z, tileMeta.z > 0.0) - m.x;
-  let v = max(m.y - m.x * m.x, 0.00002);
+  let v = momentVariance(m, tileMeta.z);
   let b = frame.shadowParams.w;
   let lit = select(clamp((v / (v + e * e) - b) / (1.0 - b), 0.0, 1.0), 1.0, e <= 0.0);
   return mix(1.0 - tileMeta.w, 1.0, lit);
 }`,
-		glsl: `uniform sampler2D u_shadowMap;
-${SHADOW_HEAD_GLSL}  vec2 m = textureLod(u_shadowMap, clamp(baseUV, uvMin, uvMax), 0.0).xy;
+		glsl: `uniform highp usampler2D u_shadowMap;
+${helpers(false)}${SHADOW_HEAD_GLSL}  vec2 m = moments(clamp(baseUV, uvMin, uvMax));
   float e = (tileMeta.z > 0.0 ? lp.w * tileMeta.z : lp.z) - m.x;
-  float v = max(m.y - m.x * m.x, 0.00002);
+  float v = momentVariance(m, tileMeta.z);
   float b = u_shadowParams.w;
   float lit = e <= 0.0 ? 1.0 : clamp((v / (v + e * e) - b) / (1.0 - b), 0.0, 1.0);
   return mix(1.0 - tileMeta.w, 1.0, lit);
@@ -980,8 +1035,8 @@ fn vs_shadow(in: VSIn) -> VSOut {
   return VSOut(c, select(c.z, c.w * k, k > 0.0));
 }
 @fragment
-fn fs_shadow(in: VSOut) -> @location(0) vec4f {
-  return vec4f(in.d, in.d * in.d, 0.0, 1.0);
+fn fs_shadow(in: VSOut) -> @location(0) vec4u {
+  return vec4u(bitcast<u32>(in.d), 0u, 0u, 1u);
 }`,
 			glslVertex: `${SHADOW_VS_GLSL}uniform vec4 u_shadowParams;
 out float v_d;
@@ -994,38 +1049,50 @@ void main() {
 			glslFragment: `#version 300 es
 precision highp float;
 in float v_d;
-out vec4 fragColor;
+out highp uvec4 fragColor;
 void main() {
-  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);
+  fragColor = uvec4(floatBitsToUint(v_d), 0u, 0u, 1u);
 }`,
 		},
 		// A fullscreen triangle through the (identity) model matrix. `shadowParams.w` is 0 for the
 		// horizontal pass and 1 for the vertical one; each tile's blur radius in texels is `shadowMeta.x`.
 		blur: {
-			wgsl: `${shadowPassHeadWGSL()}@group(0) @binding(1) var shadowMap: texture_2d<f32>;
+			wgsl: `${shadowPassHeadWGSL()}@group(0) @binding(1) var shadowMap: texture_2d<u32>;
 @group(0) @binding(2) var shadowSampler: sampler;
-@vertex
+${LIGHT_TABLE_WGSL}@vertex
 fn vs_shadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
   return obj.modelMatrix * vec4f(pos, 1.0);
 }
 @fragment
-fn fs_shadow(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+fn fs_shadow(@builtin(position) fc: vec4f) -> @location(0) vec4u {
   let texel = frame.shadowParams.xy;
-  let tile = frame.shadowRects[0].zw;
   let uv = fc.xy * texel;
-  let cell = floor(uv / tile);
-  let lo = cell * tile + texel * 0.5;
-  let hi = lo + tile - texel;
-  let radius = frame.shadowMeta[min(u32(cell.y * round(1.0 / tile.x) + cell.x), ${MAX_SHADOW_TILES - 1}u)].x;
-  let st = select(vec2f(texel.x, 0.0), vec2f(0.0, texel.y), frame.shadowParams.w > 0.5) * radius * 0.25;
+  // The tile this texel is in, whatever its size and place in the atlas.
+  var lo = vec2f(0.0);
+  var hi = vec2f(1.0);
+  var radius = 0.0;
+  for (var i = 0u; i < u32(frame.lightTable.y); i = i + 1u) {
+    let r = tileTexel(i, 4u);
+    if (all(uv >= r.xy) && all(uv < r.xy + r.zw)) {
+      lo = r.xy / texel + 0.5;
+      hi = (r.xy + r.zw) / texel - 0.5;
+      radius = tileTexel(i, 5u).x;
+    }
+  }
+  _ = shadowSampler;
+  let dir = select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), frame.shadowParams.w > 0.5);
+  let mid = ${load(true, 'vec2i(fc.xy)')}.x;
   var m = vec2f(0.0);
   var w = 0.0;
   for (var i = -4; i <= 4; i = i + 1) {
     let k = exp(-f32(i * i) * 0.125);
-    m = m + k * textureSampleLevel(shadowMap, shadowSampler, clamp(uv + st * f32(i), lo, hi), 0.0).xy;
+    let q = ${load(true, 'vec2i(clamp(fc.xy + dir * round(f32(i) * radius * 0.25), lo, hi))')};
+    let x = q.x - mid;
+    m = m + k * vec2f(x, x * x + q.y);
     w = w + k;
   }
-  return vec4f(m / w, 0.0, 1.0);
+  m = m / w;
+  return vec4u(bitcast<vec2u>(vec2f(mid + m.x, m.y - m.x * m.x)), 0u, 1u);
 }`,
 			glslVertex: `#version 300 es
 precision highp float;
@@ -1037,25 +1104,35 @@ void main() {
 			glslFragment: `#version 300 es
 precision highp float;
 ${frameGLSL()}
-uniform sampler2D u_shadowMap;
-out vec4 fragColor;
+uniform highp usampler2D u_shadowMap;
+${LIGHT_TABLE_GLSL}out highp uvec4 fragColor;
 void main() {
   vec2 texel = u_shadowParams.xy;
-  vec2 tile = u_shadowRects[0].zw;
   vec2 uv = gl_FragCoord.xy * texel;
-  vec2 cell = floor(uv / tile);
-  vec2 lo = cell * tile + texel * 0.5;
-  vec2 hi = lo + tile - texel;
-  float radius = u_shadowMeta[min(int(cell.y * round(1.0 / tile.x) + cell.x), ${MAX_SHADOW_TILES - 1})].x;
-  vec2 st = (u_shadowParams.w > 0.5 ? vec2(0.0, texel.y) : vec2(texel.x, 0.0)) * radius * 0.25;
+  vec2 lo = vec2(0.0);
+  vec2 hi = vec2(1.0);
+  float radius = 0.0;
+  for (int i = 0; i < int(u_lightTable.y); i++) {
+    vec4 r = tileTexel(i, 4);
+    if (all(greaterThanEqual(uv, r.xy)) && all(lessThan(uv, r.xy + r.zw))) {
+      lo = r.xy / texel + 0.5;
+      hi = (r.xy + r.zw) / texel - 0.5;
+      radius = tileTexel(i, 5).x;
+    }
+  }
+  vec2 dir = u_shadowParams.w > 0.5 ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
+  float mid = ${load(false, 'ivec2(gl_FragCoord.xy)')}.x;
   vec2 m = vec2(0.0);
   float w = 0.0;
   for (int i = -4; i <= 4; i++) {
     float k = exp(-float(i * i) * 0.125);
-    m += k * textureLod(u_shadowMap, clamp(uv + st * float(i), lo, hi), 0.0).xy;
+    vec2 q = ${load(false, 'ivec2(clamp(gl_FragCoord.xy + dir * roundEven(float(i) * radius * 0.25), lo, hi))')};
+    float x = q.x - mid;
+    m += k * vec2(x, x * x + q.y);
     w += k;
   }
-  fragColor = vec4(m / w, 0.0, 1.0);
+  m /= w;
+  fragColor = uvec4(floatBitsToUint(vec2(mid + m.x, m.y - m.x * m.x)), 0u, 1u);
 }`,
 		},
 	};
@@ -1066,7 +1143,7 @@ void main() {
  * reading a radiance cube bound as the pass input. `shadowParams` holds `[face, roughness, source face size,
  * this level's size]`. Roughness 0 copies the radiance; above 0 it is the GGX-filtered radiance (64 Hammersley
  * samples, each from the source mip whose texel matches its solid angle); below 0 the level is diffuse
- * irradiance ÷ π from the 9 spherical-harmonic terms in `lights[0..8]` (premultiplied by the renderer); below
+ * irradiance ÷ π from the 9 spherical-harmonic terms in `probe[0..8]` (premultiplied by the renderer); below
  * -1.5 it averages the (source size ÷ level size)² source texels under each texel, to make a mip chain.
  * `cameraRight.xy` offsets the face's first texel within the target (0 for a cube face; the reflection-probe atlas
  * draws each face into a cell, with a one-texel border of the neighboring faces). RGBA all through: alpha carries
@@ -1090,9 +1167,9 @@ fn src(n: vec3f, lod: f32) -> vec4f {
 }
 fn prefilter(n: vec3f, p: vec4f) -> vec4f {
   if (p.y < 0.0) {
-    return vec4f(max(frame.lights[0].rgb + frame.lights[1].rgb * n.y + frame.lights[2].rgb * n.z + frame.lights[3].rgb * n.x
-      + frame.lights[4].rgb * (n.x * n.y) + frame.lights[5].rgb * (n.y * n.z) + frame.lights[6].rgb * (3.0 * n.z * n.z - 1.0)
-      + frame.lights[7].rgb * (n.x * n.z) + frame.lights[8].rgb * (n.x * n.x - n.y * n.y), vec3f(0.0)), 1.0);
+    return vec4f(max(frame.probe[0].rgb + frame.probe[1].rgb * n.y + frame.probe[2].rgb * n.z + frame.probe[3].rgb * n.x
+      + frame.probe[4].rgb * (n.x * n.y) + frame.probe[5].rgb * (n.y * n.z) + frame.probe[6].rgb * (3.0 * n.z * n.z - 1.0)
+      + frame.probe[7].rgb * (n.x * n.z) + frame.probe[8].rgb * (n.x * n.x - n.y * n.y), vec3f(0.0)), 1.0);
   }
   if (p.y == 0.0) { return src(n, 0.0); }
   let a2: f32 = p.y * p.y * p.y * p.y;
@@ -1170,6 +1247,7 @@ void main() {
 		glslFragment: `#version 300 es
 precision highp float;
 ${frameGLSL()}
+uniform vec4 u_probe[9];
 uniform samplerCube u_shadowMap;
 out vec4 fragColor;
 float radicalInverse(uint b) {
@@ -1213,7 +1291,7 @@ export interface ShadingModelDef {
 export interface ResolvedSlot {
 	readonly slot: MaterialTextureSlot;
 	readonly source: MaterialTextureSlotMeta;
-	readonly uvSet: 0 | 1 | 2 | 3;
+	readonly uvSet: UVSet;
 	readonly uvTransform: number | undefined;
 	readonly cube: boolean;
 }
@@ -1222,7 +1300,7 @@ export interface ResolvedSlot {
 export interface ResolvedTextures {
 	readonly bySlot: ReadonlyMap<MaterialTextureSlot, ResolvedSlot>;
 	readonly declared: readonly MaterialTextureSlotMeta[];
-	/** Bit `k` set: some slot reads `TEXCOORD_k` (k = 1..3). */
+	/** Bit `k` set: some slot reads `TEXCOORD_k` (k = 1..3); bit 5: one past 3. */
 	readonly uvSets: number;
 	readonly uvTransformCount: number;
 	/** The shader reads vertex colors. */
@@ -1288,11 +1366,11 @@ function resolveGraphTextures(graph: MaterialGraph, def: ShadingModelDef): Resol
 				? slots.find((m) => m.slot === b.sampleFrom)!
 				: meta;
 		if (leader.slot === meta.slot) declared.push(meta);
-		const uvSet = b.uvSet === 1 || b.uvSet === 2 || b.uvSet === 3 ? b.uvSet : 0;
-		uvSets |= (1 << uvSet) & 14;
+		const uvSet = b.uvSet ?? 0;
+		uvSets |= uvSetBit(uvSet);
 		const uvTransform =
 			b.uvTransform !== undefined && b.uvTransform >= 0 && b.uvTransform < uvCount ? b.uvTransform : undefined;
-		bySlot.set(meta.slot, { slot: meta.slot, source: leader, uvSet, uvTransform, cube: meta.slot === 'envMap' && !!b.cube });
+		bySlot.set(meta.slot, { slot: meta.slot, source: leader, uvSet, uvTransform, cube: !!b.cube });
 	}
 
 	return { bySlot, declared, uvSets, uvTransformCount: uvCount, vertexColors: !!graph.vertexColors };
@@ -1301,19 +1379,32 @@ function resolveGraphTextures(graph: MaterialGraph, def: ShadingModelDef): Resol
 function slotUV(tex: ResolvedTextures, slot: MaterialTextureSlot, target: 'wgsl' | 'glsl'): string {
 	const s = tex.bySlot.get(slot);
 	const wgsl = target === 'wgsl';
-	const base = `${wgsl ? 'in.' : 'v_'}uv${s?.uvSet || ''}`;
+	const v = wgsl ? 'in.' : 'v_';
+	if (s?.cube) return `${v}pos`;
+	const set = s?.uvSet ?? 0, all = tex.uvSets & 64 ? 1 : 4;
+	const base = `${v}uv${set >= all ? `m${(set - all) >> 1}.${(set - all) & 1 ? 'zw' : 'xy'}` : set || ''}`;
 	if (s?.uvTransform !== undefined) {
 		return wgsl ? `uvXform(${base}, ${s.uvTransform}u)` : `uvXform(${base}, ${s.uvTransform})`;
 	}
 	return base;
 }
 
-/** Joins `line(k)` for every extra UV set (`TEXCOORD_1..3`) the material reads. */
-function uvLines(tex: ResolvedTextures, line: (k: number) => string): string {
+/**
+ * Joins `line` for every extra UV set the material reads: `TEXCOORD_1..3`, then 4 to 11 as four `vec4`s of two sets, or
+ * all of 1 to 16 as eight. With cube textures, also for the vertex's own position (no `input`: the vertex always has it).
+ */
+function uvLines(tex: ResolvedTextures, line: (name: string, size: number, input: number, output: number) => string): string {
 	let out = '';
-	for (let k = 1; k < 4; k++) if (tex.uvSets & (1 << k)) out += line(k);
+	if (cubesOf(tex)) out += line('pos', 3, 0, 9);
+	if (tex.uvSets & 64) for (let k = 0; k < 8; k++) out += line(`uvm${k}`, 4, k + (k < 3 ? 7 : 8), k + (k < 3 ? 3 : 8));
+	else {
+		for (let k = 1; k < 4; k++) if (tex.uvSets & (1 << k)) out += line(`uv${k}`, 2, 6 + k, 2 + k);
+		for (let k = 0; tex.uvSets & 32 && k < 4; k++) out += line(`uvm${k}`, 4, 11 + k, 11 + k);
+	}
 	return out;
 }
+/** @internal The `uvSets` bit of a UV set (`PipelineDescriptor.uvSets`). */
+export const uvSetBit = (set: number): number => (set > 11 ? 64 : set > 3 ? 32 : set && 1 << set);
 
 function sampleSlotAt(tex: ResolvedTextures, slot: MaterialTextureSlot, uvExpr: string, target: 'wgsl' | 'glsl'): string {
 	const s = tex.bySlot.get(slot)!;
@@ -1467,15 +1558,14 @@ const PERTURB_NORMAL_GLSL = `vec3 perturbNormal(vec3 Ng, vec3 p, vec2 uv, vec3 m
 const LOOP_W = `  for (var li = 0u; li < u32(frame.lightCount); li = li + 1u) {
     let ls = lightSample(li, in.worldPos);
     let L = ls.xyz;
-    let lightColor = frame.lights[li * 4u + 2u].rgb;
+    let lightColor = lightTexel(li * 4u + 2u).rgb;
     let atten = ls.w * shadowFactor(li, in.worldPos, Ng);
     let radiance = lightColor * atten;`;
 
-const LOOP_G = `  for (int li = 0; li < ${MAX_LIGHTS}; li++) {
-    if (float(li) >= u_lightCount) break;
+const LOOP_G = `  for (int li = 0; li < int(u_lightCount); li++) {
     vec4 ls = lightSample(li, v_worldPos);
     vec3 L = ls.xyz;
-    vec3 lightColor = u_lights[li * 4 + 2].rgb;
+    vec3 lightColor = lightTexel(li * 4 + 2).rgb;
     float atten = ls.w * shadowFactor(li, v_worldPos, Ng);
     vec3 radiance = lightColor * atten;`;
 
@@ -2249,6 +2339,8 @@ export function packModelUniforms(def: ShadingModelDef, material: MaterialData, 
  * sharing one vertex shader, 240-byte base `MaterialUniforms`, PCF shadows, and ACES tone mapping.
  * With `vsm` (from `createVSMShaders`), shadow receivers sample variance shadow maps instead of PCF.
  */
+/** Whether a material has cube textures beside its environment and `useCubeMaps()` is on: they are looked up along the vertex's own position. */
+const cubesOf = (tex: ResolvedTextures): boolean => effects.some((e) => e.cubes) && [...tex.bySlot.values()].some((s) => s.cube && s.slot !== 'envMap');
 /** Material uniform block, its binding and the material's texture bindings (WGSL group 1). */
 function materialDeclsWGSL(tex: ResolvedTextures, localClipCount = 0): string {
 	const uvCount = tex.uvTransformCount;
@@ -2278,7 +2370,7 @@ const vsInWGSL = (tex: ResolvedTextures): string => `struct VSIn {
   @location(3) inst0: vec4f,
   @location(4) inst1: vec4f,
   @location(5) inst2: vec4f,
-  @location(6) inst3: vec4f,${uvLines(tex, (k) => `\n  @location(${6 + k}) uv${k}: vec2f,`)}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}
+  @location(6) inst3: vec4f,${uvLines(tex, (n, v, at) => (at ? `\n  @location(${at}) ${n}: vec${v}f,` : ''))}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}
 }`;
 const vsInGLSL = (tex: ResolvedTextures): string => `layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -2286,7 +2378,7 @@ layout(location = 2) in vec2 a_uv;
 layout(location = 3) in vec4 a_inst0;
 layout(location = 4) in vec4 a_inst1;
 layout(location = 5) in vec4 a_inst2;
-layout(location = 6) in vec4 a_inst3;${uvLines(tex, (k) => `\nlayout(location = ${6 + k}) in vec2 a_uv${k};`)}${tex.vertexColors ? '\nlayout(location = 10) in vec4 a_color;' : ''}`;
+layout(location = 6) in vec4 a_inst3;${uvLines(tex, (n, v, at) => (at ? `\nlayout(location = ${at}) in vec${v} a_${n};` : ''))}${tex.vertexColors ? '\nlayout(location = 10) in vec4 a_color;' : ''}`;
 
 /**
  * Vertex code for `MaterialGraph.primitive`: what `vs_main` adds to its parameters (WGSL) or the vertex shader to
@@ -2333,12 +2425,84 @@ export interface RenderEffect {
 	readonly tone?: ToneMapShaderFn;
 	/** With `clipCaps`: turns a compiled fragment shader's inside surface into the lid on the cut. */
 	readonly caps?: (fragment: string, wgsl: boolean) => string;
+	/** Adds to a compiled fragment shader of a graph that asks for it (rect area lights), before `caps`. */
+	readonly post?: (fragment: string, wgsl: boolean, graph: MaterialGraph) => string;
+	/** A table the shaders sample, once loaded: the backend's lookup texture 0 (`setLookupTexture`). */
+	readonly lut?: () => TextureDescriptor | null;
+	/** `useCubeMaps()`: whether a slot of the built-in materials can be a cube texture. */
+	readonly cubes?: (slot: MaterialTextureSlot) => boolean;
+	/** Marks `useLightCookies()`'s effect. */
+	readonly cookies?: true;
+	/**
+	 * Fits a light's shadow cascades to the view (`useCascadedShadows()`), one for each tile (`[x, y, size]`), and hands
+	 * each to `write` with its view-projection, its biases and its depth. `null` until its code has loaded. `again`: the frame's earlier view
+	 * already drew them, so they stay as they were.
+	 */
+	readonly cascades?: null | ((light: DirectionalLightAttachment, dir: Vec3, up: Vec3, tiles: ReadonlyArray<readonly [number, number, number]>, camWorld: Mat4, proj: Mat4, cam: CameraAttachment, again: unknown, bias: number, write: (...cascade: ShadowCascade) => void) => void);
+	/** The casters among `meshes` that a shadow pass's view can hold (`useShadowCulling()`), tested with `frustum`, which it sets. */
+	cull?<T extends ShadowCaster>(viewProj: Mat4, meshes: readonly T[], frustum: Frustum, bounds: (mesh: T) => AABB): readonly T[];
+	/** `useRectAreaLightShadows()` (`null` until its code has loaded): the shaders' `rectShadow()`, and the tiles of rect light `i` (the first one, or -1), at `p` with X, Y and forward axes `x`, `y` and `f`. */
+	readonly rectShadows?: null | {
+		shader(wgsl: boolean, vsm: boolean): string;
+		tiles(lights: FrameLights, i: number, p: readonly number[], x: readonly number[], y: readonly number[], f: readonly number[], near: number, far: number, opts: LightShadowOptions | undefined): number;
+	};
 	/** Fills its values in the frame block (`FRAME_LAYOUT.effects`) for a frame of `scene`. */
-	frame(fu: Float32Array, scene: { readonly fog: SceneFog | null }, settings: EffectSettings): void;
-	/** A draw of `mat` (a shadow caster, or linear HDR output): its part of the pipeline key and the graph fields it sets. */
-	draw(mat: MaterialData, caster: boolean, hdr: boolean): readonly [string, Partial<MaterialGraph>] | null;
+	frame(fu: Float32Array, scene: { readonly fog: SceneFog | null }, settings: EffectSettings, lights: FrameLights): void;
+	/**
+	 * A draw of `mat` (a shadow caster, or linear HDR output): its part of the pipeline key, the graph fields it
+	 * sets, and the lookup textures it samples (a bit for each index).
+	 */
+	draw(mat: MaterialData, caster: boolean, hdr: boolean): readonly [string, Partial<MaterialGraph>, number?] | null;
 	/** Packs `mat`'s values after its UV transforms, from `end`; returns the new end. */
 	pack?(mat: MaterialData, mu: Float32Array, end: number): number;
+}
+
+/**
+ * @internal A shadow pass, into `viewport` of the atlas. `vp`: its own view-projection, when it draws only a part of its
+ * tile; `both`: draw casters' front faces too, so the map holds their near side (rect lights' soft shadows measure it).
+ */
+export interface ShadowPass {
+	readonly tile: number;
+	readonly label: string;
+	readonly viewport: readonly [number, number, number, number];
+	readonly vp?: Float32Array;
+	readonly both?: boolean;
+}
+
+/** @internal A mesh the renderer draws. */
+export interface ShadowCaster {
+	readonly attachment: MeshAttachment;
+}
+
+/** @internal */
+export type ShadowCascade = readonly [k: number, viewProj: Mat4, bias: number, normalBias: number, depth: number];
+
+/** @internal A frame's rect area lights, and its other lights: `lightCount` of `lights`, one to a light slot. */
+export interface FrameLights {
+	readonly rectLights: readonly SceneNode[];
+	readonly lightCount: number;
+	/** How many rect area lights the renderer keeps slots for, after the others (it may skip some, by `maxLights`). */
+	readonly rectSlots: number;
+	/** The light table (`LIGHT_TABLE_WIDTH`): light `i` from `i * 16`. */
+	readonly table: Float32Array;
+	/** Adds `texels` (zeroed) to the light table, from the start of a row: their first texel. `table` is then the new one. */
+	readonly append: (texels: number) => number;
+	/** Keeps `rows` more rows at the light table's end (WebGPU), which `fill` writes once the rest is uploaded. */
+	readonly compute: (rows: number, fill: () => void) => void;
+	readonly backend: GraphicsBackend;
+	readonly lights: readonly { readonly node: SceneNode; readonly light: DirectionalLightAttachment | PointLightAttachment | SpotLightAttachment }[];
+	/** The GPU texture `t` was uploaded to. */
+	readonly texture: (t: TextureData) => GPUTextureRef | undefined;
+	/** How many tiles a shadow-casting rect light takes: 3, 2 with VSM, 0 without `useRectAreaLightShadows()`. */
+	readonly rectTiles: number;
+	/** Takes one of the tiles planned for rect lights: its index, or -1 when none are left (`maxShadowTiles`). */
+	readonly nextTile: () => number;
+	/** A tile's size in texels. */
+	readonly tileSize: (tile: number) => number;
+	/** Writes a tile's texels of the light table, and adds the pass that draws all of it from `vp`. */
+	readonly writeTile: (tile: number, label: string, bias: number, normalBias: number, invFar: number, opts: LightShadowOptions | undefined, vp: ArrayLike<number>) => void;
+	/** The frame's shadow passes so far. */
+	readonly tilePasses: ShadowPass[];
 }
 
 /** @internal The renderer's settings the effects read (`renderer.toneMapping`, `toneMappingExposure`, `clippingPlanes`). */
@@ -2399,17 +2563,26 @@ const hdrBody = (body: string, graph: MaterialGraph, wgsl: boolean): string => {
 /** `albedo` from the base color, `baseColorTexture` and the alpha map's green channel. */
 function albedoLines(graph: MaterialGraph, tex: ResolvedTextures, wgsl: boolean): string {
 	const t = wgsl ? 'wgsl' : 'glsl';
+	// A custom material samples its cube textures itself, along its own directions.
+	const reads = (slot: MaterialTextureSlot): boolean => {
+		const m = tex.bySlot.get(slot);
+		return !!m && (!m.cube || (graph.shadingModel !== 'custom' && cubesOf(tex)));
+	};
 	return `  ${wgsl ? 'var' : 'vec4'} albedo = ${emitExpr(graph.baseColor, t)};
-  ${tex.bySlot.has('baseColor') ? `albedo = albedo * ${sampleSlot(tex, 'baseColor', t)};` : ''}${tex.vertexColors ? `\n  albedo = albedo * ${wgsl ? 'in.color' : 'v_color'};` : ''}
-  ${tex.bySlot.has('alpha') ? `albedo.a = albedo.a * ${sampleSlot(tex, 'alpha', t)}.g;` : ''}`;
+  ${reads('baseColor') ? `albedo = albedo * ${sampleSlot(tex, 'baseColor', t)};` : ''}${tex.vertexColors ? `\n  albedo = albedo * ${wgsl ? 'in.color' : 'v_color'};` : ''}
+  ${reads('alpha') ? `albedo.a = albedo.a * ${sampleSlot(tex, 'alpha', t)}.g;` : ''}`;
 }
 const discardLine = (wgsl: boolean): string => (wgsl ? 'if (albedo.a < mat.u_alphaCutoff) { discard; }' : 'if (albedo.a < u_alphaCutoff) discard;');
 
 export function compileToWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
-	const src = mainWGSL(graph, vsm);
-	const caps = graph.clipCaps ? effects.find((e) => e.caps)?.caps : undefined;
-	return caps ? caps(src, true) : src;
+	return finish(mainWGSL(graph, vsm), true, graph);
 }
+/** The effects' changes to a whole compiled fragment shader: rect lights, then cut caps. */
+const finish = (src: string, wgsl: boolean, graph: MaterialGraph): string => {
+	for (const e of effects) if (e.post) src = e.post(src, wgsl, graph);
+	const caps = graph.clipCaps ? effects.find((e) => e.caps)?.caps : undefined;
+	return caps ? caps(src, wgsl) : src;
+};
 
 function mainWGSL(graph: MaterialGraph, vsm?: VSMShaders): string {
 	assertMaterialUniforms(graph);
@@ -2470,7 +2643,7 @@ struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) worldPos: vec3f,
   @location(1) normal: vec3f,
-  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}${prim?.varyings ?? ''}
+  @location(2) uv: vec2f,${uvLines(tex, (n, v, _, out) => `\n  @location(${out}) ${n}: vec${v}f,`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\n  @location(10) color: vec4f,' : ''}${prim?.varyings ?? ''}
 }
 
 @vertex
@@ -2482,14 +2655,14 @@ fn vs_main(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   out.worldPos = worldP.xyz;
   out.normal = normalize((obj.normalMatrix * (instMat * vec4f(in.normal, 0.0))).xyz);
   out.uv = in.uv;
-  out.clipPos = frame.viewProj * worldP;`}${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}${osn?.[1] ?? ''}
+  out.clipPos = frame.viewProj * worldP;`}${uvLines(tex, (n) => `\n  out.${n} = in.${n};`)}${osn?.[1] ?? ''}
   return out;
 }
 
 ${toneFnW}
 ${SRGB_OUT_WGSL}
 
-${LIGHT_HELPERS_WGSL}
+${def.lit || body.includes('primaryLightDir(') ? LIGHT_TABLE_WGSL + LIGHT_HELPERS_WGSL : ''}
 ${vsmShadows?.wgsl ?? (usesShadows ? SHADOW_HELPER_WGSL : '')}
 ${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_WGSL : ''}
 ${reflected?.[0] ?? plainHelpers}${def.lit && graph.lightProbe ? extraMaps?.probe(true, graph.localProbes)[0] ?? '' : ''}${reflected?.[1] ?? ''}
@@ -2529,8 +2702,7 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4f {
 /** Compiles the exact same typed `MaterialGraph` AST to GLSL 300 es for every shading model. */
 export function compileToGLSL300(graph: MaterialGraph, vsm?: VSMShaders): { vertex: string; fragment: string } {
 	const out = mainGLSL(graph, vsm);
-	const caps = graph.clipCaps ? effects.find((e) => e.caps)?.caps : undefined;
-	return caps ? { vertex: out.vertex, fragment: caps(out.fragment, false) } : out;
+	return { vertex: out.vertex, fragment: finish(out.fragment, false, graph) };
 }
 
 function mainGLSL(graph: MaterialGraph, vsm?: VSMShaders): { vertex: string; fragment: string } {
@@ -2561,14 +2733,14 @@ uniform mat4 u_modelMatrix;
 uniform mat4 u_normalMatrix;${dispDecl}${prim?.decl ?? ''}
 out vec3 v_worldPos;
 out vec3 v_normal;
-out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\nout vec4 v_color;' : ''}${prim?.varyings ?? ''}
+out vec2 v_uv;${uvLines(tex, (n, v) => `\nout vec${v} v_${n};`)}${osn?.[0] ?? ''}${tex.vertexColors ? '\nout vec4 v_color;' : ''}${prim?.varyings ?? ''}
 void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);${tex.vertexColors ? '\n  v_color = a_color;' : ''}
   ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 worldP = u_modelMatrix * (instMat * vec4(${localPosG}, 1.0));
   v_worldPos = worldP.xyz;
   v_normal = normalize((u_normalMatrix * (instMat * vec4(a_normal, 0.0))).xyz);
   v_uv = a_uv;
-  gl_Position = u_viewProj * worldP;`}${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}${osn?.[1] ?? ''}
+  gl_Position = u_viewProj * worldP;`}${uvLines(tex, (n) => `\n  v_${n} = a_${n};`)}${osn?.[1] ?? ''}
 }`;
 
 	const normalBlockG = !usesN
@@ -2600,7 +2772,7 @@ precision highp float;
 precision highp sampler2DShadow;
 in vec3 v_worldPos;
 in vec3 v_normal;
-in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}${tex.vertexColors ? '\nin vec4 v_color;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
+in vec2 v_uv;${uvLines(tex, (n, v) => `\nin vec${v} v_${n};`)}${osn?.[0].replaceAll('out ', 'in ') ?? ''}${tex.vertexColors ? '\nin vec4 v_color;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
 ${frameGLSL()}
 uniform mat4 u_modelMatrix;
 ${materialDeclsGLSL(tex, graph.localClipCount)}
@@ -2608,7 +2780,7 @@ ${usesShadows && !vsmShadows ? 'uniform sampler2DShadow u_shadowMap;' : ''}
 out vec4 fragColor;
 ${toneFnG}
 ${SRGB_OUT_GLSL}
-${LIGHT_HELPERS_GLSL}
+${def.lit || body.includes('primaryLightDir(') ? LIGHT_TABLE_GLSL + LIGHT_HELPERS_GLSL : ''}
 ${vsmShadows?.glsl ?? (usesShadows ? SHADOW_HELPER_GLSL : '')}
 ${uvCount > 0 ? UV_XFORM_GLSL : ''}
 ${(hasNormalTex && !osn) || hasCCNormalTex ? PERTURB_NORMAL_GLSL : ''}
@@ -2649,13 +2821,13 @@ ${vsInWGSL(tex)}
 struct VSOut {
   @builtin(position) clipPos: vec4f,
   @location(0) d: f32,
-  @location(2) uv: vec2f,${uvLines(tex, (k) => `\n  @location(${2 + k}) uv${k}: vec2f,`)}${hasClip ? '\n  @location(1) worldPos: vec3f,' : ''}${prim?.varyings ?? ''}
+  @location(2) uv: vec2f,${uvLines(tex, (n, v, _, out) => `\n  @location(${out}) ${n}: vec${v}f,`)}${hasClip ? '\n  @location(1) worldPos: vec3f,' : ''}${prim?.varyings ?? ''}
 }
 @vertex
 fn vs_shadow(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   var out: VSOut;
   let instMat = mat4x4f(in.inst0, in.inst1, in.inst2, in.inst3);
-  out.uv = in.uv;${uvLines(tex, (k) => `\n  out.uv${k} = in.uv${k};`)}
+  out.uv = in.uv;${uvLines(tex, (n) => `\n  out.${n} = in.${n};`)}
   ${prim ? `let worldMat = obj.modelMatrix * instMat;\n  ${prim.body}` : `let worldP = obj.modelMatrix * (instMat * vec4f(${extraMaps?.disp(tex, true, tex.uvTransformCount)?.[1] ?? 'in.pos'}, 1.0));\n  let c = frame.lightViewProj * worldP;`}
   ${hasClip ? `out.worldPos = ${prim ? '(worldMat * vec4f(in.pos, 1.0)).xyz' : 'worldP.xyz'};` : ''}
   out.clipPos = c;
@@ -2664,8 +2836,8 @@ fn vs_shadow(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   return out;
 }
 @fragment
-fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4f' : ''} {${clipBlockW ? `\n${clipBlockW}` : ''}${prim?.fragment ?? ''}${mask || prim || graph.localClipCount ? '' : '\n  _ = mat.u_baseColor;'}
-${mask ? `${albedoLines(graph, tex, true)}\n  ${discardLine(true)}\n` : ''}${moments ? '  return vec4f(in.d, in.d * in.d, 0.0, 1.0);\n' : ''}}`;
+fn fs_shadow(in: VSOut)${moments ? ' -> @location(0) vec4u' : ''} {${clipBlockW ? `\n${clipBlockW}` : ''}${prim?.fragment ?? ''}${mask || prim || graph.localClipCount ? '' : '\n  _ = mat.u_baseColor;'}
+${mask ? `${albedoLines(graph, tex, true)}\n  ${discardLine(true)}\n` : ''}${moments ? '  return vec4u(bitcast<u32>(in.d), 0u, 0u, 1u);\n' : ''}}`;
 }
 
 /** `compileShadowCasterToWGSL` for GLSL 300 es. */
@@ -2684,10 +2856,10 @@ uniform mat4 u_lightViewProj;
 uniform mat4 u_modelMatrix;
 uniform vec4 u_shadowParams;${dispDecl}${prim?.decl ?? ''}
 out float v_d;
-out vec2 v_uv;${uvLines(tex, (k) => `\nout vec2 v_uv${k};`)}${hasClip ? '\nout vec3 v_worldPos;' : ''}${prim?.varyings ?? ''}
+out vec2 v_uv;${uvLines(tex, (n, v) => `\nout vec${v} v_${n};`)}${hasClip ? '\nout vec3 v_worldPos;' : ''}${prim?.varyings ?? ''}
 void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);
-  v_uv = a_uv;${uvLines(tex, (k) => `\n  v_uv${k} = a_uv${k};`)}
+  v_uv = a_uv;${uvLines(tex, (n) => `\n  v_${n} = a_${n};`)}
   ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 worldP = u_modelMatrix * (instMat * vec4(${localPos}, 1.0));\n  vec4 c = u_lightViewProj * worldP;`}
   ${hasClip ? `v_worldPos = ${prim ? '(worldMat * vec4(a_pos, 1.0)).xyz' : 'worldP.xyz'};` : ''}
   gl_Position = c;
@@ -2696,11 +2868,11 @@ void main() {
 		fragment: `#version 300 es
 precision highp float;
 in float v_d;
-in vec2 v_uv;${uvLines(tex, (k) => `\nin vec2 v_uv${k};`)}${hasClip ? '\nin vec3 v_worldPos;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
+in vec2 v_uv;${uvLines(tex, (n, v) => `\nin vec${v} v_${n};`)}${hasClip ? '\nin vec3 v_worldPos;' : ''}${prim?.varyings?.replaceAll('out ', 'in ') ?? ''}
 ${materialDeclsGLSL(tex, graph.localClipCount)}
 ${tex.uvTransformCount > 0 ? UV_XFORM_GLSL : ''}
-${moments ? 'out vec4 fragColor;\n' : ''}void main() {${clipBlockG ? `\n${clipBlockG}` : ''}${prim?.fragment ?? ''}
-${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${moments ? '  fragColor = vec4(v_d, v_d * v_d, 0.0, 1.0);\n' : ''}}`,
+${moments ? 'out highp uvec4 fragColor;\n' : ''}void main() {${clipBlockG ? `\n${clipBlockG}` : ''}${prim?.fragment ?? ''}
+${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${moments ? '  fragColor = uvec4(floatBitsToUint(v_d), 0u, 0u, 1u);\n' : ''}}`,
 	};
 }
 
@@ -2709,7 +2881,8 @@ ${mask ? `${albedoLines(graph, tex, false)}\n  ${discardLine(false)}\n` : ''}${m
  * triangle, drawn first with no depth test. `'sky'` (2D equirectangular) and `'cube'` look the texture up along the
  * view ray, from the object uniforms' model matrix (the inverse view-projection), turned by `u_envMapRotation` and
  * blurred by `u_roughness` like an environment map; `'screen'` stretches the base-color slot over the view. The
- * color is scaled by `u_envMapIntensity`, then tone mapped when `u_metallic` is 1 (HDR and linear textures).
+ * color is scaled by `u_envMapIntensity`, then tone mapped when `u_metallic` is 1 (HDR and linear textures). `u_ior`
+ * says for what: 0 the canvas, 1 an sRGB texture, 2 a linear one, 3 the scene behind glass (alpha 0: not tone mapped).
  * `'sky'` and `'cube'` use the environment-map code, so they throw until `useExtraMaps()` has loaded it.
  */
 export function createBackgroundShaders(mode: 'sky' | 'cube' | 'screen'): ShaderSources {
@@ -2787,7 +2960,8 @@ ${screen ? '' : `${env!.envWGSL('envMap', false, mode === 'cube')}\n${blur(true)
 fn fs_main(in: VSOut) -> @location(0) vec4f {
   ${ray(true)}
   ${color(true)}
-  return vec4f(srgbOut(select(c, acesToneMap(c), mat.u_metallic > 0.5)), 1.0);
+  let t = select(c, acesToneMap(c), mat.u_metallic > 0.5);
+  return vec4f(select(select(srgbOut(t), t, mat.u_ior > 0.5), c, mat.u_ior > 1.5), select(1.0, mat.u_metallic, mat.u_ior > 2.5));
 }`,
 		glslVertex: `#version 300 es
 precision highp float;
@@ -2812,7 +2986,8 @@ ${screen ? UV_XFORM_GLSL : `${env!.envGLSL('envMap', false, mode === 'cube')}\n$
 void main() {
   ${ray(false)}
   ${color(false)}
-  fragColor = vec4(srgbOut(u_metallic > 0.5 ? acesToneMap(c) : c), 1.0);
+  vec3 t = u_metallic > 0.5 ? acesToneMap(c) : c;
+  fragColor = vec4(u_ior > 1.5 ? c : u_ior > 0.5 ? t : srgbOut(t), u_ior > 2.5 ? u_metallic : 1.0);
 }`,
 	};
 }

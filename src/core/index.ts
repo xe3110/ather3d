@@ -173,8 +173,10 @@ export interface TextureData {
 	readonly mipmaps?: readonly (Uint8Array | Uint16Array | Float32Array)[];
 	/**
 	 * Six square faces in `data` (and each mip level), one after another: +X, −X, +Y, −Y, +Z, −Z. Row 0 of
-	 * each face is its top, in the usual cube-map orientation. Only `envMapTexture` and `scene.environment`
-	 * take cube textures; `prefilterEnvironment()` makes one with blurred reflections and diffuse light.
+	 * each face is its top, in the usual cube-map orientation. `envMapTexture`, `scene.environment` and `scene.background` take
+	 * cube textures (`prefilterEnvironment()` makes one with blurred reflections and diffuse light), and so do a custom
+	 * material's `baseColorTexture` and `alphaTexture`, which its shader samples by direction (`sampleTexture()`). With `useCubeMaps()` (ather3d/shading), so do most maps of
+	 * the built-in materials.
 	 */
 	readonly cube?: boolean;
 	readonly magFilter?: TextureFilter;
@@ -210,6 +212,17 @@ export interface GeometryData {
 	/** Optional fourth UV set (`TEXCOORD_3`, 2 `float32` per vertex). */
 	readonly uvs3?: Float32Array;
 	/**
+	 * Optional UV sets 4 to 11, for materials that read more than four: 16 `float32` per vertex, `TEXCOORD_4`'s `u` and
+	 * `v`, then `TEXCOORD_5`'s, and so on to `TEXCOORD_11` (zeros for those there aren't). Wide lines ignore them.
+	 */
+	readonly moreUVs?: Float32Array;
+	/**
+	 * Every UV set but the first, for materials that read a set past 11 (they take all their other sets from here): 32
+	 * `float32` per vertex, `TEXCOORD_1`'s `u` and `v` to `TEXCOORD_16`'s. Every texture map a glTF material can have then
+	 * has a set of its own.
+	 */
+	readonly allUVs?: Float32Array;
+	/**
 	 * Optional vertex colors (`COLOR_0`), 4 `float32` per vertex: linear RGBA. Materials with `vertexColors: true`
 	 * multiply their base color by them (alpha too); others ignore them.
 	 */
@@ -231,11 +244,11 @@ export interface GeometryData {
 	readonly topology?: 'triangles' | 'lines' | 'points' | 'sprite';
 	readonly bounds: AABB;
 	/**
-	 * Per-vertex joint indices for skinned meshes: 4 `uint16` per vertex (`JOINTS_0`), or 8 per vertex
-	 * (`JOINTS_0` then `JOINTS_1`) for rigs with up to 8 bones a vertex. The length sets which.
+	 * Per-vertex joint indices for skinned meshes: 4 `uint16` per vertex (`JOINTS_0`), or 8, 12 or any multiple of 4
+	 * (`JOINTS_0`, then `JOINTS_1`, ...) for rigs with more bones a vertex. The length sets which.
 	 */
 	readonly joints?: Uint16Array;
-	/** Per-vertex joint weights, laid out like `joints` (4 or 8 `float32` per vertex: `WEIGHTS_0`, then `WEIGHTS_1`). */
+	/** Per-vertex joint weights, laid out like `joints` (`WEIGHTS_0`, then `WEIGHTS_1`, ...). */
 	readonly weights?: Float32Array;
 	/** Morph target (blend shape) position, normal and color deltas. */
 	readonly morphTargets?: readonly MorphTarget[];
@@ -253,9 +266,12 @@ export interface TextureTransform {
 	 * because a Three.js transform (repeat after rotation, around `center`) has no glTF-style equivalent.
 	 */
 	readonly matrix?: readonly [number, number, number, number, number, number];
-	/** UV attribute set: `0` for `uvs` (`TEXCOORD_0`, the default), `1`, `2` or `3` for `uvs1`, `uvs2` or `uvs3`. A mesh without that set reads `(0, 0)`. */
-	readonly texCoord?: 0 | 1 | 2 | 3;
+	/** UV attribute set: `0` for `uvs` (`TEXCOORD_0`, the default), `1`, `2` or `3` for `uvs1`, `uvs2` or `uvs3`, `4` to `11` for those in `moreUVs`; a material that reads one of `12` to `16` takes sets 1 to 16 from `allUVs`. A mesh without that set reads `(0, 0)`. */
+	readonly texCoord?: UVSet;
 }
+
+/** A UV set's number (`TEXCOORD_n`). */
+export type UVSet = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16;
 
 /**
  * World-space clipping plane `[nx, ny, nz, constant]`: keeps fragments where `dot(N, worldPos) + constant >= 0`
@@ -301,6 +317,7 @@ export interface MaterialData {
 	readonly occlusionStrength?: number;
 	/** sRGB emissive map multiplied by `emissiveFactor` (glTF `emissiveTexture`). */
 	readonly emissiveTexture?: ResourceHandle<TextureData>;
+	/** Linear color the material glows with (default white with an `emissiveTexture`, else black). */
 	readonly emissiveFactor?: [number, number, number];
 	/** Linear grayscale opacity map (G channel, Three.js `alphaMap`); multiplies `baseColor[3]` before `alphaCutoff` / blending. */
 	readonly alphaTexture?: ResourceHandle<TextureData>;
@@ -761,14 +778,24 @@ export interface MeshAttachment {
 	readonly morphWeights?: Float32Array;
 }
 
-/** Shadow-map settings for a shadow-casting directional or spot light. */
+/** Shadow-map settings for a shadow-casting light. */
 export interface LightShadowOptions {
-	/** Depth bias. Defaults to the renderer's `shadowBias` (directional) or `0.0001` (spot). */
+	/** Depth bias. Defaults to the renderer's `shadowBias` (directional) or `0.0001` (spot and rect area). */
 	readonly bias?: number;
 	/** Offset along the surface normal before the shadow lookup, in shadow-map texels (default `1`). Reduces acne on slopes. */
 	readonly normalBias?: number;
 	/** How dark shadowed areas get, `0..1` (default `0.75`). `1` removes all direct light. */
 	readonly intensity?: number;
+	/**
+	 * Directional only: how many shadow maps follow the camera (cascaded shadow maps; 2 to 4 suit most scenes), sharp
+	 * near it and wider farther off, for shadows over a large scene. Needs `useCascadedShadows()` from
+	 * `ather3d/renderer`; without it the light has one map, set by `extent`, `near` and `far`. With it, `extent` and
+	 * `near` are unused, `far` is how far beyond the view, toward the light, casters count (default: `distance`, at
+	 * least `60`), and `bias` is relative to each map's width.
+	 */
+	readonly cascades?: number;
+	/** With `cascades`: how far from the camera shadows reach, in world units (default `100`, at most the camera's `far`, which is an orthographic camera's default). */
+	readonly distance?: number;
 	/** Directional only: half-size of the square shadow box around `target`, in world units (default `12`). */
 	readonly extent?: number;
 	/** Shadow camera near plane (default `0.1`). */
@@ -777,6 +804,14 @@ export interface LightShadowOptions {
 	readonly far?: number;
 	/** `shadowType: 'vsm'` only: blur radius in shadow-map texels (default `8`). Larger is softer; `0` gives hard edges. */
 	readonly radius?: number;
+	/**
+	 * The shadow map's size in texels, each side (Three.js's `shadow.mapSize`; for a point light, each cube face's).
+	 * Needs `useShadowMapSizes()` from `ather3d/renderer`; without it every tile takes the default size: the
+	 * renderer's `shadowMapSize`, or half that when the frame has more than one shadow tile. The
+	 * frame's tiles share one atlas, so sizes are rounded to the smallest one times a power of two, and the largest
+	 * are halved when they would not fit the GPU's biggest texture.
+	 */
+	readonly mapSize?: number;
 }
 
 /** Parallel light shining from the node's world position toward `target`, like the sun. */
@@ -793,6 +828,14 @@ export interface DirectionalLightAttachment {
 	 */
 	readonly direction?: Vec3;
 	readonly shadow?: LightShadowOptions;
+	/**
+	 * A cookie, as the shadows of clouds, leaves or a window: a picture that tints the light, repeated over the scene
+	 * across its direction, upright with `up` +Y, one copy centered on the light's axis. Needs `useLightCookies()`
+	 * (ather3d/shading). Any 2D texture.
+	 */
+	readonly map?: ResourceHandle<TextureData>;
+	/** Half the size of one copy of `map`, in world units (default `shadow.extent`, or `12`). */
+	readonly mapExtent?: number;
 }
 
 /** Light radiating in all directions from the node's world position, like a bulb. */
@@ -808,6 +851,12 @@ export interface PointLightAttachment {
 	/** Cast omnidirectional shadows via 6 cube-face atlas tiles (default `false`). */
 	readonly castShadow?: boolean;
 	readonly shadow?: LightShadowOptions;
+	/**
+	 * A cookie, as a pierced lampshade or a disco ball: a picture that tints the light all around, laid out as an
+	 * equirectangular environment map (twice as wide as high, +Y at the top) and turned with the node. Needs
+	 * `useLightCookies()` (ather3d/shading). Any 2D texture.
+	 */
+	readonly map?: ResourceHandle<TextureData>;
 }
 
 /** Cone of light from the node's world position toward `target`, like a flashlight. */
@@ -826,6 +875,45 @@ export interface SpotLightAttachment {
 	readonly penumbra?: number;
 	readonly range?: number;
 	readonly decay?: number;
+	readonly shadow?: LightShadowOptions;
+	/**
+	 * A cookie (Three.js's `SpotLight.map`): a picture the light projects, tinting its color, as a slide projector or
+	 * a window's shadow pattern does. It fills the square around the cone, upright as seen from the light (with
+	 * `up` +Y). Works with or without `castShadow`. Needs `useLightCookies()` (ather3d/shading). Any 2D
+	 * texture: compressed ones, videos and render targets too.
+	 */
+	readonly map?: ResourceHandle<TextureData>;
+}
+
+/**
+ * Light from a glowing rectangle (Three.js's `RectAreaLight`), such as a window, a softbox or a screen: soft
+ * shading and stretched highlights that match the rectangle's shape. It is `width` × `height`, centered on the
+ * node, along the node's X and Y axes, and shines from its -Z side only (as Three.js's), so the node's rotation, or
+ * `target`, aims it. Lit materials take its diffuse light, and PBR, physical and Phong materials its specular
+ * highlight too. Needs `useRectAreaLights()` (ather3d/shading). It counts toward the renderer's `maxLights` budget, if it sets one.
+ *
+ * With `castShadow`, once the app calls `useRectAreaLightShadows()` too, its shadows are soft as an area light's are: sharp where an object meets the surface it
+ * stands on, and blurrier farther from it, stretched to the rectangle's shape. They cover everything in front of
+ * it, from 2 shadow-map tiles looking out from its center, and 1 more of the back faces of what casts them, which the
+ * renderer's `maxShadowTiles` budget doesn't count (`shadowType: 'vsm'` leaves them out).
+ */
+export interface RectAreaLightAttachment {
+	readonly kind: 'rect-area-light';
+	readonly color: Vec3;
+	/** Luminance (Three.js's `intensity`: the light leaving each point of the rectangle, in nits for physical units). */
+	readonly intensity: number;
+	readonly width: number;
+	readonly height: number;
+	/**
+	 * Distance from the rectangle at which the light fades to zero (default `0`: no cutoff), which Three.js's doesn't
+	 * have. With `useClusteredLighting()` a light with a range costs only the pixels near it.
+	 */
+	readonly range?: number;
+	/** World-space point the light faces; overrides the node's rotation, keeping its Y axis up (as `lookAt` does). */
+	readonly target?: Vec3;
+	/** Cast soft shadows (default `false`). */
+	readonly castShadow?: boolean;
+	/** `extent` does not apply; `far` defaults to `60`, or as far as `range` reaches. */
 	readonly shadow?: LightShadowOptions;
 }
 
@@ -899,6 +987,7 @@ export type LightAttachment =
 	| DirectionalLightAttachment
 	| PointLightAttachment
 	| SpotLightAttachment
+	| RectAreaLightAttachment
 	| AmbientLightAttachment
 	| HemisphereLightAttachment
 	| LightProbeAttachment
@@ -935,6 +1024,10 @@ export interface SceneNodeOptions {
 	readonly scale?: Vec3;
 	readonly attachment?: NodeAttachment;
 }
+
+/** The resources an attachment keeps alive while attached: a mesh's geometry and material, a light's cookie. */
+const heldBy = (a: NodeAttachment | null): readonly { retain(): void; release(): void }[] =>
+	a?.kind === 'mesh' ? [a.geometry, a.material] : a && 'map' in a && a.map ? [a.map] : [];
 
 /**
  * Dirty-epoch hierarchical scene node with 64-bit `bigint` layer masks and
@@ -1020,10 +1113,7 @@ export class SceneNode implements Disposable {
 
 	attach(attachment: NodeAttachment): this {
 		this._releaseAttachment();
-		if (attachment.kind === 'mesh') {
-			attachment.geometry.retain();
-			attachment.material.retain();
-		}
+		for (const h of heldBy(attachment)) h.retain();
 		this.attachment = attachment;
 		return this;
 	}
@@ -1104,10 +1194,7 @@ export class SceneNode implements Disposable {
 	}
 
 	private _releaseAttachment(): void {
-		if (this.attachment?.kind === 'mesh') {
-			this.attachment.geometry.release();
-			this.attachment.material.release();
-		}
+		for (const h of heldBy(this.attachment)) h.release();
 		this.attachment = null;
 	}
 

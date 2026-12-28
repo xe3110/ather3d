@@ -5,7 +5,7 @@
 // Set CHROME_PATH to pick a browser, and CHROME_FLAGS to pass extra flags (space-separated).
 // `--software` runs everything on Chrome's SwiftShader instead of the GPU, as on a machine without one.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,7 +13,14 @@ import { fileURLToPath } from 'node:url';
 import { buildSync } from 'esbuild';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TIMEOUT_MS = 120_000;
+const software = process.argv.includes('--software');
+// `--backend=webgpu` or `--backend=webgl2` checks one of them, so that two runs can share the wait.
+const only = process.argv.find((a) => a.startsWith('--backend='))?.slice(10);
+// `--stage=post` runs only the parts whose names contain that, while working on one.
+const stage = process.argv.find((a) => a.startsWith('--stage='))?.slice(8);
+const backends = only ? [only] : ['webgpu', 'webgl2'];
+// The software renderer takes several minutes, and its frame times say nothing.
+const TIMEOUT_MS = software ? 900_000 : 120_000;
 
 function findChrome() {
 	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -39,7 +46,13 @@ if (!chrome) {
 }
 
 const script = buildSync({
-	entryPoints: [path.join(root, 'tests/gpu/check.ts')],
+	stdin: {
+		contents: `import { runChecks } from './tests/gpu/check.ts';
+			const report = await runChecks({ backends: ${JSON.stringify(backends)}, decoders: ${only !== 'webgl2'}, timings: ${!software}, stage: ${JSON.stringify(stage)} }).catch((e) => ({ results: {}, errors: ['fatal: ' + (e?.stack ?? e)] }));
+			await fetch('/result', { method: 'POST', body: JSON.stringify(report) });`,
+		resolveDir: root,
+		loader: 'ts',
+	},
 	bundle: true,
 	format: 'esm',
 	target: 'es2022',
@@ -81,6 +94,12 @@ const report = await new Promise((resolve, reject) => {
 			});
 			return;
 		}
+		// Stand-in decoder files for the glTF decoder helpers' check (tests/fake-decoders.js).
+		if (req.url === '/decoders/fake-decoders.js' || req.url === '/decoders/fake.wasm') {
+			res.writeHead(200, { 'content-type': req.url.endsWith('.js') ? 'text/javascript' : 'application/wasm' });
+			res.end(req.url.endsWith('.js') ? readFileSync(path.join(root, 'tests/fake-decoders.js')) : new Uint8Array(64));
+			return;
+		}
 		const js = req.url === '/check.js';
 		res.writeHead(js || req.url === '/' ? 200 : 404, { 'content-type': js ? 'text/javascript' : 'text/html' });
 		res.end(js ? script : req.url === '/' ? page : '');
@@ -94,7 +113,7 @@ const report = await new Promise((resolve, reject) => {
 			'--no-first-run',
 			'--no-default-browser-check',
 			'--disable-extensions',
-			...(process.argv.includes('--software') ? ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'] : []),
+			...(software ? ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'] : []),
 			...(process.env.CHROME_FLAGS ? process.env.CHROME_FLAGS.split(' ').filter(Boolean) : []),
 			`http://127.0.0.1:${port}/`,
 		];
