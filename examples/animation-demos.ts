@@ -1,10 +1,9 @@
 // The demo site's animation routes (/animation/<id>/): each shows one feature, driven by buttons.
-import { SceneGraph, SceneNode, pbrMaterial, unlitMaterial, type GeometryData, type MaterialData, type ResourceHandle } from '../src/core/index.ts';
-import { WebGL2Backend, WebGPUBackend, type GraphicsBackend } from '../src/hal/index.ts';
-import { Renderer, createBoxGeometry, createSphereGeometry, registerMaterial, uploadGeometry } from '../src/renderer/index.ts';
-import { OrbitController } from '../src/controls/index.ts';
+import { SceneGraph, SceneNode, pbrMaterial, unlitMaterial } from '../src/core/index.ts';
+import { createBoxGeometry, createSphereGeometry } from '../src/renderer/index.ts';
+import { loadGLB } from '../src/gltf/index.ts';
 import {
-	AnimationMixer,
+	type AnimationMixer,
 	clipFromJSON,
 	clipToJSON,
 	createMorphSequenceClips,
@@ -23,31 +22,9 @@ import {
 	type SkeletonHelper,
 } from '../src/animation/index.ts';
 import { importThreeAnimations, importThreeScene, type ThreeAnimationClipLike, type ThreeObject3DLike } from '../src/interop-three/index.ts';
-import { FACE, HAIR_COLORS, HUMAN_BONES, SKIN_TONES, bowClip, createHumanJoints, humanBodyGeometry, idleClip, makeHuman, routineClip, walkClip, waveClip, type Human, type HumanLook } from './humanoid.ts';
-
-/** The buttons and text a route can put on the page. */
-export interface DemoUI {
-	/** A button. `pressed` makes it a toggle, shown pressed or not. */
-	button(label: string, onClick: (b: HTMLButtonElement) => void, pressed?: boolean): HTMLButtonElement;
-	/** Buttons of which one is chosen; `onPick` runs for the first at once. */
-	choice(labels: readonly string[], onPick: (index: number) => void): void;
-	/** A line break in the button row. */
-	row(): void;
-	/** The explanation under the buttons (HTML). */
-	info(html: string): void;
-	/** A short live readout, updated every frame by some routes. */
-	status(text: string): void;
-}
-
-export const ANIMATION_DEMOS = [
-	{ id: 'three-import', title: 'Three.js import', blurb: 'A Three.js skinned mesh, morph targets and clips, brought over by importThreeScene() and importThreeAnimations().' },
-	{ id: 'object-group', title: 'Object group', blurb: 'One clip and one action driving a whole crowd (Three.js AnimationObjectGroup), with groupClip() and retargetClip().' },
-	{ id: 'subclip', title: 'Subclip', blurb: 'Cutting a clip into parts with subclip(), next to a Three.js-style keys-only cut.' },
-	{ id: 'skeleton-helper', title: 'Skeleton helper', blurb: 'Drawing a skeleton\u2019s bones with createSkeletonHelper().' },
-	{ id: 'smooth', title: 'Smooth curves', blurb: 'Three.js\u2019s smooth interpolation with smoothTrack(): its three endings, next to step and linear.' },
-	{ id: 'clip-tools', title: 'Clip tools & JSON', blurb: 'optimizeClip(), clips to and from Three.js JSON, morph clips with vertex colors by name, scaleClip(), validateClip(), and the mixer\u2019s speed.' },
-] as const;
-export type AnimationDemoId = (typeof ANIMATION_DEMOS)[number]['id'];
+import { PEOPLE, addPerson, loadMotions, opening, peopleFile, routineClip, upperBody, type Person } from './people.ts';
+import { createStage, type DemoUI, type Stage, type StageView } from './stage.ts';
+import type { AnimationDemoId } from './routes.ts';
 
 type Vec3 = [number, number, number];
 type Quat4 = [number, number, number, number];
@@ -57,120 +34,12 @@ const quat = (axis: Vec3, angle: number): Quat4 => {
 };
 const translation = (x: number, y: number, z: number): number[] => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
 
-// ---------------------------------------------------------------- stage
-
-export interface Stage {
-	readonly renderer: Renderer;
-	readonly scene: SceneGraph;
-	readonly mixer: AnimationMixer;
-	readonly backendKind: string;
-	/** The orbiting camera. */
-	readonly camera: SceneNode;
-	material(label: string, data: MaterialData): ResourceHandle<MaterialData>;
-	geometry(label: string, data: GeometryData): ResourceHandle<GeometryData>;
-	onFrame(fn: (dt: number) => void): void;
-	/** Looks through `camera` (a node with a camera attachment), or back through the orbiting one with `null`. */
-	view(camera: SceneNode | null): void;
-	/** The canvas's width over its height. */
-	aspect(): number;
-	/** Draws each frame with `fn` (post-processing, say) instead of `renderer.render()`; `null` goes back. */
-	renderWith(fn: ((camera: SceneNode, aspect: number) => void) | null): void;
-	dispose(): void;
-}
-
-export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: { radius: number; target: Vec3 }, options: { xrCompatible?: boolean } = {}): Promise<Stage> {
-	const backend: GraphicsBackend = preferred === 'webgpu' && 'gpu' in navigator ? new WebGPUBackend(canvas, { xrCompatible: !!options.xrCompatible }) : new WebGL2Backend(canvas);
-	const renderer = new Renderer({ backend, shadowMapSize: 1024, shadowType: 'pcf-soft' });
-	await renderer.init();
-	const scene = new SceneGraph();
-	scene.background = [0.055, 0.075, 0.105];
-	const handles: Array<{ release(): void }> = [];
-	const material = (label: string, data: MaterialData) => {
-		const h = registerMaterial(scene, label, data);
-		handles.push(h);
-		return h;
-	};
-	const geometry = (label: string, data: GeometryData) => {
-		const h = uploadGeometry(scene, renderer, label, data);
-		handles.push(h);
-		return h;
-	};
-	const floor = new SceneNode({
-		name: 'Floor',
-		position: [0, -0.1, 0],
-		scale: [16, 0.2, 16],
-		attachment: { kind: 'mesh', geometry: geometry('Floor', createBoxGeometry(1)), material: material('Floor', pbrMaterial({ baseColor: [0.32, 0.34, 0.38, 1], roughness: 0.9 })), castShadow: false, receiveShadow: true },
-	});
-	const hemi = new SceneNode({ name: 'Sky', attachment: { kind: 'hemisphere-light', skyColor: [0.55, 0.68, 0.95], groundColor: [0.25, 0.2, 0.17], intensity: 0.5 } });
-	const sun = new SceneNode({
-		name: 'Sun',
-		position: [5, 9, 6],
-		attachment: { kind: 'directional-light', color: [1, 0.96, 0.9], intensity: 3, castShadow: true, shadow: { extent: 8, normalBias: 1.5, intensity: 0.8 } },
-	});
-	const camera = new SceneNode({ name: 'Camera', attachment: { kind: 'camera', fovRad: (45 * Math.PI) / 180, near: 0.1, far: 100, reverseZ: true } });
-	scene.add(floor).add(hemi).add(sun).add(camera);
-	const orbit = new OrbitController(camera, canvas, { radius: view.radius, theta: 0.3, phi: 1.2, target: view.target });
-	const mixer = new AnimationMixer();
-	const callbacks: Array<(dt: number) => void> = [];
-	let viewCamera = camera;
-	let custom: ((camera: SceneNode, aspect: number) => void) | null = null;
-	let last = performance.now();
-	let raf = 0;
-	const frame = (now: number): void => {
-		const dt = Math.min(0.1, (now - last) / 1000);
-		last = now;
-		mixer.update(dt);
-		for (const fn of callbacks) fn(dt);
-		orbit.update();
-		const aspect = (canvas.width || 1) / (canvas.height || 1);
-		if (custom) custom(viewCamera, aspect);
-		else renderer.render(scene, viewCamera, aspect);
-		raf = requestAnimationFrame(frame);
-	};
-	raf = requestAnimationFrame(frame);
-	return {
-		renderer,
-		scene,
-		mixer,
-		backendKind: backend.kind,
-		camera,
-		material,
-		geometry,
-		onFrame: (fn) => void callbacks.push(fn),
-		view: (n) => void (viewCamera = n ?? camera),
-		aspect: () => (canvas.width || 1) / (canvas.height || 1),
-		renderWith: (fn) => void (custom = fn),
-		dispose() {
-			cancelAnimationFrame(raf);
-			orbit.dispose();
-			mixer.dispose();
-			for (const h of handles) h.release();
-			scene.dispose();
-			renderer.dispose();
-		},
-	};
-}
-
-// ---------------------------------------------------------------- people
-
-type Rig = Human;
-const LOOKS: HumanLook[] = [
-	{ shirt: [0.85, 0.3, 0.22], skin: SKIN_TONES[0]!, hair: HAIR_COLORS[0]! },
-	{ shirt: [0.2, 0.45, 0.8], skin: SKIN_TONES[2]!, hair: HAIR_COLORS[2]!, pants: [0.3, 0.27, 0.22] },
-	{ shirt: [0.3, 0.62, 0.32], skin: SKIN_TONES[3]!, hair: HAIR_COLORS[3]! },
-	{ shirt: [0.9, 0.75, 0.25], skin: SKIN_TONES[1]!, hair: HAIR_COLORS[1]!, pants: [0.2, 0.2, 0.22] },
-	{ shirt: [0.55, 0.32, 0.75], skin: SKIN_TONES[4]!, hair: HAIR_COLORS[4]! },
-	{ shirt: [0.25, 0.7, 0.7], skin: SKIN_TONES[5]!, hair: HAIR_COLORS[5]!, pants: [0.35, 0.33, 0.3] },
-	{ shirt: [0.92, 0.92, 0.9], skin: SKIN_TONES[6]!, hair: HAIR_COLORS[6]! },
-];
-const person = (stage: Stage, look: number, x: number): Rig => makeHuman(stage, stage.scene.root, LOOKS[look % LOOKS.length]!, x);
-
 const play = (mixer: AnimationMixer, clip: AnimationClip): AnimationAction => mixer.clipAction(clip).play();
 
 // ---------------------------------------------------------------- /animation/three-import
 
 /** A scene shaped like one Three.js builds: a skinned person, a morphing blob, a lamp, a sign, a cube, a camera, and their clips. */
-function threeScene(): ThreeObject3DLike {
+async function threeScene(stage: Stage): Promise<ThreeObject3DLike> {
 	const node = (name: string, extra: Partial<ThreeObject3DLike> = {}, p: Vec3 = [0, 0, 0]): ThreeObject3DLike => ({
 		name,
 		position: { x: p[0], y: p[1], z: p[2] },
@@ -179,60 +48,49 @@ function threeScene(): ThreeObject3DLike {
 		children: [],
 		...extra,
 	});
-	// A person, as Three.js would hold one: a Bone hierarchy and four SkinnedMeshes sharing its Skeleton (skin,
-	// shirt, trousers, shoes) with 8-bit normalized weights, at x = -0.45, and the face as plain meshes on the head bone.
+	// A person, as Three.js would hold one: a Bone hierarchy, and one SkinnedMesh per material (body, head, hair)
+	// sharing its Skeleton, with 8-bit normalized weights and image textures, at x = -0.45.
 	const X0 = -0.45;
-	const boneNodes = new Map<string, ThreeObject3DLike>();
-	for (const [name, parent, p] of HUMAN_BONES) {
-		const pp = parent ? HUMAN_BONES.find((b) => b[0] === parent)![2] : [0, 0, 0];
-		const bone = node(name, { type: 'Bone' }, [p[0] - pp[0]!, p[1] - pp[1]!, p[2] - pp[2]!]);
-		boneNodes.set(name, bone);
-		if (parent) (boneNodes.get(parent)!.children as ThreeObject3DLike[]).push(bone);
+	const shelf = new SceneGraph(), file = await loadGLB(await peopleFile(PEOPLE[2]), shelf, stage.renderer), skin = file.skins[0]!;
+	const boneNodes = new Map<SceneNode, ThreeObject3DLike>();
+	for (const j of skin.joints) {
+		const [x, y, z] = j.position, bone = node(j.name, { type: 'Bone' }, [x, y, z]);
+		boneNodes.set(j, bone);
+		(boneNodes.get(j.parent!)?.children as ThreeObject3DLike[] | undefined)?.push(bone);
 	}
-	const armature = node('Armature', { children: [boneNodes.get('Hips')!] }, [X0, 0, 0]);
-	const bones = HUMAN_BONES.map(([name]) => boneNodes.get(name)!);
-	const skeleton = { bones, boneInverses: HUMAN_BONES.map(([, , p]) => ({ elements: translation(-X0 - p[0], -p[1], -p[2]) })) };
-	const colors: Record<string, { r: number; g: number; b: number }> = {
-		skin: { r: 0.85, g: 0.62, b: 0.48 },
-		shirt: { r: 0.22, g: 0.5, b: 0.9 },
-		pants: { r: 0.16, g: 0.16, b: 0.2 },
-		shoes: { r: 0.07, g: 0.06, b: 0.055 },
-		hair: { r: 0.2, g: 0.12, b: 0.07 },
-		eye: { r: 0.95, g: 0.95, b: 0.93 },
-		pupil: { r: 0.05, g: 0.04, b: 0.035 },
-		lips: { r: 0.62, g: 0.3, b: 0.3 },
-	};
-	const people = Object.entries(humanBodyGeometry()).map(([part, g]) =>
-		node(`Body ${part}`, {
-			type: 'SkinnedMesh',
-			geometry: {
-				attributes: {
-					position: { array: g.positions, itemSize: 3 },
-					normal: { array: g.normals, itemSize: 3 },
-					skinIndex: { array: g.joints!, itemSize: 4 },
-					skinWeight: { array: Uint8Array.from(g.weights!, (w) => Math.round(w * 255)), itemSize: 4, normalized: true },
+	const bones = skin.joints.map((j) => boneNodes.get(j)!);
+	const armature = node('Armature', { children: [bones[0]!] }, [X0, 0, 0]);
+	const skeleton = { bones, boneInverses: bones.map((_, i) => ({ elements: Array.from(skin.inverseBindMatrices!.subarray(i * 16, i * 16 + 16)) })) };
+	const people: ThreeObject3DLike[] = [];
+	const collect = (n: SceneNode): void => {
+		n.children.forEach(collect);
+		if (n.attachment?.kind !== 'mesh') return;
+		const g = n.attachment.geometry.value, m = n.attachment.material.value;
+		const map = (t: typeof m.baseColorTexture) => (t ? { image: { width: t.value.width, height: t.value.height, data: t.value.data as Uint8Array }, flipY: false, generateMipmaps: true, minFilter: 1008 } : null);
+		people.push(
+			node(`Body ${people.length + 1}`, {
+				type: 'SkinnedMesh',
+				geometry: {
+					attributes: {
+						position: { array: g.positions, itemSize: 3 },
+						normal: { array: g.normals, itemSize: 3 },
+						uv: { array: g.uvs!, itemSize: 2 },
+						skinIndex: { array: g.joints!, itemSize: 4 },
+						skinWeight: { array: Uint8Array.from(g.weights!, (w) => Math.round(w * 255)), itemSize: 4, normalized: true },
+					},
+					index: { array: g.indices, itemSize: 1 },
 				},
-				index: { array: g.indices, itemSize: 1 },
-			},
-			material: { type: 'MeshStandardMaterial', color: colors[part]!, roughness: part === 'shoes' ? 0.45 : 0.75, metalness: 0 },
-			skeleton,
-			bindMatrix: { elements: translation(X0, 0, 0) },
-			castShadow: true,
-			receiveShadow: true,
-		}, [X0, 0, 0]),
-	);
-	const facePart = createSphereGeometry(1, 16, 12);
-	const faceGeometry = {
-		attributes: { position: { array: facePart.positions, itemSize: 3 }, normal: { array: facePart.normals, itemSize: 3 } },
-		index: { array: facePart.indices, itemSize: 1 },
-	};
-	const headRest = HUMAN_BONES.find((b) => b[0] === 'Head')![2];
-	for (const [mat, p, sc] of FACE)
-		(boneNodes.get('Head')!.children as ThreeObject3DLike[]).push(
-			node(`Face ${mat}`, { geometry: faceGeometry, material: { type: 'MeshStandardMaterial', color: colors[mat]!, roughness: 0.5, metalness: 0 }, scale: { x: sc[0], y: sc[1], z: sc[2] } }, [p[0] - headRest[0], p[1] - headRest[1], p[2] - headRest[2]]),
+				material: { type: 'MeshStandardMaterial', color: { r: 1, g: 1, b: 1 }, roughness: m.roughness, metalness: 0, map: map(m.baseColorTexture), normalMap: map(m.normalTexture), roughnessMap: map(m.metallicRoughnessTexture), ...(m.alphaMode === 'mask' ? { alphaTest: 0.35, side: 2 } : {}) },
+				skeleton,
+				bindMatrix: { elements: translation(0, 0, 0) },
+				castShadow: true,
+				receiveShadow: true,
+			}),
 		);
+	};
+	collect(file.root);
 	// The person's clips, written as Three.js tracks: 'RightArm.quaternion', 'Hips.position', ….
-	const { joints: names } = createHumanJoints();
+	const motions = await loadMotions(stage);
 	const asThree = (clip: AnimationClip): ThreeAnimationClipLike => ({
 		name: clip.name,
 		duration: clip.duration,
@@ -318,8 +176,8 @@ function threeScene(): ThreeObject3DLike {
 		},
 	};
 	const animations: ThreeAnimationClipLike[] = [
-		asThree(waveClip(names)),
-		asThree(walkClip(names)),
+		asThree(motions.clip('Wave')),
+		asThree(opening(motions.clip('Talk 2'), 9)),
 		{
 			name: 'Puff',
 			duration: 3,
@@ -409,11 +267,12 @@ function threeScene(): ThreeObject3DLike {
 			],
 		},
 	];
+	stage.keep(() => (file.dispose(), shelf.dispose()));
 	return node('Scene', { children: [armature, ...people, blob, lamp, sign, cube, cam, plan], animations });
 }
 
 async function threeImportDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const imported = importThreeScene(threeScene(), stage.scene, { renderer: stage.renderer });
+	const imported = importThreeScene(await threeScene(stage), stage.scene, { renderer: stage.renderer });
 	const { clips, skipped, onThreeObjects } = importThreeAnimations(imported, undefined, { smoothEnding: 'wrap' });
 	const actions = new Map<AnimationClip, AnimationAction>();
 	const toggle = (clip: AnimationClip, b: HTMLButtonElement): void => {
@@ -461,10 +320,11 @@ async function threeImportDemo(stage: Stage, ui: DemoUI): Promise<void> {
 		const shadow = sign.attachment?.kind === 'mesh' && sign.attachment.castShadow;
 		ui.status(`names: "${blob.name}", "${sign.name}" · the sign ${shadow ? 'casts' : 'casts no'} shadow`);
 	});
+	const skinned = imported.children.flatMap((n) => (n.attachment?.kind === 'mesh' && n.attachment.skin ? [n.attachment.skin] : [])), bodies = skinned.length, bonesOf = skinned[0]?.joints.length ?? 0;
 	ui.info(
-		`<p>The person is four Three.js <code>SkinnedMesh</code>es (skin, shirt, trousers, shoes) sharing one 30-bone <code>Skeleton</code>, with 8-bit weights; the face is plain meshes on the head bone. The blob has two whole-shape morph targets, <i>puff</i> and <i>squash</i>. ` +
+		`<p>The person is ${bodies} Three.js <code>SkinnedMesh</code>es (body, head and hair, with their textures) sharing one ${bonesOf}-bone <code>Skeleton</code>, with 8-bit weights. The blob has two whole-shape morph targets, <i>puff</i> and <i>squash</i>. ` +
 			`<code>importThreeScene()</code> brought them over, with the sign, the cube, a <code>PerspectiveCamera</code> and an <code>OrthographicCamera</code>, and <code>importThreeAnimations()</code> converted ${clips.length} clips, binding tracks by their Three.js names. ` +
-			`<i>Wave</i> and <i>Walk</i> move the person\u2019s bones (<code>'RightArm.quaternion'</code>, <code>'Hips.position'</code>, \u2026). <i>Glow</i> animates a material and a light, and <i>Bob</i> uses Three.js\u2019s smooth interpolation. ` +
+			`<i>Wave</i> and <i>Talk 2</i>, both motion captured, move the person\u2019s bones (<code>'RightArm.quaternion'</code>, <code>'Hips.position'</code>, \u2026). <i>Glow</i> animates a material and a light, and <i>Bob</i> uses Three.js\u2019s smooth interpolation. ` +
 			`<i>Scroll</i> moves the sign\u2019s texture: <code>map.offset</code>, <code>map.rotation</code> and one component, <code>map.repeat[x]</code>. ` +
 			`<i>Spin</i> turns the cube with an Euler <code>rotation</code> track in its <code>'YXZ'</code> order (which Three.js r188 itself plays wrongly), bounces it with <code>position[y]</code> alone, and blinks it with <code>visible</code>. ` +
 			`<i>Flags</i> plays true/false and text tracks: the sign\u2019s <code>castShadow</code>, the cube\u2019s <code>material.transparent</code>, and the sign\u2019s <code>name</code>; they step, and blend as Three.js blends them. ` +
@@ -479,37 +339,48 @@ async function threeImportDemo(stage: Stage, ui: DemoUI): Promise<void> {
 // ---------------------------------------------------------------- /animation/object-group
 
 async function objectGroupDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const rigs: Rig[] = [];
-	const xs = (count: number) => Array.from({ length: count }, (_, i) => (i - (count - 1) / 2) * 0.85);
-	// The clip is made for a source skeleton that is never shown; groupClip() copies it onto every person.
-	const source = createHumanJoints();
-	const motions = [walkClip(source.joints), idleClip(source.joints), bowClip(source.joints)];
-	let motion = motions[0]!;
+	// The clips are made for a source skeleton that is never shown; groupClip() copies them onto every person.
+	const motions = await loadMotions(stage), source = motions.source;
+	const names = ['Walk', 'Idle', 'Look around', 'Talk'] as const;
+	const rigs: Person[] = await Promise.all([0, 1, 2, 3, 4].map((i) => addPerson(stage, i)));
+	let walking = true, motion = motions.clip('Walk');
 	let group: AnimationClip | null = null;
 	let action: AnimationAction | null = null;
 	let solo: AnimationAction | null = null;
-	const layout = (): void => xs(rigs.length).forEach((x, i) => rigs[i]!.root.setPosition(x, 0, 0));
+	// They walk in a wide ring, each as far along it as the clip's steps carry them, so that no foot slides.
+	const RING = 1.9;
+	let way = 0;
+	const layout = (): void =>
+		rigs.forEach((r, i) => {
+			const a = (way + (i / rigs.length) * Math.PI * 2 * RING) / RING;
+			r.root.setPosition(Math.sin(a) * RING, 0, Math.cos(a) * RING);
+			// Along the ring when they walk; otherwise toward the middle of it, as a group that has stopped to talk.
+			const facing = a + (walking ? Math.PI / 2 : Math.PI);
+			r.root.setQuaternion(0, Math.sin(facing / 2), 0, Math.cos(facing / 2));
+		});
+	stage.onFrame((dt) => {
+		if (walking && action && !action.paused) way += dt * motions.speed('Walk') * action.timeScale * action.getEffectiveWeight();
+		layout();
+	});
 	const regroup = (): void => {
 		const time = action?.time ?? 0, scale = action?.timeScale ?? 1, paused = action?.paused ?? false;
 		if (group) stage.mixer.uncacheClip(group);
-		group = groupClip(motion, source.root, rigs.map((r) => r.root), `Crowd of ${rigs.length}`);
+		group = groupClip(motion, source, rigs.map((r) => r.root), `Crowd of ${rigs.length}`);
 		action = stage.mixer.clipAction(group).play();
 		action.time = time;
 		action.timeScale = scale;
 		action.paused = paused;
 		ui.status(`1 action · ${group.tracks.length} tracks · ${rigs.length} characters · speed ×${scale.toFixed(2)}`);
 	};
-	const add = (): void => {
-		if (rigs.length >= LOOKS.length) return;
-		rigs.push(person(stage, rigs.length, 0));
-		layout();
+	const add = async (): Promise<void> => {
+		if (rigs.length >= 7) return;
+		rigs.push(await addPerson(stage, rigs.length));
 		regroup();
 	};
-	for (let i = 0; i < 5; i++) rigs.push(person(stage, i, 0));
-	layout();
 	regroup();
-	ui.choice(['Walk', 'Stand', 'Bow'], (i) => {
-		motion = motions[i]!;
+	ui.choice(['Walk', 'Stand', 'Look around', 'Talk'], (i) => {
+		walking = i === 0;
+		motion = motions.clip(names[i]!);
 		if (action) action.time = 0;
 		regroup();
 	});
@@ -531,24 +402,24 @@ async function objectGroupDemo(stage: Stage, ui: DemoUI): Promise<void> {
 		else action!.reset().play().fadeIn(0.6);
 	});
 	ui.row();
-	ui.button('Add a character', add);
+	ui.button('Add a character', () => void add());
 	ui.button('Remove one', () => {
 		if (rigs.length <= 1) return;
 		const r = rigs.pop()!;
-		stage.scene.root.remove(r.root);
-		r.root.dispose();
-		layout();
+		// The group clip lets go of them first.
 		regroup();
+		r.remove();
 	});
-	ui.button('First one waves on their own', (b) => {
+	ui.button('One waves on their own', (b) => {
 		const first = rigs[0]!;
 		if (solo) {
 			solo.fadeOut(0.3);
 			solo = null;
 		} else {
 			// retargetClip: a clip made for the source skeleton, on one person, as its own action blended over the
-			// group's. Weight 6 against the walk's 1 lets the wave win on the joints both animate.
-			solo = stage.mixer.clipAction(retargetClip(waveClip(source.joints), source.root, first.root)).reset().play();
+			// group's. It moves the right arm and the head only, and weight 6
+			// against the walk's 1 lets it win there.
+			solo = stage.mixer.clipAction(retargetClip(upperBody(motions.clip('Wave')), source, first.root)).reset().play();
 			solo.weight = 6;
 		}
 		b.setAttribute('aria-pressed', String(solo !== null));
@@ -556,7 +427,8 @@ async function objectGroupDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	ui.info(
 		`<p>Every person walks with one clip through <b>one action</b>, made by <code>groupClip()</code>, the counterpart of Three.js\u2019s <code>AnimationObjectGroup</code>. ` +
 			`Pausing, speed and fades apply to the whole crowd at once. Adding or removing a character rebuilds the group clip, and the crowd keeps its place in time.</p>` +
-			`<p><code>retargetClip()</code> moves a clip made for one skeleton onto another. Here the first person waves on their own, as a second action blended over the group\u2019s walk.</p>`,
+			`<p><code>retargetClip()</code> moves a clip made for one skeleton onto another. Here one person waves on their own, as a second action, cut down to the arm and the head, blended over the group\u2019s.</p>` +
+			`<p>The people are avatars with one skin each, and the clips are motion capture; each walks the way its steps carry it.</p>`,
 	);
 }
 
@@ -581,9 +453,8 @@ function keysOnlyCut(clip: AnimationClip, start: number, end: number): Animation
 }
 
 async function subclipDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const ours = person(stage, 1, -0.6);
-	const theirs = person(stage, 0, 0.6);
-	// A three-second routine: a twist, a side bend, then a stretch. Its keys fall between the cut points below.
+	const [ours, theirs] = await Promise.all([addPerson(stage, 1, -0.55), addPerson(stage, 0, 0.55)]);
+	// A three-second routine: a twist, a side bend, then an arm up in a stretch. Its keys fall between the cut points below.
 	const routine = routineClip(ours.joints);
 	const cuts: Array<[string, number, number]> = [['Whole clip', 0, 3], ['Cut 0.4–1.4 s', 0.4, 1.4], ['Cut 1.1–2.6 s', 1.1, 2.6], ['Cut 2.0–2.9 s', 2.0, 2.9]];
 	let playing: AnimationAction[] = [];
@@ -609,22 +480,21 @@ async function subclipDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	stage.onFrame(() => {
 		const [a, b] = current;
 		const ourTime = playing[0]?.time ?? 0, theirLen = playing[1]?.clip.duration ?? 0;
-		const orange = theirLen > 0 ? `${(playing[1]?.time ?? 0).toFixed(2)} of ${theirLen.toFixed(2)} s` : 'one key kept, so it holds one pose';
-		ui.status(`blue: ${ourTime.toFixed(2)} of ${(b - a).toFixed(2)} s · orange: ${orange}`);
+		const other = theirLen > 0 ? `${(playing[1]?.time ?? 0).toFixed(2)} of ${theirLen.toFixed(2)} s` : 'one key kept, so it holds one pose';
+		ui.status(`left: ${ourTime.toFixed(2)} of ${(b - a).toFixed(2)} s · right: ${other}`);
 	});
 	ui.info(
-		`<p><b>Blue</b> plays <code>subclip(clip, name, start, end)</code>: each track gets a key at both ends of the cut that keeps the curve as it was, so the cut moves exactly as that part of the whole clip, and loops back to the pose it started at.</p>` +
-			`<p><b>Orange</b> does what Three.js\u2019s <code>AnimationUtils.subclip</code> does: it keeps only the keys inside the cut. Here the routine\u2019s keys fall between the cut points, so its cuts start late, end early, and jump when they loop.</p>`,
+		`<p>The person on the <b>left</b> plays <code>subclip(clip, name, start, end)</code>: each track gets a key at both ends of the cut that keeps the curve as it was, so the cut moves exactly as that part of the whole clip, and loops back to the pose it started at.</p>` +
+			`<p>The one on the <b>right</b> does what Three.js\u2019s <code>AnimationUtils.subclip</code> does: it keeps only the keys inside the cut. Here the routine\u2019s keys fall between the cut points, so its cuts start late, end early, and jump when they loop.</p>`,
 	);
 }
 
 // ---------------------------------------------------------------- /animation/skeleton-helper
 
 async function skeletonHelperDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const rig = person(stage, 3, -0.55);
-	const plain = person(stage, 4, 0.55);
-	const waving = play(stage.mixer, waveClip(rig.joints));
-	const swaying = play(stage.mixer, walkClip(plain.joints));
+	const [rig, plain, motions] = await Promise.all([addPerson(stage, 3, -0.5), addPerson(stage, 4, 0.5), loadMotions(stage)]);
+	const waving = play(stage.mixer, retargetClip(motions.clip('Wave'), motions.source, rig.root));
+	const talking = play(stage.mixer, retargetClip(motions.clip('Talk 2'), motions.source, plain.root));
 	const colors: Array<[string, [number, number, number]]> = [['blue', [0.35, 0.65, 1]], ['green', [0.3, 1, 0.45]], ['magenta', [1, 0.3, 0.85]], ['yellow', [1, 0.9, 0.2]]];
 	let color = 0, onTop = true, shown = true;
 	let helpers: SkeletonHelper[] = [];
@@ -650,16 +520,16 @@ async function skeletonHelperDemo(stage: Stage, ui: DemoUI): Promise<void> {
 		rebuild();
 	});
 	ui.button('Meshes', (b) => {
-		const v = !rig.body.visible;
+		const v = !rig.meshes[0]!.visible;
 		for (const r of [rig, plain]) for (const m of r.meshes) m.visible = v;
 		b.setAttribute('aria-pressed', String(v));
 	}, true);
 	ui.button('Pause', (b) => {
-		waving.paused = swaying.paused = !waving.paused;
+		waving.paused = talking.paused = !waving.paused;
 		b.setAttribute('aria-pressed', String(waving.paused));
 	}, false);
 	ui.info(
-		`<p><code>createSkeletonHelper(scene, renderer, source)</code> draws a bone from each joint to each of its child joints. Its source can be a skin\u2019s joints (left: a person\u2019s 30 joints, from the hips up the spine to the head, out through the shoulders to the hands, and down the legs to the toes) or a node, whose skinned meshes it finds (right, walking).</p>` +
+		`<p><code>createSkeletonHelper(scene, renderer, source)</code> draws a bone from each joint to each of its child joints. Its source can be a skin\u2019s joints (left: a person\u2019s ${rig.skin.joints.length} joints, from the hips up the spine to the head, eyelids and jaw, out through the shoulders to every finger, and down the legs to the toes) or a node, whose skinned meshes it finds (right, talking).</p>` +
 			`<p>The bones are nodes under the joints, so they follow the pose with no update call. By default they draw over the meshes (<code>depthTest: false</code>); turn off <i>On top</i> to let the meshes hide them.</p>`,
 	);
 }
@@ -759,9 +629,7 @@ const keyCount = (clip: AnimationClip): number => clip.tracks.reduce((n, t) => n
 const escapeHTML = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 
 async function clipToolsDemo(stage: Stage, ui: DemoUI): Promise<void> {
-	const dense = person(stage, 1, -1.4);
-	const lean = person(stage, 2, 0);
-	const fromJSON = person(stage, 0, 1.4);
+	const [dense, lean, fromJSON, motions] = await Promise.all([addPerson(stage, 1, -1), addPerson(stage, 2, 0), addPerson(stage, 3, 1), loadMotions(stage)]);
 	// The blob: a sphere with three morph targets named blob1 to blob3, each with a shape and a color, played one
 	// after another by createMorphSequenceClips(), which groups the targets by name as Three.js does.
 	const sphere = createSphereGeometry(0.55, 40, 28);
@@ -785,7 +653,7 @@ async function clipToolsDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	const blobGeo = stage.geometry('Morph blob', { ...sphere, colors: base, morphTargets: shapes.map((positions, t) => ({ name: `blob${t + 1}`, positions, colors: tints[t]! })) });
 	const blob = new SceneNode({
 		name: 'Blob',
-		position: [2.35, 0.75, -1.3],
+		position: [2, 0.75, -1],
 		attachment: { kind: 'mesh', geometry: blobGeo, material: stage.material('Blob', { ...pbrMaterial({ baseColor: [1, 1, 1, 1], roughness: 0.35 }), vertexColors: true }), castShadow: true, receiveShadow: true, morphWeights: new Float32Array(3) },
 	});
 	stage.scene.add(blob);
@@ -793,8 +661,8 @@ async function clipToolsDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	const slowMorphs = scaleClip(morphs, 3); // the same clip, three times as long
 	let morphAction = play(stage.mixer, morphs);
 
-	// A 60 fps bake of the wave: what many exporters write. optimizeClip() keeps only the keys the curve needs.
-	const baked = bake(walkClip(dense.joints), 60);
+	// A 60 fps bake of a captured clip: what many exporters write. optimizeClip() keeps only the keys the curve needs.
+	const baked = bake(retargetClip(motions.clip('Look around'), motions.source, dense.root), 60);
 	// A clip with mistakes, for validateClip().
 	const broken: AnimationClip = {
 		name: 'broken',
@@ -843,14 +711,14 @@ async function clipToolsDemo(stage: Stage, ui: DemoUI): Promise<void> {
 	function showInfo(): void {
 		const problems = validateClip(leanClip);
 		ui.info(
-			`<p><b>Blue</b> plays a walk baked at 60 fps, a key every frame. <b>Green</b> plays <code>optimizeClip(clip, tolerance)</code> of it: it drops each key the curve passes through anyway, ` +
+			`<p>The person on the <b>left</b> plays a motion-captured clip baked at 60 fps, a key every frame. The <b>middle</b> one plays <code>optimizeClip(clip, tolerance)</code> of it: it drops each key the curve passes through anyway, ` +
 				`checking every key it drops against the line that replaces it, rotations sign-blind (<i>q</i> and \u2212<i>q</i> are one turn). Three.js\u2019s <code>optimize()</code> only drops keys equal to their neighbours, and has no tolerance.</p>` +
-				`<p><b>Orange</b> plays the green clip after <code>clipToJSON()</code>, <code>JSON.stringify()</code> and <code>clipFromJSON()</code>: the format Three.js\u2019s <code>AnimationClip.toJSON()</code> writes and <code>AnimationClip.parse()</code> reads, bound by joint names. The first track:</p>` +
+				`<p>The one on the <b>right</b> plays the middle clip after <code>clipToJSON()</code>, <code>JSON.stringify()</code> and <code>clipFromJSON()</code>: the format Three.js\u2019s <code>AnimationClip.toJSON()</code> writes and <code>AnimationClip.parse()</code> reads, bound by joint names. The first track:</p>` +
 				`<pre style="white-space: pre-wrap; word-break: break-all">${escapeHTML(jsonText.slice(0, 220))}\u2026</pre>` +
 				`<p>The <b>blob</b> has three morph targets, <i>blob1</i> to <i>blob3</i>, each changing its shape and its vertex colors (the material has <code>vertexColors: true</code>). ` +
 				`<code>createMorphSequenceClips(node, fps)</code> (Three.js <code>CreateClipsFromMorphTargetSequences</code>) groups them by name into one clip, <i>blob</i>, that shows them in turn; <i>Slow morphs</i> plays <code>scaleClip(clip, 3)</code> of it. ` +
 				`<i>Mixer</i> sets <code>mixer.timeScale</code>, and <i>Each pass 1 s</i> calls <code>action.setDuration()</code>.</p>` +
-				`<p><code>validateClip()</code> of the green clip: ${problems.length ? problems.map(escapeHTML).join('; ') : 'no problems'}. Of a broken one:</p>` +
+				`<p><code>validateClip()</code> of the middle clip: ${problems.length ? problems.map(escapeHTML).join('; ') : 'no problems'}. Of a broken one:</p>` +
 				`<ul>${validateClip(broken).map((p) => `<li>${escapeHTML(p)}</li>`).join('')}</ul>`,
 		);
 	}
@@ -858,19 +726,19 @@ async function clipToolsDemo(stage: Stage, ui: DemoUI): Promise<void> {
 }
 
 // Each view's target sits left of its scene, so the scene shows to the right of the button panel.
-const DEMOS: Record<AnimationDemoId, { view: { radius: number; target: Vec3 }; run: (stage: Stage, ui: DemoUI) => Promise<void> }> = {
-	'three-import': { view: { radius: 5.6, target: [-0.9, 1, 0] }, run: threeImportDemo },
-	'object-group': { view: { radius: 4.6, target: [-0.85, 0.95, 0] }, run: objectGroupDemo },
-	subclip: { view: { radius: 3.4, target: [-0.6, 1.05, 0] }, run: subclipDemo },
-	'skeleton-helper': { view: { radius: 3.4, target: [-0.6, 1.05, 0] }, run: skeletonHelperDemo },
-	smooth: { view: { radius: 8.5, target: [-1.8, 1, 0] }, run: smoothDemo },
-	'clip-tools': { view: { radius: 6, target: [-0.9, 1, 0] }, run: clipToolsDemo },
+const DEMOS: Record<AnimationDemoId, { view: StageView; run: (stage: Stage, ui: DemoUI) => Promise<void> }> = {
+	'three-import': { view: { radius: 5, target: [-0.6, 1, 0] }, run: threeImportDemo },
+	'object-group': { view: { radius: 4.6, target: [-0.4, 0.95, 0] }, run: objectGroupDemo },
+	subclip: { view: { radius: 3.2, target: [-0.4, 1.05, 0] }, run: subclipDemo },
+	'skeleton-helper': { view: { radius: 3, target: [-0.4, 1.05, 0] }, run: skeletonHelperDemo },
+	smooth: { view: { radius: 5.4, target: [-0.9, 1, 0] }, run: smoothDemo },
+	'clip-tools': { view: { radius: 4.4, target: [-0.6, 1, 0] }, run: clipToolsDemo },
 };
 
 /** Starts the animation route `id` on `canvas`. */
 export async function mountAnimationDemo(canvas: HTMLCanvasElement, id: AnimationDemoId, preferred: 'webgpu' | 'webgl2', ui: DemoUI): Promise<{ dispose(): void; backendKind: string }> {
 	const demo = DEMOS[id];
-	const stage = await createStage(canvas, preferred, demo.view);
+	const stage = await createStage(canvas, preferred, demo.view, { place: 'plaza' });
 	await demo.run(stage, ui);
 	return { backendKind: stage.backendKind, dispose: () => stage.dispose() };
 }

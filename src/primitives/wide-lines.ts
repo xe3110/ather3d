@@ -3,6 +3,7 @@
 // `useWideLines()` registers them.
 import type { GeometryData } from '../core/index.ts';
 import type { PrimitiveShaderCode, PrimitiveVertexCode } from '../shading/index.ts';
+import { instanceNormal } from '../shading/instance-normal.ts';
 import { GLSL_UNIFORMS, LIGHT_AXES_GLSL, LIGHT_AXES_WGSL, SHADOW_UNIFORMS_GLSL, VI, cornerIndices, regather } from './shared.ts';
 
 // Half its width in world units, at clip position `cm` in the camera's view.
@@ -53,7 +54,7 @@ const LINES_WGSL = (colors: boolean): string => `let e = select(0.0, 1.0, (vi & 
   let off = (vec2f(-dir.y, dir.x) * side + dir * (e * 2.0 - 1.0)) * hw;
   out.clipPos = vec4f(c.xy + off / hs * c.w, c.zw);
   out.worldPos = mix(wa, wb, t).xyz;
-  out.normal = normalize((obj.normalMatrix * (instMat * vec4f(in.normal, 0.0))).xyz);
+  out.normal = normalize((obj.normalMatrix * (instMat * vec4f(${instanceNormal('in.normal', 'vec3f')}, 0.0))).xyz);
   out.uv = mix(in.uv, uvB, t);${colors ? '\n  out.color = mix(in.color, colorB, t);' : ''}
   out.lc = vec4f(side, mix(-hw, len + hw, e), len, hw) * c.w;
   out.ld = vec4f(ca.w, cb.w, mix(dist.x, dist.y, ta), mix(dist.x, dist.y, tb)) * c.w;
@@ -79,7 +80,7 @@ const LINES_GLSL = (colors: boolean): string => `float e = (gl_VertexID & 3) == 
   vec2 off = (vec2(-dir.y, dir.x) * side + dir * (e * 2.0 - 1.0)) * hw;
   gl_Position = vec4(c.xy + off / hs * c.w, c.zw);
   v_worldPos = mix(wa, wb, t).xyz;
-  v_normal = normalize((u_normalMatrix * (instMat * vec4(a_normal, 0.0))).xyz);
+  v_normal = normalize((u_normalMatrix * (instMat * vec4(${instanceNormal('a_normal', 'vec3')}, 0.0))).xyz);
   v_uv = mix(a_uv, a_uvB, t);${colors ? '\n  v_color = mix(a_color, a_colorB, t);' : ''}
   v_lc = vec4(side, mix(-hw, len + hw, e), len, hw) * c.w;
   v_ld = vec4(ca.w, cb.w, mix(a_dist.x, a_dist.y, ta), mix(a_dist.x, a_dist.y, tb)) * c.w;

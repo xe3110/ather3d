@@ -5165,9 +5165,9 @@ test('Object-space normal maps and Three.js env blending reach the shaders; Unli
 
 	const os = src('object');
 	assert.match(os.wgsl, /let onm = textureSample\(normalTex, normalSampler, in\.uv\)\.xyz \* 2\.0 - vec3f\(1\.0\);\n  N = normalize\(in\.on0 \* onm\.x \+ in\.on1 \* onm\.y \+ in\.on2 \* onm\.z\) \* fd;/);
-	assert.match(os.wgsl, /let nm = obj\.normalMatrix \* instMat;\n  out\.on0 = nm\[0\]\.xyz;\n  out\.on1 = nm\[1\]\.xyz;\n  out\.on2 = nm\[2\]\.xyz;/);
+	assert.match(os.wgsl, /let nm = obj\.normalMatrix \* instMat;\n  out\.on0 = nm\[0\]\.xyz \/ max\(dot\(instMat\[0\]\.xyz, instMat\[0\]\.xyz\), 1e-12\);\n  out\.on1 = nm\[1\]\.xyz \/ max\(dot\(instMat\[1\]\.xyz, instMat\[1\]\.xyz\), 1e-12\);\n  out\.on2 = nm\[2\]\.xyz \/ max\(dot\(instMat\[2\]\.xyz, instMat\[2\]\.xyz\), 1e-12\);/);
 	assert.ok(!os.wgsl.includes('perturbNormal'), 'no tangent frame for an object-space map');
-	assert.match(os.glslVertex, /mat4 nm = u_normalMatrix \* instMat;\n  v_on0 = nm\[0\]\.xyz;/);
+	assert.match(os.glslVertex, /mat4 nm = u_normalMatrix \* instMat;\n  v_on0 = nm\[0\]\.xyz \/ max\(dot\(instMat\[0\]\.xyz, instMat\[0\]\.xyz\), 1e-12\);/);
 	assert.match(os.glslFragment, /in vec3 v_on2;[\s\S]*N = normalize\(v_on0 \* onm\.x \+ v_on1 \* onm\.y \+ v_on2 \* onm\.z\) \* fd;/);
 	assert.match(src('tangent').wgsl, /N = perturbNormal\(N, in\.worldPos/);
 	assert.ok(plans.get('object')!.shaderId !== plans.get('tangent')!.shaderId);

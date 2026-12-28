@@ -134,7 +134,7 @@ export function createExtraMaps(h: ExtraMapHelpers): ExtraMapCode {
 			const k = [0, 1, 2];
 			return [
 				k.map((j) => (wgsl ? `\n  @location(${6 + j}) on${j}: vec3f,` : `\nout vec3 v_on${j};`)).join(''),
-				`\n  ${wgsl ? 'let nm = obj.' : 'mat4 nm = u_'}normalMatrix * instMat;${k.map((j) => `\n  ${wgsl ? 'out.' : 'v_'}on${j} = nm[${j}].xyz;`).join('')}`,
+				`\n  ${wgsl ? 'let nm = obj.' : 'mat4 nm = u_'}normalMatrix * instMat;${k.map((j) => `\n  ${wgsl ? 'out.' : 'v_'}on${j} = nm[${j}].xyz / max(dot(instMat[${j}].xyz, instMat[${j}].xyz), 1e-12);`).join('')}`,
 				`${wgsl ? 'let' : 'vec3'} onm = ${sampleSlot(tex, 'normal', wgsl ? 'wgsl' : 'glsl')}.xyz * 2.0 - ${wgsl ? 'vec3f' : 'vec3'}(1.0);\n  N = normalize(${k.map((j) => `${wgsl ? 'in.' : 'v_'}on${j} * onm.${'xyz'[j]}`).join(' + ')}) * fd;`,
 			];
 		},

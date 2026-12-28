@@ -86,4 +86,4 @@ See [Testing and the local demo](FEATURES.md#testing-and-the-local-demo) for wha
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The demo site's people, animals, plants and photographs are not in the npm package and have [their own licenses](assets/CREDITS.md).

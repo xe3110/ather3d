@@ -5,13 +5,7 @@ import { createBoxGeometry, createRenderTarget, createSphereGeometry, renderToTa
 import { useClippingPlanes, useFog, useRectAreaLights, useRectAreaLightShadows, useToneMapping } from '../src/shading/index.ts';
 import { PostProcessor, bloomPass, depthOfFieldPass, fxaaPass, motionBlurPass, outlinePass, smaaPass, ssaoPass, ssrPass, taaPass, toneMapPass, vignettePass } from '../src/postprocessing/index.ts';
 import { WebXRManager } from '../src/xr/index.ts';
-import { createStage, type DemoUI } from './animation-demos.ts';
-
-export const RENDERING_DEMO = {
-	id: 'rendering',
-	title: 'Fog, clipping, tone mapping & more',
-	blurb: 'Fog, global and local clipping planes with capped cuts, a rect area light, eight tone-mapping curves, a render target shown on a screen, post-processing (bloom, ambient occlusion, reflections, depth of field, motion blur, outlines, and three kinds of antialiasing), and WebXR.',
-} as const;
+import { createStage, type DemoUI } from './stage.ts';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 const mutable = (h: ResourceHandle<MaterialData>): Mutable<MaterialData> => h.value as Mutable<MaterialData>;

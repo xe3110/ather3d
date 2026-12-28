@@ -8,6 +8,7 @@ export { useShadowCulling } from './shadow-culling.ts';
 export { useLightCookies } from './light-cookies.ts';
 export { useCubeMaps } from './cube-maps.ts';
 export { useClusteredLighting } from './clustered-lights.ts';
+import { instanceNormal } from './instance-normal.ts';
 import type { ExtraMapCode, ExtraMapHelpers, createExtraMaps } from './extra-maps.ts';
 import type { GPUTextureRef, GraphicsBackend, TextureDescriptor } from '../hal/index.ts';
 
@@ -2653,7 +2654,7 @@ fn vs_main(in: VSIn${prim?.decl ?? ''}) -> VSOut {
   let worldMat = obj.modelMatrix * instMat;${tex.vertexColors ? '\n  out.color = in.color;' : ''}
   ${prim?.body ?? `let worldP = worldMat * vec4f(${localPosW}, 1.0);
   out.worldPos = worldP.xyz;
-  out.normal = normalize((obj.normalMatrix * (instMat * vec4f(in.normal, 0.0))).xyz);
+  out.normal = normalize((obj.normalMatrix * (instMat * vec4f(${instanceNormal('in.normal', 'vec3f')}, 0.0))).xyz);
   out.uv = in.uv;
   out.clipPos = frame.viewProj * worldP;`}${uvLines(tex, (n) => `\n  out.${n} = in.${n};`)}${osn?.[1] ?? ''}
   return out;
@@ -2738,7 +2739,7 @@ void main() {
   mat4 instMat = mat4(a_inst0, a_inst1, a_inst2, a_inst3);${tex.vertexColors ? '\n  v_color = a_color;' : ''}
   ${prim ? `mat4 worldMat = u_modelMatrix * instMat;\n  ${prim.body}` : `vec4 worldP = u_modelMatrix * (instMat * vec4(${localPosG}, 1.0));
   v_worldPos = worldP.xyz;
-  v_normal = normalize((u_normalMatrix * (instMat * vec4(a_normal, 0.0))).xyz);
+  v_normal = normalize((u_normalMatrix * (instMat * vec4(${instanceNormal('a_normal', 'vec3')}, 0.0))).xyz);
   v_uv = a_uv;
   gl_Position = u_viewProj * worldP;`}${uvLines(tex, (n) => `\n  v_${n} = a_${n};`)}${osn?.[1] ?? ''}
 }`;

@@ -4,13 +4,7 @@ import { createSphereGeometry, uploadTexture } from '../src/renderer/index.ts';
 import { useMeshDeformation } from '../src/animation/index.ts';
 import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../src/primitives/index.ts';
 import { Raycaster, type RaycastHit } from '../src/spatial/index.ts';
-import { createStage, type DemoUI } from './animation-demos.ts';
-
-export const PRIMITIVES_DEMO = {
-	id: 'primitives',
-	title: 'Lines, points & sprites',
-	blurb: 'Wide, dashed and world-unit lines, instanced point clouds and sprites, with their shadows, a morphing line, and picking by click.',
-} as const;
+import { createStage, type DemoUI } from './stage.ts';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 const mutable = (h: ResourceHandle<MaterialData>): Mutable<MaterialData> => h.value as Mutable<MaterialData>;

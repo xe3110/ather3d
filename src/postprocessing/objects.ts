@@ -5,6 +5,7 @@ import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef } from '../hal/index.t
 import { instanceCountOf, packUVTransform, uploadedTexture } from '../renderer/index.ts';
 import { toWGSL } from '../shading/dual.ts';
 import { FRAME_LAYOUT, MATERIAL_UNIFORM_FLOATS } from '../shading/index.ts';
+import { instanceNormal } from '../shading/instance-normal.ts';
 import { declarations, nameOf } from './dual.ts';
 import { POST_PARAMS, type PostPassContext } from './index.ts';
 import type { createObjectMaps } from './object-maps.ts';
@@ -73,7 +74,7 @@ export function drawObjects(ctx: PostPassContext, nodes: readonly SceneNode[], t
 		const size = POST_PARAMS + (extras[0]?.params?.length ?? 0) / 4;
 		const code = VIEW + BEHIND + draw.code;
 		const patched = (source: string, stage: Parameters<ObjectExtra['patch']>[1]) => extras.reduce((t, e) => e.patch(t, stage), source);
-		const vary = (frame: string, second: string, v4: string) => (draw.varying === 'position' ? `${frame} * (${second} * ((inst) * ${v4}((pos), 1.0)))` : `${second} * (inst * ${v4}(nor, 0.0))`);
+		const vary = (frame: string, second: string, v4: string) => (draw.varying === 'position' ? `${frame} * (${second} * ((inst) * ${v4}((pos), 1.0)))` : `${second} * (inst * ${v4}(${instanceNormal('nor', v4.replace('4', '3'), 'inst')}, 0.0))`);
 		return b.createPipeline({
 			label: `Post:${key}`,
 			shaderId: b.createShader({

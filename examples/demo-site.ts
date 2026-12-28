@@ -1,23 +1,19 @@
 // The demo site: the showcase at the root, lines, points and sprites at /primitives/, fog, clipping, tone mapping,
-// render targets, post-processing and WebXR at /rendering/, and one route per animation feature at /animation/<id>/.
+// render targets, post-processing and WebXR at /rendering/, a meadow with animals at /nature/, and one route per animation feature at /animation/<id>/.
 // The built site (npm run build:site) has a page at each route's path. The page in examples/ has no paths of
-// its own, so there the route comes from ?demo=<id> instead.
-import { mountBrowserDemo } from './browser-demo.ts';
-import { ANIMATION_DEMOS, mountAnimationDemo, type AnimationDemoId, type DemoUI } from './animation-demos.ts';
-import { PRIMITIVES_DEMO, mountPrimitivesDemo } from './primitives-demo.ts';
-import { RENDERING_DEMO, mountRenderingDemo } from './rendering-demo.ts';
+// its own, so there the route comes from ?demo=<id> instead. Each route's code and files load when it is opened.
+import { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, RENDERING_DEMO, type AnimationDemoId } from './routes.ts';
+import type { DemoUI } from './stage.ts';
 
-export { ANIMATION_DEMOS } from './animation-demos.ts';
-export { PRIMITIVES_DEMO } from './primitives-demo.ts';
-export { RENDERING_DEMO } from './rendering-demo.ts';
+export { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, RENDERING_DEMO } from './routes.ts';
 
-type TopId = typeof PRIMITIVES_DEMO.id | typeof RENDERING_DEMO.id;
+type TopId = typeof NATURE_DEMO.id | typeof PRIMITIVES_DEMO.id | typeof RENDERING_DEMO.id;
 type RouteId = AnimationDemoId | TopId;
 /** Routes with a page of their own at the site's top level (the others are under animation/). */
-const TOP: readonly TopId[] = [PRIMITIVES_DEMO.id, RENDERING_DEMO.id];
+const TOP: readonly TopId[] = [NATURE_DEMO.id, PRIMITIVES_DEMO.id, RENDERING_DEMO.id];
 const isTop = (id: string | undefined): id is TopId => TOP.includes(id as TopId);
-/** Every route but the showcase: primitives, rendering, then the animation features. */
-const ROUTES = [PRIMITIVES_DEMO, RENDERING_DEMO, ...ANIMATION_DEMOS] as const;
+/** Every route but the showcase: nature, primitives, rendering, then the animation features. */
+const ROUTES = [NATURE_DEMO, PRIMITIVES_DEMO, RENDERING_DEMO, ...ANIMATION_DEMOS] as const;
 /** Where a route's page is, below the site's base. */
 const routePath = (id: RouteId): string => (isTop(id) ? `${id}/` : `animation/${id}/`);
 
@@ -35,7 +31,7 @@ export function currentRoute(loc: Pick<Location, 'pathname' | 'search'> = locati
 	const params = new URLSearchParams(loc.search);
 	const backend = params.get('backend') === 'webgl2' ? 'backend=webgl2' : '';
 	if (pathRoutes) {
-		// …/<base>/animation/<id>/, …/<base>/primitives/ and …/<base>/rendering/: the base is everything before them.
+		// …/<base>/animation/<id>/, …/<base>/nature/, …/<base>/primitives/ and …/<base>/rendering/: the base is everything before them.
 		const parts = loc.pathname.split('/');
 		const at = parts.lastIndexOf('animation');
 		const prim = Math.max(...TOP.map((id) => parts.lastIndexOf(id)));
@@ -192,7 +188,7 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 	}
 	if (!route.id) {
 		page.panel.hidden = true;
-		const demo = await mountBrowserDemo(page.canvas, page.preferred);
+		const demo = await (await import('./browser-demo.ts')).mountBrowserDemo(page.canvas, page.preferred);
 		page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
 		return demo;
 	}
@@ -202,12 +198,16 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 	page.panel.innerHTML = `<h2></h2><div class="buttons"></div><p class="readout" aria-live="polite"></p><div class="info"></div>`;
 	page.panel.querySelector('h2')!.textContent = title!.title;
 	const ui = buildUI(page.panel.querySelector('.buttons')!, page.panel.querySelector('.info')!, page.panel.querySelector('.readout')!);
+	page.status.textContent = 'ather3d — loading…';
+	const { canvas, preferred } = page;
 	const demo =
-		route.id === PRIMITIVES_DEMO.id
-			? await mountPrimitivesDemo(page.canvas, page.preferred, ui)
-			: route.id === RENDERING_DEMO.id
-				? await mountRenderingDemo(page.canvas, page.preferred, ui)
-				: await mountAnimationDemo(page.canvas, route.id, page.preferred, ui);
+		route.id === NATURE_DEMO.id
+			? await (await import('./nature-demo.ts')).mountNatureDemo(canvas, preferred, ui)
+			: route.id === PRIMITIVES_DEMO.id
+				? await (await import('./primitives-demo.ts')).mountPrimitivesDemo(canvas, preferred, ui)
+				: route.id === RENDERING_DEMO.id
+					? await (await import('./rendering-demo.ts')).mountRenderingDemo(canvas, preferred, ui)
+					: await (await import('./animation-demos.ts')).mountAnimationDemo(canvas, route.id, preferred, ui);
 	page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
 	return demo;
 }

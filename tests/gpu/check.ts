@@ -1891,6 +1891,16 @@ async function lightChecks(kind: Backend): Promise<void> {
 	const osn = { nodeTurned: at(-4.5, 0), instanceTurned: at(-1.5, 0), unturned: at(1.5, 0), tangentRead: at(4.5, 0) };
 	expect('object-space normal maps turn with the mesh and its instances', osn.nodeTurned > 150 && osn.instanceTurned > 150 && Math.abs(osn.nodeTurned - osn.instanceTurned) < 12 && osn.unturned < 20 && osn.tangentRead > 25 && osn.tangentRead < osn.nodeTurned * 0.6, osn);
 
+	// Two balls flattened the same way, one by its node and one by its instance matrix, turned a little: lit alike on both slopes.
+	await render('stretched instances', (s, add, mat, _box, upload) => {
+		const geometry = upload('Ball', createSphereGeometry(1, 48, 32)), material = mat(lambertMaterial()), turn = quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], 0.3), flat: [number, number, number] = [2.5, 0.4, 1.5];
+		s.add(new SceneNode({ name: 'ByNode', position: [-3, 0, 0], quaternion: turn, scale: flat, attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false } }));
+		s.add(new SceneNode({ name: 'ByInstance', position: [3, 0, 0], attachment: { kind: 'mesh', geometry, material, castShadow: false, receiveShadow: false, instances: new Float32Array(composeTRS(createMat4(), [0, 0, 0], turn, flat)) } }));
+		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: false }, [10, 10, 0]);
+	});
+	const slopes = [-1.6, 0, 1.6].map((x) => [at(x - 3, 0), at(x + 3, 0)] as const);
+	expect('normals of an instance scaled unevenly match those of a mesh scaled so', slopes.every(([n, i]) => n > 60 && Math.abs(n - i) < 6), slopes);
+
 	// envMapCombine (Three.js combine) on Unlit, Lambert and Phong, with no lights. The sky's upper half is red toward
 	// -Z and blue toward +Z, its lower half green; tilted plates reflect the red part and refract into the green.
 	const comboSky = (): TextureData => {
