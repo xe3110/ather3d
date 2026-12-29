@@ -12,6 +12,18 @@ export const PRIMITIVES_DEMO = {
 	blurb: 'Wide, dashed and world-unit lines, instanced point clouds and sprites, with their shadows, a morphing line, and picking by click.',
 } as const;
 
+export const SHAPES_DEMO = {
+	id: 'shapes',
+	title: 'Shapes & controls',
+	blurb: 'Cylinders, cones, a torus, a capsule, a disc and turned profiles, to drag about, with a camera that orbits, slides over the map, or walks.',
+} as const;
+
+export const LARGE_DEMO = {
+	id: 'large-scenes',
+	title: 'Large scenes',
+	blurb: 'A town of 10,000 separate objects, drawn one by one or batched, with levels of detail that follow each one\u2019s size on screen.',
+} as const;
+
 export const RENDERING_DEMO = {
 	id: 'rendering',
 	title: 'Fog, clipping, tone mapping & more',

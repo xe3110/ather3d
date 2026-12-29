@@ -454,6 +454,24 @@ else ok.push(`glTF app: meshopt, Draco, Basis, Zstandard, PNG, JPEG, WebP and AV
 	else ok.push(`points and sprites, and wide lines: each one's code only in apps that draw them (+${((points.length - lines.length) / 1024).toFixed(1)} and +${((wide.length - lines.length) / 1024).toFixed(1)} KiB minified over lineGeometry() and unlitMaterial())`);
 }
 
+// Each basic shape, control, loader and big-scene helper ships only with apps that use it: the core example orbits a box and carries none.
+{
+	const app = (names, module) => splitBuild({ contents: `export { ${names} } from './src/${module}/index.ts';` }, 'parts-app.ts').upFront;
+	const PARTS = { 'the pan and zoom control': ['contextmenu'], 'the fly control': ['requestPointerLock'], 'the drag control': ['raycastNodeFirst'], 'the gizmo': ['turnStep'], batching: ['mergeBelow'], 'levels of detail': ['hysteresis'], 'mesh simplification': ['only triangles can be simplified'], 'the OBJ loader': ['usemtl'], 'the STL loader': ['facet'] };
+	const apps = { 'the pan and zoom control': app('OrbitController, panZoom', 'controls'), 'the fly control': app('FlyController', 'controls'), 'the drag control': app('dragNodes', 'controls'), 'the gizmo': app('TransformGizmo', 'controls'), batching: app('batchMeshes', 'optimize'), 'levels of detail': app('LODs', 'optimize'), 'mesh simplification': app('simplifyGeometry', 'optimize'), 'the OBJ loader': app('loadOBJ', 'obj'), 'the STL loader': app('loadSTL', 'stl') };
+	const orbit = app('OrbitController', 'controls');
+	const wrong = [];
+	for (const [name, markers] of Object.entries(PARTS)) {
+		if (markers.some((m) => cube.includes(m) || orbit.includes(m))) wrong.push(`an app with only OrbitController carries ${name}`);
+		for (const [other, text] of Object.entries(apps)) if (markers.some((m) => text.includes(m) !== (other === name))) wrong.push(other === name ? `control failed: ${name} is missing from its own app` : `an app with ${other} carries ${name}`);
+	}
+	const sizes = Object.fromEntries(['createPlaneGeometry', 'createDiscGeometry', 'createTorusGeometry', 'createCapsuleGeometry', 'createLatheGeometry'].map((n) => [n, app(n, 'shapes').length]));
+	const all = splitBuild({ contents: "export * from './src/shapes/index.ts';" }, 'parts-app.ts').upFront.length;
+	for (const [n, size] of Object.entries(sizes)) if (size > all * 0.75) wrong.push(`${n}() alone is ${size} bytes of all the shapes' ${all}`);
+	if (wrong.length) errors.push(...wrong);
+	else ok.push(`basic shapes, controls, gizmo, batching, levels of detail, mesh simplification, OBJ and STL: each only in apps that use it (${(sizes.createPlaneGeometry / 1024).toFixed(1)} KiB minified for a plane, ${(all / 1024).toFixed(1)} for every shape)`);
+}
+
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });
 if (leaks(prod).length) errors.push(`DEV=false bundle still contains devtools code: ${leaks(prod).join(', ')}`);

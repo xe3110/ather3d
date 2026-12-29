@@ -17,6 +17,8 @@ import { losslessWebP, pictureAVIF } from '../fixtures/webp.ts';
 import { animatedAVIF } from '../fixtures/avif.ts';
 import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
 import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../../src/primitives/index.ts';
+import { batchMeshes } from '../../src/optimize/index.ts';
+import { createConeGeometry, createCylinderGeometry, createPlaneGeometry } from '../../src/shapes/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
 import { Renderer, bakeReflectionProbes, createAnimatedAVIF, createLiveTexture, createRenderTarget, useRefraction, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useCascadedShadows, useDeferredLighting, useShadowMapSizes, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
@@ -1177,6 +1179,57 @@ async function lightChecks(kind: Backend): Promise<void> {
 		});
 		const wrong = [...seen].filter(([k, c]) => { const [x, , z] = k.split(',').map(Number); return rgbAt(x!, z!).some((v, i) => (c[i] ? v < 150 : v > 100)); }).map(([k]) => k);
 		expect('draws that share setup keep their own materials, textures, shapes and instances', wrong.length === 0, { wrong });
+	}
+
+	// Batches: the same picture as the meshes on their own, before and after they move, change color and hide.
+	{
+		const shots: Record<string, number[][]> = {};
+		for (const [batched, later, released] of [[false, false], [false, true], [true, false], [true, true], [true, true, true]] as [boolean, boolean, boolean?][]) {
+				const nodes: SceneNode[] = [], paints: MaterialData[] = [];
+				await render(`batch ${batched} ${later} ${!!released}`, (s, add, mat, box, upload, tex) => {
+					add('Lamp', { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: true }, [4, 9, 6]);
+					const checks = tex('Checks', { width: 2, height: 2, format: 'rgba8unorm-srgb', data: new Uint8Array([255, 60, 60, 255, 60, 255, 60, 255, 60, 60, 255, 255, 255, 255, 60, 255]), magFilter: 'nearest', minFilter: 'nearest' });
+					const shapes = [upload('Cone', createConeGeometry(0.6, 1, 24)), upload('Tube', createCylinderGeometry(0.5, 0.5, 1, 24)), upload('Sheet', { ...createPlaneGeometry(1, 1), uvs1: new Float32Array(8) })];
+					const plain = mat(pbrMaterial({ roughness: 0.6 })), printed = mat(lambertMaterial({ baseColorTexture: checks }));
+					for (let i = 0; i < 49; i++) {
+						const x = ((i % 7) - 3) * 1.3, z = (Math.floor(i / 7) - 3) * 1.3;
+						const kind = i % 5, tint = mat(pbrMaterial({ roughness: 0.6, baseColor: [(i % 4) / 3, (i % 3) / 2, (i % 7) / 6, 1] }));
+						const node = new SceneNode({
+							name: `M${i}`,
+							position: [x, 0, z],
+							quaternion: kind === 2 ? [-Math.SQRT1_2, 0, 0, Math.SQRT1_2] : [0, Math.sin(i), 0, Math.cos(i)],
+							scale: [kind === 2 && i % 2 ? -0.9 : 0.9, 0.5 + (i % 3) * 0.4, 0.9],
+							attachment: { kind: 'mesh', geometry: kind < 3 ? shapes[kind]! : box, material: kind === 2 ? printed : kind === 3 ? plain : tint, castShadow: true, receiveShadow: true },
+						});
+						nodes.push(node);
+						paints.push(tint.value);
+						s.add(node);
+					}
+					s.add(new SceneNode({ name: 'Ground', position: [0, -0.8, 0], scale: [12, 0.2, 12], attachment: { kind: 'mesh', geometry: box, material: plain, castShadow: false, receiveShadow: true } }));
+				}, undefined, { customRender: (s, camera, renderer) => {
+					const batch = batched ? batchMeshes(s, renderer, s.root, { instanceFrom: 5 }) : null;
+					if (batched && (!batch!.meshes || batch!.draws > 16)) errors.push(`batch: ${batch!.meshes} meshes in ${batch!.draws} draws`);
+					if (later) {
+						renderer.render(s, camera, 1);
+						nodes.forEach((n, i) => {
+							if (i % 6 === 0) n.visible = false;
+							else if (i % 4 === 0) n.setPosition(n.position[0] + 0.3, 0.2, n.position[2] - 0.2);
+							if (i % 5 === 4) paints[i]!.baseColor.splice(0, 3, 1, 0.3, 0.1);
+						});
+						batch?.update(camera, 1);
+					}
+					// Released after drawing: its vertex colors' buffers are gone, and the meshes draw on their own again.
+					if (released) renderer.render(s, camera, 1), batch!.dispose();
+					renderer.render(s, camera, 1);
+				} });
+				const out: number[][] = [];
+				for (let x = -4.5; x <= 4.5; x += 0.15) for (let z = -4.5; z <= 4.5; z += 0.15) out.push([...rgbAt(x, z)]);
+				shots[released ? 'released' : `${batched} ${later}`] = out;
+			}
+		const off = (a: number[][], b: number[][]) => a.filter((c, i) => c.some((v, k) => Math.abs(v - b[i]![k]!) > 3)).length / a.length;
+		const still = off(shots['false false']!, shots['true false']!), moved = off(shots['false true']!, shots['true true']!), released = off(shots['false true']!, shots['released']!), control = off(shots['false false']!, shots['false true']!);
+		expect('batched meshes draw as they do on their own, moved, recolored and hidden ones too', still < 0.004 && moved < 0.004 && control > 0.05, { still, moved, control });
+		expect('meshes draw on their own again once their batch is released', released < 0.004, { released });
 	}
 
 	// Skin: where light only grazes it, it is brighter and redder than PBR, unless its texture says that it isn't skin.
@@ -3248,6 +3301,43 @@ async function postChecks(kind: Backend): Promise<void> {
 	};
 	const soften = (p: Probe, z: number, from = 0, to = SIZE): number => Array.from({ length: to - from }, (_, x) => linear(px(p, from + x, Math.round(256 + (z / VIEW) * SIZE))[1])).filter((v) => v > 0.08 && v < 0.92).length;
 	const find = (s: SceneGraph, name: string): SceneNode => s.root.children.find((n) => n.name === name)!;
+
+	// Batches: moving meshes blur as they do on their own, whether drawn as instances or merged until then, while others
+	// come into view and change the instances' order; and those out of view still cast their shadows into it.
+	{
+		const shots: number[][][] = [];
+		for (const [batched, moves] of [[false, true], [true, true], [false, false]]) {
+			let batch: ReturnType<typeof batchMeshes> | undefined;
+			const p = await renderScene(kind, (s, add, mat, box, upload) => {
+				add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true, shadow: { extent: 20, far: 80 } }, [18, 12, 0]);
+				thing(s, mat, box, lambertMaterial({ baseColor: [0.5, 0.5, 0.5, 1] }), [0, -0.3, 0], [40, 0.2, 40]).name = 'Floor';
+				const cone = upload('Cone', createConeGeometry(0.6, 0.4, 24)), tube = upload('Tube', createCylinderGeometry(0.5, 0.5, 0.4, 24));
+				for (let i = 0; i < 30; i++) {
+					const paint = lambertMaterial({ baseColor: [(i % 3) / 2, (i % 4) / 3, 0.4, 1] });
+					// 20 blocks, 10 rarer shapes, and among the blocks tall ones to the right of the view.
+					const n = thing(s, mat, box, paint, i < 20 ? [(i % 5) * 2.6 - 5.2, 0, Math.floor(i / 5) * 2 - 6] : [((i - 20) % 5) * 2.6 - 5.2, 0, i < 25 ? 3 : 6], [0.9, 0.3, 0.9]);
+					n.name = `B${i}`;
+					if (i >= 20) n.attach({ ...(n.attachment as MeshAttachment), geometry: i % 2 ? cone : tube });
+					if (i < 20 && i % 5 === 4) n.setPosition(13, 1.5, n.position[2]).setScale(0.5, 4, 0.9);
+					n.attach({ ...(n.attachment as MeshAttachment), castShadow: true, receiveShadow: true });
+				}
+			}, undefined, {
+				customRender: async (s, cam, renderer) => {
+					if (batched) batch = batchMeshes(s, renderer, s.root, { filter: (n) => n.name !== 'Floor' });
+					await later(() => [motionBlurPass({ shutter: 1 })], (i) => {
+						if (moves) for (const k of [1, 7, 13, 21, 24, 28]) find(s, `B${k}`).setPosition(find(s, `B${k}`).position[0], 0, find(s, `B${k}`).position[2] + (i % 2 ? 0.7 : -0.7));
+						cam.setPosition(i * 0.15, 14, 0);
+						batch?.update(cam, 1);
+					}, 8)(s, cam, renderer);
+					if (batched) check('a batch leaves out what is not in view, but for its shadows', batch!.draws < 12 && s.root.children.at(-1)!.children.some((n) => { const r = (n.attachment as MeshAttachment).drawRange!; return r[0] > 0 && r[0] < r[1]; }), { draws: batch!.draws });
+				},
+			});
+			shots.push(Array.from({ length: 128 * 128 }, (_, i) => px(p, (i % 128) * 4 + 1, Math.floor(i / 128) * 4 + 1)));
+		}
+		const off = (b: number[][]) => shots[0]!.filter((c, i) => c.some((v, k) => Math.abs(v - b[i]![k]!) > 6)).length / shots[0]!.length;
+		const same = off(shots[1]!), control = off(shots[2]!);
+		check('batched meshes blur and cast shadows as they do on their own', same < 0.002 && control > 0.01, { same, control });
+	}
 
 	// Reflections and the environment: materials reflect it by themselves, so where a ray finds nothing on screen it must
 	// stay as it is, and where one finds a block, the block must hide it. The floor is a mirror, or black and glossy.

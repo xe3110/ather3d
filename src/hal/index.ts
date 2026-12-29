@@ -120,7 +120,7 @@ export interface PipelineDescriptor {
 	 * `TEXCOORD_11`, two to each of the 4 `vec4f` at `@location(11)` on, in one buffer (not with `'segment-quads'`).
 	 * Bit 6 replaces them all but the colors: `TEXCOORD_1` to `TEXCOORD_16`, two to each of 8 `vec4f` at locations 7 to 9
 	 * and 11 to 15, in one buffer. Bit 7 is another vertex buffer (32 bytes a vertex) as `vec4f`s at locations 7 and 8, and
-	 * bit 8 other instance matrices, at 11 to 14: what a mesh was a frame ago.
+	 * bit 8 other instance matrices, at 11 to 14: what a mesh was a frame ago. Bit 9 makes the colors one an instance.
 	 */
 	readonly uvSets?: number;
 	readonly receiveShadows?: boolean;
@@ -148,7 +148,7 @@ const PROBE_TABLE_WIDTH = 1024;
 /** A pipeline's extra vertex attributes as a bit mask (bit k = `TEXCOORD_k`, bit 4 = `COLOR_0`, bit 5 = `TEXCOORD_4..11`, bit 6 = `TEXCOORD_1..16`), from `uvSets` and `usesUV1`. */
 function uvSetMask(desc: PipelineDescriptor): number {
 	const m = (desc.uvSets ?? 0) | (desc.usesUV1 ? 2 : 0);
-	return m & (m & 64 ? 80 : 446);
+	return m & (m & 64 ? 592 : 958);
 }
 /** Floats per vertex of extra attribute `k`: 2 for a UV set, 4 for vertex colors, 16 for the UV sets past 3, 32 for all of them, then 8 and 16. */
 const extraSize = (k: number): number => [2, 2, 2, 2, 4, 16, 32, 8, 16][k]!;
@@ -1303,7 +1303,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 			.filter((k) => uvSetMask(desc) & (1 << k))
 			.map((k) => ({
 				arrayStride: extraSize(k) * 4 * pair,
-				stepMode: k > 7 ? 'instance' : step,
+				stepMode: k > 7 || (k === 4 && desc.uvSets! & 512) ? 'instance' : step,
 				attributes: k > 4 ? uvPairs(k).map((shaderLocation, i) => ({ shaderLocation, offset: i * 16, format: 'float32x4' })) : [
 					{ shaderLocation: 6 + k, offset: 0, format: k === 4 ? 'float32x4' : 'float32x2' },
 					...(segments && k === 4 ? [{ shaderLocation: 13, offset: 16, format: 'float32x4' }] : []),
@@ -2113,7 +2113,11 @@ export class WebGL2Backend extends HeadlessMockBackend {
 
 	override destroyBuffer(ref: GPUBufferRef): void {
 		const buf = this._glBuffers.get(ref.id);
-		if (buf && this._gl) this._gl.deleteBuffer(buf);
+		if (buf && this._gl) {
+			this._gl.deleteBuffer(buf);
+			// An optional attribute left on without its buffer would fail every later draw, even one that doesn't read it.
+			for (let i = 7; i < 16; i++) this._gl.disableVertexAttribArray(i);
+		}
 		this._glBuffers.delete(ref.id);
 		super.destroyBuffer(ref);
 	}
@@ -2390,7 +2394,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			if (uBuf) {
 				gl.bindBuffer(gl.ARRAY_BUFFER, uBuf);
 				if (k > 4) uvPairs(k).forEach((loc, i) => attrib(loc, 4, extraSize(k) * 4, i * 16, k > 7 ? 1 : step));
-				else attrib(6 + k, extraSize(k), extraSize(k) * 4 * pair, 0);
+				else attrib(6 + k, extraSize(k), extraSize(k) * 4 * pair, 0, k === 4 && desc.uvSets! & 512 ? 1 : step);
 				if (segments && k === 4) attrib(13, 4, 32, 16);
 			} else if (k < 5) {
 				// No buffer: UVs read (0, 0) and vertex colors white.

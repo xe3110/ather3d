@@ -17,9 +17,9 @@ Drawing 5,000 separate boxes that all turn, main-thread milliseconds per frame (
 
 | | Three.js, WebGL 2 | ather3d, WebGL 2 | Three.js, WebGPU | ather3d, WebGPU |
 | --- | ---: | ---: | ---: | ---: |
-| 50 materials | 2.4 | **2.2** | 10.0 | **2.4** |
-| 50 materials, with shadows | 4.6 | **2.9** | 11.5 | **3.8** |
-| A material for each box | **4.6** | 6.0 | 10.5 | **7.9** |
+| 50 materials | 2.4 | **2.1** | 9.9 | **2.3** |
+| 50 materials, with shadows | 4.5 | **2.7** | 11.7 | **3.7** |
+| A material for each box | **4.3** | 5.9 | 10.8 | **7.6** |
 
 How to read these numbers:
 - **Bundle size:** ather3d is smaller largely because it does less (see [Not supported yet](FEATURES.md#not-supported-yet)). The comparison is the same scene, not the same feature set.
@@ -136,6 +136,34 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
   | `bezierInterpolant()` | r188 `InterpolateBezier` | |
   | `clipJSONFromLegacy()` | `AnimationClip.parseAnimation()` (removed) | Three.js's own code for morph keys threw (it read past the last key) and named its tracks `morphTargetInfluence`, which binds to nothing. |
   | `createSkeletonHelper()` | `SkeletonHelper` | Bones have thickness, which shows their direction; Three.js draws lines. |
+
+## Basic shapes and controls
+
+- **Names:** `ather3d/shapes` has Three.js's `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule` and `Lathe` geometries, with the same sizes and axes; `createDiscGeometry()` is `CircleGeometry` and `RingGeometry`. It has no `Extrude`, `Shape`, `Tube`, `TorusKnot`, `Text` or polyhedron geometries.
+- **Images:** V runs down, as in glTF, so a texture shows upright without `flipY`. Three.js's V runs up.
+- **Turned profiles:** `createLatheGeometry()` keeps sharp corners sharp, and faces outward whichever way the profile is listed. Three.js's smooths every corner, and turns inside out when it is listed downward.
+- **Controls:** `OrbitController` with `panZoom()` covers `OrbitControls` and `MapControls`; `FlyController` covers `FlyControls`, `FirstPersonControls` and `PointerLockControls`; `dragNodes()` is `DragControls`; `TransformGizmo` is `TransformControls`. There is no `TrackballControls` or `ArcballControls`, no arrow-key panning, and orthographic cameras don't zoom.
+
+## Large scenes
+
+- **Names:** `LODs` is `LOD`, `batchMeshes()` covers what `BatchedMesh` and `mergeGeometries()` do, `instanceColors` is `instanceColor`, and `simplifyGeometry()` is `SimplifyModifier`, which runs meshoptimizer in WebAssembly.
+- **Batching:** `batchMeshes()` takes a scene as it is and finds what can go together, and its nodes stay nodes that move, hide and can be picked. `BatchedMesh` is an object that you fill yourself with geometries and matrices, all with one material. Both can draw only the objects in view.
+- **Speed:** main-thread milliseconds per frame for 5,000 boxes, each its own color, measured like the drawing table above:
+
+  | | Three.js, WebGL 2 | ather3d, WebGL 2 | Three.js, WebGPU | ather3d, WebGPU |
+  | --- | ---: | ---: | ---: | ---: |
+  | All turning, each a scene object | 0.9 | **0.8** | 1.3 | **0.8** |
+  | All turning, matrices given to `BatchedMesh` directly | **0.5** | 0.8 | 0.7–0.8 | 0.8 |
+  | All still | **0.2** | 0.3 | 0.5 | **0.3** |
+
+  With the GPU's work, the turning boxes take 1.1 ms a frame against 2.2 to 2.5 in WebGL 2, and in WebGPU 0.9 against 1.3 (scene objects) or 0.8 to 0.9 (matrices given directly).
+- **Levels of detail:** `LODs` goes by size on screen, so it takes the object's scale and the camera's field of view into account. `LOD` goes by distance (divided by `camera.zoom`), so you set those distances for each object and lens. `addAutoLOD()` makes the simpler models and sets their sizes by itself. `LOD` can fade from one level to the next, which `LODs` can't.
+
+## OBJ and STL
+
+- **Names:** `ather3d/obj` is `OBJLoader` with `MTLLoader`, and `ather3d/stl` is `STLLoader`.
+- **Polygons:** `parseOBJ()` cuts hollow polygons properly. `OBJLoader` fans every polygon out from its first corner, which covers the hollows.
+- **Materials:** MTL materials become PBR ones here, and `MeshPhongMaterial` in Three.js.
 
 ## Lines, points and sprites
 

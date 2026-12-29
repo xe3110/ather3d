@@ -38,6 +38,7 @@ export interface Stage {
 	readonly backendKind: string;
 	/** The orbiting camera. */
 	readonly camera: SceneNode;
+	readonly orbit: OrbitController;
 	material(label: string, data: MaterialData): ResourceHandle<MaterialData>;
 	geometry(label: string, data: GeometryData): ResourceHandle<GeometryData>;
 	onFrame(fn: (dt: number) => void): void;
@@ -119,6 +120,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		mixer,
 		backendKind: backend.kind,
 		camera,
+		orbit,
 		material,
 		geometry,
 		keep: (release) => void handles.push({ release }),

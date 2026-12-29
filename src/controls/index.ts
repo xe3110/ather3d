@@ -8,6 +8,12 @@ import {
 	type Vec3,
 } from '../math/index.ts';
 
+export { dragNodes, type DragNodesOptions } from './drag.ts';
+export { FlyController, type FlyControllerOptions } from './fly.ts';
+export { TransformGizmo, type GizmoMode, type GizmoOptions, type Placement } from './gizmo.ts';
+export { panZoom, type PanZoomOptions } from './pan-zoom.ts';
+export { pointerRay } from './pointer-ray.ts';
+
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
 
@@ -34,8 +40,8 @@ export class OrbitController implements Disposable {
 	private _velTheta = 0;
 	private _velPhi = 0;
 	private readonly _damping: number;
-	private readonly _minRadius: number;
-	private readonly _maxRadius: number;
+	readonly minRadius: number;
+	readonly maxRadius: number;
 	private _element: EventTarget | null = null;
 	private _dragging = false;
 	private _lastX = 0;
@@ -52,8 +58,10 @@ export class OrbitController implements Disposable {
 	};
 
 	private readonly _onPointerMove = (e: Event): void => {
-		if (!this._dragging) return;
 		const pe = e as PointerEvent;
+		// No button down: it was let go outside the element, or the browser took the touch over.
+		if (pe.buttons === 0) this._dragging = false;
+		if (!this._dragging) return;
 		const dx = pe.clientX - this._lastX;
 		const dy = pe.clientY - this._lastY;
 		this._lastX = pe.clientX;
@@ -68,7 +76,7 @@ export class OrbitController implements Disposable {
 
 	private readonly _onWheel = (e: Event): void => {
 		const we = e as WheelEvent;
-		this.radius = Math.min(this._maxRadius, Math.max(this._minRadius, this.radius + we.deltaY * 0.005));
+		this.radius = Math.min(this.maxRadius, Math.max(this.minRadius, this.radius + we.deltaY * 0.005));
 	};
 
 	constructor(camera: SceneNode, element: EventTarget | null, options: OrbitControllerOptions = {}) {
@@ -78,8 +86,8 @@ export class OrbitController implements Disposable {
 		this.theta = options.theta ?? 0.65;
 		this.phi = options.phi ?? 1.1;
 		this._damping = options.damping ?? 0.88;
-		this._minRadius = options.minRadius ?? 1.0;
-		this._maxRadius = options.maxRadius ?? 50.0;
+		this.minRadius = options.minRadius ?? 1.0;
+		this.maxRadius = options.maxRadius ?? 50.0;
 		this._element = element;
 		if (element) {
 			element.addEventListener('pointerdown', this._onPointerDown);

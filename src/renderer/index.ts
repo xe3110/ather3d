@@ -887,7 +887,7 @@ export class Renderer implements Disposable {
 		const objectSpaceNormals = mat.normalMapType === 'object';
 		const lightProbe = probe && def.lit && !caster && customSpec?.kind !== 'raw';
 		// Vertex colors tint the base color in the main pass (shadows, as in Three.js, ignore them).
-		const vertexColors = mat.vertexColors === true && !caster && customSpec?.kind !== 'raw';
+		const vertexColors = !!mat.vertexColors && !caster && customSpec?.kind !== 'raw';
 		const local = lightProbe && localProbes;
 		// Fog, clipping planes, tone mapping, rect lights and cookies, when installed: their part of the key and the graph.
 		let fxKey = '';
@@ -980,8 +980,9 @@ export class Renderer implements Disposable {
 		// Reflection probes wrap the environment lookup, so only materials with an environment can blend them.
 		const reflect = reflections && !caster && customSpec?.kind !== 'raw' && bindings.some((b) => b.slot === 'envMap');
 		const pipeColorTarget = caster ? (caster === 'moments' ? ('rg32uint' as const) : undefined) : colorTarget;
-		if (vertexColors) uvSets |= 16;
-		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? 'vc|' : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}${rewrite?.key ?? ''}|${slotKeyParts.join(',')}`;
+		const each = vertexColors && mat.vertexColors === 'instance';
+		if (vertexColors) uvSets |= each ? 528 : 16;
+		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? (each ? 'ic|' : 'vc|') : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}${rewrite?.key ?? ''}|${slotKeyParts.join(',')}`;
 		const pipeKey = mirrored ? `${key}|m` : key;
 
 		let pipeline = this._pipelineCache.get(pipeKey);
@@ -1194,21 +1195,21 @@ export class Renderer implements Disposable {
 	 * and draws it: its indices once an instance; points and segments a quad's 6 indices once each, or, with their
 	 * quads' corners as vertices (instanced meshes), all their quads once an instance. `bound`: the last draw bound it already.
 	 */
-	_drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, buffers: (GPUBufferRef | null)[] = [], bound = false): void {
+	_drawGeometry(node: SceneNode, attachment: MeshAttachment, plan: MaterialDrawPlan | null, instanceCount: number, deformed: ReadonlyMap<SceneNode, DeformedBufferEntry>, buffers: (GPUBufferRef | null)[] = [], bound = false, shadow: 0 | 1 = 0): void {
 		const geom = this._drawn(attachment);
 		const uploaded = _uploadedGeometries.get(geom);
 		if (uploaded && !bound) {
 			const instBuf = attachment.instances ? this._getOrCreateInstanceBuffer(attachment.instances) : null;
 			const d = deformed.get(node);
 			const vBuf = d?.vertexBuffer ?? uploaded.vertexBuffer;
-			const extras: (GPUBufferRef | null)[] = !plan ? buffers : this._uvBuffersFor(uploaded, geom, plan.uvSets, d?.colors?.buffer);
+			const extras: (GPUBufferRef | null)[] = !plan ? buffers : this._uvBuffersFor(uploaded, geom, plan.uvSets, plan.uvSets & 512 ? this._instanceColors(attachment) : d?.colors?.buffer);
 			if (plan?.segments) extras[4] = uploaded.distBuffer ?? null;
 			this.backend.bindGeometry(vBuf, uploaded.indexBuffer, uploaded.indexFormat, instBuf, ...extras);
 		}
 		if (plan?.corners) this.backend.drawIndexed(geom.indices.length, instanceCount);
 		else if (plan?.segments) this.backend.drawIndexed(6, geom.positions.length / 6);
 		else if (geom.topology === 'points') this.backend.drawIndexed(6, geom.indices.length);
-		else this.backend.drawIndexed(geom.indices.length, instanceCount);
+		else this.backend.drawIndexed(indexCountOf(attachment, geom, shadow), instanceCount);
 	}
 
 	/**
@@ -1230,6 +1231,11 @@ export class Renderer implements Disposable {
 				initialData: new Float32Array(vc * size),
 			}));
 		});
+	}
+
+	private _instanceColors({ instanceColors }: MeshAttachment): GPUBufferRef {
+		if (!instanceColors) throw new Error("ather3d: vertexColors: 'instance' needs a mesh with instanceColors");
+		return this._getOrCreateInstanceBuffer(instanceColors);
 	}
 
 	/** @internal */
@@ -1326,13 +1332,13 @@ export class Renderer implements Disposable {
 	}
 
 	/** Sets `_worldAABB` to a mesh's world bounds, as deformed this frame. */
-	private _bounds(node: SceneNode, { geometry, material, instances }: MeshAttachment): void {
+	private _bounds(node: SceneNode, { geometry, material, instances, instanceBounds }: MeshAttachment): void {
 		const geom = geometry.value, mat = material.value;
 		let bounds = this._deformedBuffers.get(node)?.bounds ?? geom.bounds;
 		// A sprite turns to face the camera.
 		if (geom.topology === 'sprite') bounds = _spriteBounds!(bounds, node.worldMatrix);
-		if (instances) instancedBoundsAABB(this._worldAABB, bounds, node.worldMatrix, instances);
-		else transformAABB(this._worldAABB, bounds, node.worldMatrix);
+		if (instances && !instanceBounds) instancedBoundsAABB(this._worldAABB, bounds, node.worldMatrix, instances);
+		else transformAABB(this._worldAABB, instanceBounds ?? bounds, node.worldMatrix);
 		// Lines as wide as world units reach half that past their positions.
 		if (geom.topology === 'lines' && mat.worldUnits) {
 			const r = (mat.lineWidth ?? 1) / 2;
@@ -1782,7 +1788,7 @@ export class Renderer implements Disposable {
 					const topo = geom.topology === 'triangles' ? undefined : geom.topology;
 					// Sprites cast no shadows (nor do Three.js's); points need usePrimitives(), as they do to draw.
 					if (topo === 'sprite' || (topo === 'points' && !_spriteBounds)) continue;
-					const instanceCount = instanceCountOf(entry.attachment);
+					const instanceCount = instanceCountOf(entry.attachment, 1);
 					if (instanceCount === 0) continue;
 
 					const mat = entry.attachment.material.value;
@@ -1797,7 +1803,7 @@ export class Renderer implements Disposable {
 					set = caster;
 					normalMatrixFromMat4(this._normalMat, entry.node.worldMatrix);
 					this.backend.setObjectUniforms(entry.node.worldMatrix, this._normalMat);
-					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed, undefined, isBound(entry, fresh));
+					this._drawGeometry(entry.node, entry.attachment, caster, instanceCount, deformed, undefined, isBound(entry, fresh), 1);
 					shadowDrawCalls += 1;
 				}
 				this.backend.endPass();
@@ -1933,7 +1939,7 @@ export class Renderer implements Disposable {
 				this.backend.setObjectUniforms(item.node.worldMatrix, this._normalMat, item.probes);
 				this._drawGeometry(item.node, item.attachment, item.plan, item.instanceCount, deformed, undefined, isBound(item, fresh));
 				drawCalls += 1;
-				if (!geom.topology || geom.topology === 'triangles') triangles += (geom.indices.length / 3) * item.instanceCount;
+				if (!geom.topology || geom.topology === 'triangles') triangles += (indexCountOf(item.attachment, geom, 0) / 3) * item.instanceCount;
 			}
 		};
 
@@ -2014,10 +2020,11 @@ export class Renderer implements Disposable {
 	}
 }
 
-/** Number of instances a mesh attachment draws (1 when not instanced). */
-export function instanceCountOf(attachment: MeshAttachment): number {
-	return attachment.instances ? Math.floor(attachment.instances.length / 16) : 1;
+/** Number of instances a mesh attachment draws (1 when not instanced), in the main pass or (`1`) in shadow passes. */
+export function instanceCountOf({ instances, drawRange }: MeshAttachment, shadow: 0 | 1 = 0): number {
+	return instances ? (drawRange?.[shadow] ?? Math.floor(instances.length / 16)) : +(drawRange?.[shadow] !== 0);
 }
+const indexCountOf = ({ instances, drawRange }: MeshAttachment, geom: GeometryData, shadow: 0 | 1): number => (!instances && drawRange?.[shadow]) || geom.indices.length;
 
 export function createBoxGeometry(size = 1): GeometryData {
 	const h = size * 0.5;
@@ -2187,6 +2194,9 @@ export function adoptTexture(
 		renderer.backend.destroyTexture(current);
 	});
 }
+
+/** @internal The GPU buffers `geometry` was uploaded to, until it is released. */
+export const uploadedGeometry = (geometry: GeometryData): Pick<UploadedGeometry, 'vertexBuffer' | 'indexBuffer'> | undefined => _uploadedGeometries.get(geometry);
 
 /** @internal The GPU texture `texture` was uploaded to, until it is released. */
 export const uploadedTexture = (texture: TextureData): GPUTextureRef | undefined => _uploadedTextures.get(texture);

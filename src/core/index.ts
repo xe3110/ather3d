@@ -380,8 +380,9 @@ export interface MaterialData {
 	/**
 	 * Multiplies the base color by the mesh's vertex colors (`GeometryData.colors`, morphed when its morph targets
 	 * have colors), as Three.js's `material.vertexColors` does. A mesh without colors draws as if they were white.
+	 * `'instance'`: by its `instanceColors` instead, one for each instance (Three.js's `instanceColor`).
 	 */
-	readonly vertexColors?: boolean;
+	readonly vertexColors?: boolean | 'instance';
 	/** Points (`topology: 'points'`): their width in pixels of the target drawn into (Three.js `PointsMaterial.size`). Default `1`. */
 	readonly pointSize?: number;
 	/**
@@ -787,6 +788,17 @@ export interface MeshAttachment {
 	 * One draw call renders every instance (`drawIndexed(indexCount, instanceCount)`).
 	 */
 	readonly instances?: Float32Array;
+	/** With `instances`: a box around them all, in the node's space. Without it, the renderer works it out from every instance each frame. */
+	readonly instanceBounds?: AABB;
+	/** With `instances`: a color for each, linear RGBA (4 floats), for materials with `vertexColors: 'instance'`. */
+	readonly instanceColors?: Float32Array;
+	/**
+	 * How many of the `instances` to draw, from the first: in the main pass, and in shadow passes. (Of a mesh that isn't
+	 * instanced, how many of its indices.) Default: all.
+	 */
+	readonly drawRange?: readonly [main: number, shadow: number];
+	/** @internal Where the instances were a frame ago, in the same order, or `null` if none has moved: for motion vectors. */
+	readonly lastInstances?: () => Float32Array | null;
 	/** Optional skeleton for skinned mesh deformation (linear blend skinning). */
 	readonly skin?: SkeletonData;
 	/** Optional mutable morph target weights (one float per target in `geometry.morphTargets`). */
@@ -1126,7 +1138,8 @@ export class SceneNode implements Disposable {
 		return this;
 	}
 
-	attach(attachment: NodeAttachment): this {
+	/** Gives the node `attachment` instead of what it has (`null`: nothing). */
+	attach(attachment: NodeAttachment | null): this {
 		this._releaseAttachment();
 		for (const h of heldBy(attachment)) h.retain();
 		this.attachment = attachment;

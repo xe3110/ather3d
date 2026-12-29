@@ -41,8 +41,8 @@ export function identityMat4(out: Mat4): Mat4 {
 }
 
 export function composeTRS(out: Mat4, p: Vec3, q: Quat, s: Vec3): Mat4 {
-	const [qx, qy, qz, qw] = q;
-	const [sx, sy, sz] = s;
+	// Not taken apart as arrays, which is slower: every node that moves comes through here.
+	const qx = q[0], qy = q[1], qz = q[2], qw = q[3], sx = s[0], sy = s[1], sz = s[2];
 	const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
 	const xx = qx * x2, xy = qx * y2, xz = qx * z2;
 	const yy = qy * y2, yz = qy * z2, zz = qz * z2;

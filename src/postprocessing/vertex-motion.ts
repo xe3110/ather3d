@@ -14,9 +14,11 @@ export function vertexMotion(ctx: PostPassContext, nodes: readonly SceneNode[]):
 	let arrays = instances.get(owner);
 	if (!arrays || !frame) instances.set(owner, (arrays = new WeakMap()));
 	for (const node of nodes) {
-		const now = (node.attachment as MeshAttachment).instances, then = arrays.get(node), d = renderer._deformedBuffers.get(node);
+		const { instances: now, lastInstances: own } = node.attachment as MeshAttachment, then = own ? own() : arrays.get(node), d = renderer._deformedBuffers.get(node);
 		const vertices = d?.previous?.[1] === frame - 1 ? d.previous[0] : null;
 		const moved = now && then && now !== then && now.length === then.length ? renderer._getOrCreateInstanceBuffer(then) : null;
+		// A batch writes every frame's into one array.
+		if (own && moved) backend.writeBuffer(moved, then!);
 		if (now) arrays.set(node, now);
 		if (vertices || moved)
 			out.set(node, {

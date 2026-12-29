@@ -5,7 +5,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 - [Demos](#demos)
 - [Highlights](#highlights)
 - [Rendering in a browser](#rendering-in-a-browser) · [Cameras](#cameras)
-- [Loading glTF](#loading-gltf) · [Instancing](#instancing) · [Materials](#materials) · [Lights and shadows](#lights-and-shadows) · [Animation](#animation) · [Lines, points and sprites](#lines-points-and-sprites) · [Raycasting](#raycasting) · [Shader graphs](#shader-graphs)
+- [Loading glTF](#loading-gltf) · [Loading OBJ and STL](#loading-obj-and-stl) · [Instancing](#instancing) · [Large scenes](#large-scenes) · [Materials](#materials) · [Lights and shadows](#lights-and-shadows) · [Animation](#animation) · [Basic shapes](#basic-shapes) · [Controls](#controls) · [Lines, points and sprites](#lines-points-and-sprites) · [Raycasting](#raycasting) · [Shader graphs](#shader-graphs)
 - [Fog, clipping planes, tone mapping, render targets, post-processing and WebXR](#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr)
 - [Importing a Three.js scene](#importing-a-threejs-scene)
 - [Tree-shaking](#tree-shaking) · [Modules](#modules) · [Performance](#performance) · [Not supported yet](#not-supported-yet)
@@ -13,7 +13,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 
 ## Demos
 
-The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
+The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, as do [basic shapes and controls](https://xe3110.github.io/ather3d/shapes/) (shapes to drag about or edit with handles, your own OBJ and STL files, and an orbiting, map or walking camera), [large scenes](https://xe3110.github.io/ather3d/large-scenes/) (a town of 10,000 objects, batched or one by one, with levels of detail), [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
 [Three.js import](https://xe3110.github.io/ather3d/animation/three-import/) (skins, morph targets, clips, textures, perspective and orthographic cameras, Euler rotations, true/false and text tracks, Bezier and custom interpolants) ·
 [object group](https://xe3110.github.io/ather3d/animation/object-group/) ·
 [subclip](https://xe3110.github.io/ather3d/animation/subclip/) ·
@@ -146,6 +146,21 @@ video.update(time);
 - `mipmaps`: a file that holds mip levels uses them. For others, `mipmaps: true` makes them each frame, with the frames as uncompressed RGBA (4 times the GPU memory).
 - `worker: true` decodes in a Web Worker, so the page doesn't stall; a frame then shows a moment after `update()` asks for it.
 
+## Loading OBJ and STL
+
+```ts
+import { loadOBJ } from 'ather3d/obj';
+import { loadSTL } from 'ather3d/stl';
+
+using chair = await loadOBJ('chair.obj', scene, renderer); // with its MTL materials and textures; chair.root is in the scene
+using part = uploadGeometry(scene, renderer, 'Part', await loadSTL('part.stl')); // an STL is geometry only: the material is yours
+```
+
+- **OBJ:** polygons of any shape (hollow ones too), lines, groups, smoothing groups, negative indices and vertex colors. Free-form curves and points are skipped. A missing MTL file or texture is a warning, and the model loads without it.
+- **MTL** becomes PBR: shininess turns into roughness, and `Pr` and `Pm` are read as they are. It reads color, normal, bump, opacity, emissive, roughness and metalness maps with their scale and offset.
+- **STL:** binary and text, with flat faces, and the colors that Magics stores. Many files are Z-up and in millimeters, so turn and scale the node to suit.
+- **Files already in hand** (dropped on the page, say) go through `buildOBJ(text, base, scene, renderer)`, or `parseOBJ()`, `parseMTL()` and `parseSTL()`, which need no renderer.
+
 ## Instancing
 
 ```ts
@@ -157,6 +172,35 @@ const grid = composeInstanceMatrices(
 scene.add(new SceneNode({ name: 'Grid', attachment: { kind: 'mesh', geometry, material, castShadow: true, receiveShadow: true, instances: grid } }));
 // 100 cubes → 1 main-pass draw call + 1 shadow draw call
 ```
+
+- **Colors:** `instanceColors` (4 floats each, linear RGBA) gives every instance its own, for materials with `vertexColors: 'instance'`.
+- **Fewer of them:** `drawRange: [main, shadow]` draws only the first so many instances, in the main pass and in shadow passes.
+- **Bounds:** if you know a box around all the instances, pass it as `instanceBounds`. The renderer then doesn't work it out from every instance each frame.
+
+## Large scenes
+
+```ts
+import { LODs, addAutoLOD, batchMeshes } from 'ather3d/optimize';
+
+const lods = new LODs();
+addAutoLOD(lods, statue, scene, renderer); // makes simpler versions of a mesh by itself, or, with your own:
+lods.add([{ node: detailed, size: 0.2 }, { node: simple, size: 0.05 }, { node: rough, size: 0 }]); // shown from 20% and 5% of the view's height, and below
+using batch = batchMeshes(scene, renderer, town); // everything under `town`; then, every frame:
+lods.update(camera);
+batch.update(camera, aspect);
+renderer.render(scene, camera, aspect);
+```
+
+- **`batchMeshes()`** draws many separate meshes in few draw calls. Those that share geometry (16 or more, whose materials differ in nothing but color) become instances, each in its own color. Rarer shapes are merged while they stand still, and become instances once they move.
+- **The nodes stay yours:** they still move, hide, change color and can be picked, and `batch.update()` follows them. Meshes that you add, or whose geometry or material you swap, need a new batch. Disposing of it gives the meshes back as they were.
+- **Only what is in view** is drawn when you pass `update()` the camera and aspect, mesh by mesh, and meshes out of view still cast shadows into it. Before you draw the scene from another camera (a mirror, a probe), call it again with that one, or with none to draw everything.
+- **What it leaves alone:** skinned, morphed, blended and already instanced meshes, ones with custom shader graphs, and big ones (over `mergeBelow`, 5,000 vertices) that share their shape with no other. Merged vertices take about 60 bytes each, up to `maxVertices`.
+- **When it helps:** with many small meshes, most of all with many materials. In the demo's town of 10,000 objects, draw calls go from 3,633 to 8, and script time from about 7 to 3–4 ms a frame. Many different shapes that all move take a draw call for each shape.
+- **Motion blur and temporal antialiasing** follow batched meshes as they do separate ones.
+- **`LODs`** shows each object at the level that suits its height on screen, so it follows zoom as well as distance. It waits a little past each limit (`hysteresis`), so objects don't flicker between two. `quality` scales every limit at once, for slow devices. A last level above 0 hides the object when it is smaller.
+- **`addAutoLOD()`** makes the simpler levels (40%, 15% and 5% of the triangles, or your `ratios`) and shows each only where it strays by less than about a pixel in 1,000 (`error`). Meshes that share geometry share the levels. The mesh moves to a child of its node. Use it on still meshes: skinned and morphed ones may bend less smoothly.
+- **`simplifyGeometry(geometry, ratio, maxError)`** is what makes them, for your own use. It returns the simpler geometry and how far it strays, and keeps outlines, texture seams, vertex colors, skins and morph targets. A texture that slides counts as straying too. 200,000 triangles take a bit under a second, so do that while loading, or in a worker.
+
 
 ## Materials
 
@@ -603,6 +647,53 @@ body.update(dt);
 - Without `legs` it suits any skeleton, or part of one: a horse's neck, ears and tail, say.
 - It assumes that `root` stands along its +Y and faces +Z, on level ground.
 
+## Basic shapes
+
+```ts
+import { createConeGeometry, createLatheGeometry, createPlaneGeometry } from 'ather3d/shapes';
+
+using cone = uploadGeometry(scene, renderer, 'Cone', createConeGeometry(0.5, 2)); // radius, height
+using picture = uploadGeometry(scene, renderer, 'Picture', createPlaneGeometry(1.6, 0.9)); // faces +Z
+// A profile turned round the Y axis: [radius, height] pairs, listed in either direction.
+using bowl = uploadGeometry(scene, renderer, 'Bowl', createLatheGeometry([[0, 0], [0.5, 0], [1, 0.8], [0.9, 0.8], [0.45, 0.1], [0, 0.1]]));
+```
+
+| Function | Arguments (with defaults) |
+| --- | --- |
+| `createPlaneGeometry` | `width = 1, height = 1, widthSegs = 1, heightSegs = 1` |
+| `createDiscGeometry` | `radius = 1, innerRadius = 0, segs = 48` |
+| `createCylinderGeometry` | `radiusTop = 1, radiusBottom = 1, height = 1, radialSegs = 32, heightSegs = 1, openEnded = false` |
+| `createConeGeometry` | `radius = 1, height = 1, radialSegs = 32, heightSegs = 1, openEnded = false` |
+| `createTorusGeometry` | `radius = 1, tube = 0.4, radialSegs = 16, tubularSegs = 64` |
+| `createCapsuleGeometry` | `radius = 0.5, height = 1, capSegs = 8, radialSegs = 32` |
+| `createLatheGeometry` | `points, segs = 48, arc = 2π, crease = π / 6` |
+
+- **Boxes and spheres** are `createBoxGeometry(size)` and `createSphereGeometry(radius, widthSegs, heightSegs)` in `ather3d/renderer`.
+- **Images** show upright on these shapes: UV `(0, 0)` is the top left, where a texture's first row is. The box and the sphere have V the other way up, as Three.js does; `textureTransforms: { baseColor: { offset: [0, 1], scale: [1, -1] } }` in the material sets an image on them upright.
+- **Turned profiles** keep corners sharper than `crease` as hard edges and smooth gentler bends. Close the outline (repeat its first point) for a ring or a wheel.
+
+## Controls
+
+```ts
+import { FlyController, OrbitController, TransformGizmo, dragNodes, panZoom, pointerRay } from 'ather3d/controls';
+
+using orbit = new OrbitController(camera, canvas, { radius: 5 }); // call orbit.update() every frame
+using drag = dragNodes(scene.root, camera, canvas, { ground: true }); // before panZoom(), so that a shape gets the pointer first
+using pan = panZoom(orbit, canvas);
+// Or, instead of an orbit: using walk = new FlyController(camera, canvas, { ground: true, lock: true }); // walk.update(seconds) every frame
+
+// Handles, as in an editor. Also before panZoom(); call gizmo.update() every frame.
+using gizmo = new TransformGizmo(scene, renderer, camera, canvas, { onEnd: (node, before) => undo.push({ node, before }) });
+gizmo.target = node; // null for none
+gizmo.mode = 'turn'; // or 'move', 'scale'
+```
+
+- **`panZoom(orbit, element, options)`** adds to an orbit: panning with the right or middle button, Shift and the left one, or two fingers; pinching; and a wheel that zooms toward the pointer, by a share of the distance. `{ ground: true, swap: true }` makes it a map: the left button or one finger slides the ground, and the right button turns the view. Orthographic cameras pan, but don't zoom.
+- **`FlyController`** moves with W A S D or the arrow keys, E and Q to rise and sink, and Shift for three times the speed. Drag to look, or set `lock` to look without dragging. `ground` keeps it level, for walking. Its path is the same at any frame rate. `push` takes a direction from an on-screen stick or a gamepad. It doesn't stop at walls.
+- **`dragNodes(root, camera, element, options)`** moves the mesh under the pointer, in the plane facing the camera or, with `ground`, along the floor. `pick` chooses what moves (a mesh's group, or `null` for nothing), and `onMove` can change the position, to snap or limit it.
+- **`TransformGizmo`** puts handles on `target`: arrows and squares to move it along an axis or a plane, rings to turn it, and cubes to scale it. `local` lines them up with the object's own axes, and `moveStep`, `turnStep` and `scaleStep` snap. Esc or `cancel()` puts the object back in the middle of a drag. The handles keep their size on screen, and those that point at the viewer hide.
+- **`pointerRay(camera, element, clientX, clientY)`** gives the ray under the pointer, to pick with a `Raycaster`.
+
 ## Lines, points and sprites
 
 A geometry's `topology` says what it draws: `'triangles'` (the default), `'lines'` (index pairs, `lineWidth` pixels wide), `'points'` (each vertex a square facing the camera) or `'sprite'` (a quad that turns to face the camera). `ather3d/primitives` builds them:
@@ -817,6 +908,17 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 29.1 KB gzipp
 | Light probes from an environment image | `lightProbeFromEnvironment()` | 1.4 KB, or 0.1 KB with `prefilterEnvironment()` |
 | Reflection probes (capture, prefilter, updates, live and added probes) | `bakeReflectionProbes()` | 3.8 KB, or 2.2 KB with `prefilterEnvironment()`; the blending loads with the map code |
 | Raycasting (triangles, lines, points and sprites) | `MeshBVH`, `Raycaster` | 4.5 KB |
+| Basic shapes | `createPlaneGeometry()`, `createCylinderGeometry()` and the others in `ather3d/shapes` | 0.2 KB (plane) to 0.8 KB (turned profiles), 1.4 KB for all |
+| Panning, pinching and zooming to the pointer | `panZoom()` | 0.9 KB |
+| Flying and walking | `FlyController` | 1.0 KB |
+| Dragging objects | `dragNodes()` | 5.5 KB, or 0.9 KB next to raycasting |
+| Handles to move, turn and scale | `TransformGizmo` | 4.5 KB |
+| Batching | `batchMeshes()` | 3.7 KB |
+| Levels of detail | `LODs` | 0.9 KB |
+| Levels of detail made automatically | `addAutoLOD()` | 3.3 KB, next to `LODs` |
+| Mesh simplification | `simplifyGeometry()` | 2.9 KB |
+| OBJ and MTL loading | `loadOBJ()` | 3.7 KB, or 1.4 KB for `parseOBJ()` alone |
+| STL loading | `loadSTL()` | 0.8 KB |
 | Lines | `lineGeometry()` (or `topology: 'lines'`) | 0.3 KB |
 | Points and sprites (with points' shadows) | `pointsGeometry()`, `pointsMaterial()`, `spriteGeometry()`, `spriteMaterial()` (or `usePrimitives()`) | 2.1 KB |
 | Wide and dashed lines (with their shadows) | `lineMaterial({ lineWidth })`, `lineMaterial({ dashSize })` (or `useWideLines()`) | 3.1 KB |
@@ -850,11 +952,15 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/hal` | `GraphicsBackend` contract (including `compressedTextureFormats`), `WebGPUBackend`, `WebGL2Backend`, `HeadlessMockBackend` |
 | `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, `sampleTexture`, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical / Skin shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useRectAreaLights`, `useCubeMaps`, `useExtraMaps` (optional: awaits the on-demand map code) |
 | `ather3d/spatial` | `MeshBVH`, `Raycaster` (triangles, lines, points and sprites), `raycastSprite` |
+| `ather3d/shapes` | `createPlaneGeometry`, `createDiscGeometry`, `createCylinderGeometry`, `createConeGeometry`, `createTorusGeometry`, `createCapsuleGeometry`, `createLatheGeometry` (`createBoxGeometry` and `createSphereGeometry` are in `ather3d/renderer`) |
 | `ather3d/primitives` | `lineGeometry`, `lineIndices`, `pointsGeometry`, `spriteGeometry`, `lineMaterial`, `pointsMaterial`, `spriteMaterial`, `usePrimitives`, `useWideLines` |
 | `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, any number of lights and shadows (optional `maxLights` and `maxShadowTiles` budgets), `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useShadowMapSizes` (per-light `shadow.mapSize`, with `packShadowTiles`), `useCascadedShadows` (`shadow.cascades`), `useDeferredLighting`, `useBackgroundTextures`, `useRefraction`, `createLiveTexture`, `createAnimatedAVIF`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
 | `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `ssaoPass`, `ssrPass`, `depthOfFieldPass`, `motionBlurPass`, `taaPass`, `outlinePass`, `bloomPass`, `toneMapPass`, `smaaPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `shaderPass`; `drawDepthQuad` for your own |
 | `ather3d/xr` | `WebXRManager` (stereo multi-view `renderXR`, session & input events, controller `SceneNode` pose sync), `xrProjectionToClipSpace` |
-| `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`) |
+| `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`), `panZoom`, `FlyController`, `dragNodes`, `TransformGizmo`, `pointerRay` |
+| `ather3d/optimize` | `batchMeshes`, `LODs`, `addAutoLOD`, `simplifyGeometry` |
+| `ather3d/obj` | `loadOBJ`, `buildOBJ`, `parseOBJ`, `parseMTL` |
+| `ather3d/stl` | `loadSTL`, `parseSTL` |
 | `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `embody` (a body's own way of moving), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
 | `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights and the extensions above, with `decodeDraco` / `transcodeBasis` hooks and the `createDracoDecoder` / `createBasisTranscoder` helpers that fill them), `createKTX2Video` and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
 | `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes (`uv` to `uv3`), textures and `CubeTexture`s, from pixel data or from images (`<img>`, `ImageBitmap`, canvas or `VideoFrame`, read back through a 2D canvas, and playing `<video>`s; `await whenThreeImagesReady(scene)` first so they have loaded), honoring `flipY` and `anisotropy` (`importThreeTexture`; a custom `resolveTexture` returns images as decoded and the importer flips their UVs for `flipY`), the Basic / Lambert / Phong / Toon / Matcap / Standard / Physical materials (including `alphaMap`, `lightMap`, `bumpMap`, `displacementMap`, separate `roughnessMap`/`metalnessMap`, `specularMap`, `specularIntensityMap`/`specularColorMap`, `gradientMap`, `matcap`, `envMap`, physical maps, UV transforms (`offset`, `repeat`, `rotation`, `center`, or the explicit `matrix` Three.js's glTF loader sets) and `channel`s, `normalMapType`, and Basic / Lambert / Phong `combine`, `reflectivity`, `refractionRatio` and refraction-mapped `envMap`s; it installs the map shader code at once, so imported maps show from the first frame), `Scene.environment`, `Scene.background` (a color, a texture or a cube texture, with `backgroundIntensity`, `backgroundBlurriness`, `backgroundRotation`, and a screen image's UV transform and orientation), the five light kinds, a `SpotLight`'s `map` (`importThreeScene()`, installing `useLightCookies()`), `RectAreaLight`s (installing `useRectAreaLights()`), `LightProbe`s, perspective and orthographic cameras, vertex colors, skinned meshes (attached or detached) and morph targets (whole-shape or offset, with vertex colors and names), `Scene.fog` and materials' clipping and tone-mapping settings, and, through `importThreeAnimations()`, animation clips; `importThreeRendererSettings()` copies a `WebGLRenderer`'s tone mapping, exposure and clipping planes. It uses structural typing only and never imports `three`. |
@@ -866,7 +972,8 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 | | ather3d |
 | --- | ---: |
 | Shadowed PBR cube bundle | 86.6 KB minified, 29.1 KB gzipped |
-| Draw 5,000 separate moving meshes with 50 materials, main-thread time per frame | ~2.2 ms (WebGL 2), ~2.4 ms (WebGPU) |
+| Draw 5,000 separate moving meshes with 50 materials, main-thread time per frame | ~2.1 ms (WebGL 2), ~2.3 ms (WebGPU) |
+| The same with `batchMeshes()`, each mesh its own color | ~0.8 ms |
 | Raycast on a 100k-triangle mesh (SAH BVH), per ray | ~0.9 µs |
 | BVH build for a 100k-triangle mesh | ~43 ms |
 | Update a 10,001-node scene with 10 moved nodes (12 nodes visited) | ~0.004 ms |
@@ -875,6 +982,11 @@ Timings are medians and vary by roughly ±20% between runs. For how these compar
 
 ## Not supported yet
 
+- FBX, USD, Collada, PLY and other formats, and exporters of any kind
+- Trackball and arcball cameras
+- Positional audio, 3D textures, and compute shaders of your own
+- Global illumination, god rays, lens flares and film grain as ready-made effects
+- Extruded outlines, tubes along a path, text and polyhedra as ready-made shapes
 - Outside the browser, AVIF images with an ICC profile made of lookup tables, or for gray only, are read as sRGB (profiles of curves and a matrix, the usual kind, are converted)
 
 ## Agent devtools (MCP + CodeMode)
@@ -898,4 +1010,4 @@ See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md) for setup, and [`pack
 
 The same checks run in any browser on the demo site's **[device test](https://xe3110.github.io/ather3d/device-test/)** page (`/device-test/`): open it on a phone, tablet or another computer to see what passes there, with a report to copy or open as a GitHub issue. Nothing is sent by itself. `?run=both`, `?run=webgpu` or `?run=webgl2` starts right away. If a run is cut short (a phone can close a tab that uses too much memory), the page says at which check. Without a GPU, `npm run check:gpu:software` runs the check on Chrome's software renderer, which takes several minutes.
 
-To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, the meadow at `/nature/`, lines, points and sprites at `/primitives/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, the device test at `/device-test/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/routes.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.
+To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, the meadow at `/nature/`, lines, points and sprites at `/primitives/`, basic shapes and controls at `/shapes/`, batching and levels of detail at `/large-scenes/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, the device test at `/device-test/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/routes.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.

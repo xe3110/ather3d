@@ -24,6 +24,7 @@ import {
 import type { MaterialTextureSlot } from '../shading/index.ts';
 import { useMeshDeformation, type AnimationClip, type InterpolationMode, type KeyframeTrack, type NodeTrackPath } from '../animation/index.ts';
 import { loadRefraction, registerMaterial, registerPrimitives, uploadGeometry, uploadTexture, type Renderer } from '../renderer/index.ts';
+import { decodeImageFile } from '../renderer/decode.ts';
 import { isCompressedFormat, type CompressedTextureFormat } from '../hal/index.ts';
 import type { KTX2Info } from './ktx2.ts';
 import type { MeshoptFilter, MeshoptMode } from './meshopt.ts';
@@ -786,36 +787,6 @@ function mapFilter(glFilter?: number): TextureFilter {
 	return 'linear';
 }
 
-async function defaultDecodeImage(bytes: Uint8Array, mimeType: string): Promise<TextureData> {
-	// Outside the browser (Node, workers without a canvas): ather3d's own PNG and JPEG decoders.
-	if (typeof createImageBitmap !== 'function' || (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined')) return (await import('../renderer/image.ts')).decodeImage(bytes);
-	const copy = new Uint8Array(bytes.byteLength);
-	copy.set(bytes);
-	const blob = new Blob([copy], { type: mimeType });
-	const bitmap = await createImageBitmap(blob);
-	try {
-		const w = bitmap.width;
-		const h = bitmap.height;
-		const canvas =
-			typeof OffscreenCanvas !== 'undefined'
-				? new OffscreenCanvas(w, h)
-				: Object.assign(document.createElement('canvas'), { width: w, height: h });
-		const ctx = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
-		if (!ctx) throw new Error('ather3d/gltf: failed to create 2D canvas for image decode');
-		ctx.drawImage(bitmap, 0, 0);
-		const imgData = ctx.getImageData(0, 0, w, h);
-		return {
-			width: w,
-			height: h,
-			format: 'rgba8unorm-srgb',
-			data: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
-			generateMipmaps: true,
-		};
-	} finally {
-		bitmap.close();
-	}
-}
-
 /**
  * Loads a complete glTF 2.0 scene graph (nodes, transforms, meshes, UVs, normals,
  * PBR materials, embedded textures) into `scene` with ref-counted `ResourceHandle`s
@@ -929,7 +900,7 @@ export async function loadGLTF(
 				return undefined;
 			}
 			checkAborted(signal);
-			if (!basis) return (options.decodeImage ?? defaultDecodeImage)(bytes, mime);
+			if (!basis) return (options.decodeImage ?? decodeImageFile)(bytes, mime);
 			const { readKTX2 } = await import('./ktx2.ts');
 			const transcode = options.transcodeBasis ?? (await import('./basis.ts')).transcodeBasis;
 			const info = readKTX2(bytes);

@@ -15,7 +15,7 @@ import {
 	toonMaterial,
 	unlitMaterial,
 } from '../src/core/index.ts';
-import type { GeometryData, MaterialData, MeshAttachment, SpotLightAttachment, TextureData, TextureTransform } from '../src/core/index.ts';
+import type { CameraAttachment, GeometryData, MaterialData, MeshAttachment, ResourceHandle, SpotLightAttachment, TextureData, TextureTransform } from '../src/core/index.ts';
 import {
 	HeadlessMockBackend,
 	WebGL2Backend,
@@ -109,9 +109,17 @@ import { createAnimatedAVIF, 	Renderer,
 	type GpuMeshDeformer,
 	uploadedTexture,
 } from '../src/renderer/index.ts';
-import { OrbitController } from '../src/controls/index.ts';
+import { LODs, addAutoLOD, batchMeshes, simplifyGeometry } from '../src/optimize/index.ts';
+import { buildOBJ, parseMTL, parseOBJ } from '../src/obj/index.ts';
+import { parseSTL } from '../src/stl/index.ts';
+import { FlyController, OrbitController, TransformGizmo, dragNodes, panZoom, pointerRay, type FlyControllerOptions, type Placement } from '../src/controls/index.ts';
+import { createCapsuleGeometry, createConeGeometry, createCylinderGeometry, createDiscGeometry, createLatheGeometry, createPlaneGeometry, createTorusGeometry } from '../src/shapes/index.ts';
 import { deformedBounds } from '../src/animation/gpu-deform.ts';
-import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, orthoZeroToOne, quatFromAxisAngle, type Vec3 } from '../src/math/index.ts';
+import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, orthoZeroToOne, quatFromAxisAngle, type Vec3,
+	normalMatrixFromMat4,
+	transformPoint,
+	transformDirection,
+} from '../src/math/index.ts';
 import {
 	AnimationMixer,
 	bezierInterpolant,
@@ -9747,4 +9755,750 @@ test('WebXRManager: asymmetric projection conversion, stereo multi-view renderXR
 	await xr.exitSession();
 	assert.equal(ended, true);
 	assert.equal(xr.isPresenting, false);
+});
+
+test('Basic shapes: closed where they should be, faces and normals outward, images upright', () => {
+	/** Signed volume (positive when the faces look outward), edges with one face, and the worst normal against its face. */
+	const measure = (g: GeometryData) => {
+		const at = (i: number) => [g.positions[i * 3]!, g.positions[i * 3 + 1]!, g.positions[i * 3 + 2]!];
+		// Rounded before keying (−0 included), so vertices repeated for UVs or hard edges count as one.
+		const key = (i: number) => at(i).map((v) => Math.round(v * 1e5) + 0).join();
+		const edges = new Map<string, number>();
+		let volume = 0, facing = 1, area = 0;
+		for (let t = 0; t < g.indices.length; t += 3) {
+			const [i, j, k] = [g.indices[t]!, g.indices[t + 1]!, g.indices[t + 2]!];
+			const [a, b, c] = [at(i), at(j), at(k)] as [number[], number[], number[]];
+			const u = b.map((v, n) => v - a[n]!), w = c.map((v, n) => v - a[n]!);
+			const n = [u[1]! * w[2]! - u[2]! * w[1]!, u[2]! * w[0]! - u[0]! * w[2]!, u[0]! * w[1]! - u[1]! * w[0]!];
+			const len = Math.hypot(...n);
+			assert.ok(len > 1e-9, 'no triangle without area');
+			area += len / 2;
+			volume += (a[0]! * n[0]! + a[1]! * n[1]! + a[2]! * n[2]!) / 6;
+			for (const v of [i, j, k]) {
+				const m = [...g.normals.subarray(v * 3, v * 3 + 3)];
+				assert.ok(Math.abs(Math.hypot(...m) - 1) < 1e-5, 'unit normals');
+				facing = Math.min(facing, (m[0]! * n[0]! + m[1]! * n[1]! + m[2]! * n[2]!) / len);
+			}
+			for (const [p, q] of [[i, j], [j, k], [k, i]] as const) {
+				const [x, y] = [key(p), key(q)];
+				edges.set(x < y ? `${x}|${y}` : `${y}|${x}`, (edges.get(x < y ? `${x}|${y}` : `${y}|${x}`) ?? 0) + (x < y ? 1 : -1));
+			}
+		}
+		return { volume, area, facing, open: [...edges.values()].filter((v) => v !== 0).length };
+	};
+	const near = (got: number, want: number, tolerance: number, what: string) => assert.ok(Math.abs(got - want) <= tolerance * Math.abs(want || 1), `${what}: ${got}, expected ${want}`);
+
+	const solids: Array<[string, GeometryData, number]> = [
+		['cylinder', createCylinderGeometry(1, 1, 2, 96), Math.PI * 2],
+		['truncated cone', createCylinderGeometry(0.5, 1, 3, 96, 4), Math.PI * (0.25 + 0.5 + 1)],
+		['cone', createConeGeometry(1, 3, 96, 3), Math.PI],
+		['upturned cone', createCylinderGeometry(1, 0, 3, 96, 3), Math.PI],
+		['torus', createTorusGeometry(2, 0.5, 48, 96), 2 * Math.PI ** 2 * 2 * 0.25],
+		['capsule', createCapsuleGeometry(1, 2, 24, 96), Math.PI * 2 + (4 / 3) * Math.PI],
+		['capsule of height 0', createCapsuleGeometry(1, 0, 24, 96), (4 / 3) * Math.PI],
+		['lathe, listed upward', createLatheGeometry([[0, 0], [1, 0], [1, 2], [0, 2]], 96), Math.PI * 2],
+		['lathe, listed downward', createLatheGeometry([[0, 2], [1, 2], [1, 0], [0, 0]], 96), Math.PI * 2],
+		['lathe, a closed ring', createLatheGeometry([[1, 0], [2, 0], [2, 1], [1, 1], [1, 0]], 96), Math.PI * 3],
+		['lathe, a cup with an inside', createLatheGeometry([[0, 0], [1, 0], [1, 1], [0.9, 1], [0.9, 0.1], [0, 0.1]], 96), Math.PI * (1 - 0.81 * 0.9)],
+	];
+	for (const [name, g, volume] of solids) {
+		const m = measure(g);
+		near(m.volume, volume, 0.01, `${name} volume`);
+		assert.equal(m.open, 0, `${name} has no gaps`);
+		assert.ok(m.facing > 0.8, `${name} normals agree with its faces (${m.facing})`);
+	}
+	// Flat ones face +Z, and a tube without ends is open at both.
+	for (const g of [createPlaneGeometry(2, 3, 2, 3), createDiscGeometry(1, 0, 96), createDiscGeometry(1, 0.5, 96)]) {
+		assert.ok(g.normals.every((v, i) => Math.abs(v - (i % 3 === 2 ? 1 : 0)) < 1e-9));
+		assert.ok(measure(g).facing > 0.999);
+	}
+	near(measure(createPlaneGeometry(2, 3, 2, 3)).area, 6, 1e-6, 'plane area');
+	near(measure(createDiscGeometry(1, 0.5, 96)).area, Math.PI * 0.75, 0.01, 'ring area');
+	assert.equal(measure(createCylinderGeometry(1, 1, 1, 12, 1, true)).open, 24);
+	// Upright images: V grows downward (row 0 of a texture is its top), U to the right as seen from the front.
+	for (const [name, g] of [['plane', createPlaneGeometry()], ['disc', createDiscGeometry()], ['cylinder', createCylinderGeometry(1, 1, 1, 32, 1, true)], ['capsule', createCapsuleGeometry()], ['lathe', createLatheGeometry([[1, 0], [1, 1]])]] as const) {
+		const uv = g.uvs!, p = g.positions;
+		for (let t = 0; t < g.indices.length; t += 3) {
+			const [i, j, k] = [g.indices[t]!, g.indices[t + 1]!, g.indices[t + 2]!];
+			const turn = (uv[j * 2]! - uv[i * 2]!) * (uv[k * 2 + 1]! - uv[i * 2 + 1]!) - (uv[k * 2]! - uv[i * 2]!) * (uv[j * 2 + 1]! - uv[i * 2 + 1]!);
+			assert.ok(turn < 0, `${name}: the image is not mirrored`);
+		}
+		const top = p.reduce((best, _, i) => (i % 3 === 1 && p[i]! > p[best]! ? i : best), 1), bottom = p.reduce((best, _, i) => (i % 3 === 1 && p[i]! < p[best]! ? i : best), 1);
+		assert.ok(uv[((top - 1) / 3) * 2 + 1]! < uv[((bottom - 1) / 3) * 2 + 1]!, `${name}: V 0 is at the top`);
+	}
+	// A bend of 10° is smoothed and one of 90° is not; `crease` decides.
+	const verts = (g: GeometryData) => g.positions.length / 3;
+	const bend: Array<[number, number]> = [[1, 2], [1, 1], [1.17, 0]];
+	assert.equal(verts(createLatheGeometry(bend, 8)), 9 * 3);
+	assert.equal(verts(createLatheGeometry(bend, 8, Math.PI * 2, 0.1)), 9 * 4);
+	assert.ok(createCylinderGeometry(1, 1, 1, 400, 200).indices instanceof Uint32Array, 'more than 65,535 vertices need 32-bit indices');
+	near(measure(createLatheGeometry([[1, 0], [1, 1]], 96, Math.PI)).area, Math.PI, 0.01, 'half a turn');
+});
+
+/** An element for the controls: 200 × 100 pixels at (0, 0), taking the events the tests send. */
+class FakeElement extends EventTarget {
+	readonly style = { touchAction: 'pan-y' };
+	readonly ownerDocument = { pointerLockElement: null as unknown, defaultView: new EventTarget(), exitPointerLock: () => void (this.ownerDocument.pointerLockElement = null) };
+	private readonly _listeners: Array<{ type: string; fn: (e: Event) => void; capture: boolean }> = [];
+	// Browsers call capturing listeners first, on the target too; Node's EventTarget calls all in the order they came.
+	override addEventListener(type: string, fn: unknown, options?: boolean | AddEventListenerOptions): void {
+		this._listeners.push({ type, fn: fn as (e: Event) => void, capture: typeof options === 'object' ? !!options.capture : !!options });
+	}
+	override removeEventListener(type: string, fn: unknown, options?: boolean | EventListenerOptions): void {
+		const capture = typeof options === 'object' ? !!options.capture : !!options;
+		const i = this._listeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === capture);
+		if (i >= 0) this._listeners.splice(i, 1);
+	}
+	override dispatchEvent(e: Event): boolean {
+		let stopped = false;
+		e.stopImmediatePropagation = () => void (stopped = true);
+		const all = this._listeners.filter((l) => l.type === e.type);
+		for (const l of [...all.filter((o) => o.capture), ...all.filter((o) => !o.capture)]) if (!stopped) l.fn(e);
+		return !e.defaultPrevented;
+	}
+	getBoundingClientRect() { return { left: 0, top: 0, width: 200, height: 100 }; }
+	requestPointerLock() { this.ownerDocument.pointerLockElement = this; }
+	send(type: string, init: Record<string, unknown> = {}): Event {
+		const e = Object.assign(new Event(type, { cancelable: true }), { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, shiftKey: false, clientX: 0, clientY: 0, ...init });
+		this.dispatchEvent(e);
+		return e;
+	}
+	drag(from: [number, number], to: [number, number], init: Record<string, unknown> = {}): void {
+		this.send('pointerdown', { clientX: from[0], clientY: from[1], ...init });
+		this.send('pointermove', { clientX: to[0], clientY: to[1], ...init });
+		this.send('pointerup', { clientX: to[0], clientY: to[1], ...init, buttons: 0 });
+	}
+	get html(): HTMLElement { return this as unknown as HTMLElement; }
+}
+const controlCamera = (extra: Partial<CameraAttachment> = {}, position: [number, number, number] = [0, 0, 0]) =>
+	new SceneNode({ position, attachment: { kind: 'camera', fovRad: Math.PI / 2, near: 0.1, far: 100, reverseZ: true, ...extra } });
+const close = (got: ArrayLike<number>, want: readonly number[], what: string, tolerance = 1e-5) =>
+	want.forEach((w, i) => assert.ok(Math.abs(got[i]! - w) < tolerance, `${what}: [${Array.from(got).map((v) => v.toFixed(5)).join(', ')}], expected [${want.join(', ')}]`));
+
+test('pointerRay() and panZoom(): what is under the pointer stays under it', () => {
+	const el = new FakeElement(), camera = controlCamera();
+	/** Where the ray under (x, y) meets the plane through `target` that faces the camera. */
+	const under = (x: number, y: number, target: readonly number[]) => {
+		camera.updateWorldMatrices();
+		const { origin: o, direction: d } = pointerRay(camera, el.html, x, y), m = camera.worldMatrix;
+		const n = [m[8]!, m[9]!, m[10]!], dot = (a: ArrayLike<number>) => a[0]! * n[0]! + a[1]! * n[1]! + a[2]! * n[2]!;
+		const t = (dot(target) - dot(o)) / dot(d);
+		return [0, 1, 2].map((i) => o[i]! + d[i]! * t);
+	};
+	const orbit = new OrbitController(camera, el, { radius: 5, theta: 0.7, phi: 1.1, target: [1, 2, 3] });
+	close(under(100, 50, orbit.target), [1, 2, 3], 'the middle of the view is the target');
+	const pan = panZoom(orbit, el.html);
+	assert.equal(el.style.touchAction, 'none');
+
+	// Right button: the point grabbed follows the pointer, and the orbit doesn't turn.
+	let grabbed = under(60, 30, orbit.target);
+	el.drag([60, 30], [90, 70], { button: 2 });
+	orbit.update();
+	close(under(90, 70, orbit.target), grabbed, 'panned');
+	assert.equal(orbit.theta, 0.7);
+	// The wheel zooms toward the pointer, keeps the page from scrolling, and stops at the limits.
+	grabbed = under(150, 20, orbit.target);
+	assert.ok(el.send('wheel', { deltaY: -200, deltaMode: 0, clientX: 150, clientY: 20 }).defaultPrevented);
+	orbit.update();
+	assert.ok(orbit.radius < 4.5 && orbit.radius > 3);
+	close(under(150, 20, orbit.target), grabbed, 'zoomed');
+	for (let i = 0; i < 40; i++) el.send('wheel', { deltaY: 500, deltaMode: 0, clientX: 100, clientY: 50 });
+	assert.equal(orbit.radius, orbit.maxRadius);
+	// Two fingers twice as far apart halve the distance; the orbit gets neither finger's moves.
+	orbit.radius = 8;
+	orbit.update();
+	const { theta } = orbit;
+	el.send('pointerdown', { pointerId: 1, pointerType: 'touch', clientX: 80, clientY: 50 });
+	el.send('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 120, clientY: 50 });
+	el.send('pointermove', { pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 50 });
+	el.send('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 140, clientY: 50 });
+	el.send('pointerup', { pointerId: 1, buttons: 0 });
+	el.send('pointerup', { pointerId: 2, buttons: 0 });
+	orbit.update();
+	assert.ok(Math.abs(orbit.radius - 4) < 1e-9 && orbit.theta === theta, `pinched to ${orbit.radius}`);
+	// One finger, or the left button, still orbits.
+	el.drag([10, 10], [30, 10]);
+	orbit.update();
+	assert.ok(orbit.theta < theta);
+	// Let go outside the element: a move with no button down no longer turns it.
+	el.send('pointerdown', { clientX: 0, clientY: 0 });
+	for (let i = 0; i < 400; i++) orbit.update();
+	const still = orbit.theta;
+	el.send('pointermove', { clientX: 90, clientY: 0, buttons: 0 });
+	orbit.update();
+	assert.equal(orbit.theta, still);
+	pan.dispose();
+	assert.equal(el.style.touchAction, 'pan-y');
+	const target = [...orbit.target];
+	el.drag([60, 30], [90, 70], { button: 2 });
+	assert.deepEqual([...orbit.target], target);
+
+	// Map style: the left button slides along the ground.
+	orbit.phi = 0.8;
+	for (let i = 0; i < 400; i++) orbit.update();
+	const map = panZoom(orbit, el.html, { ground: true, swap: true }), { theta: before } = orbit;
+	const y = orbit.target[1];
+	el.drag([100, 50], [130, 80]);
+	orbit.update();
+	assert.ok(orbit.target[1] === y && orbit.theta === before && orbit.target[0] !== target[0]);
+	map.dispose();
+	orbit.dispose();
+
+	// Orthographic: parallel rays, `zoom` and an off-center box included.
+	const flat = controlCamera({ ortho: { left: -2, right: 6, top: 3, bottom: -1, zoom: 2 } });
+	flat.updateWorldMatrices();
+	const ray = pointerRay(flat, el.html, 200, 0);
+	close(ray.origin, [4, 2, 0], 'orthographic origin');
+	close(ray.direction, [0, 0, -1], 'orthographic direction');
+});
+
+test('FlyController: same path at any frame rate, keys by place, typing ignored', () => {
+	const run = (fps: number, options: FlyControllerOptions = {}, code = 'KeyW') => {
+		const keys = new EventTarget(), el = new FakeElement(), camera = controlCamera();
+		using fly = new FlyController(camera, el.html, { speed: 2, keys, ...options });
+		const key = (type: string, init: Record<string, unknown>) => void keys.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { code, ctrlKey: false, metaKey: false, altKey: false, ...init }));
+		fly.look(-200, -200); // half a radian to the left and up
+		key('keydown', {});
+		for (let i = 0; i < fps; i++) fly.update(1 / fps);
+		key('keyup', {});
+		for (let i = 0; i < fps * 3; i++) fly.update(1 / fps);
+		return { at: [...camera.position], camera, key, fly, el };
+	};
+	const a = run(30), b = run(144);
+	close(a.at, b.at, '30 and 144 frames a second');
+	close([Math.hypot(...a.at)], [2], 'speed × time, easing in and out included', 1e-4);
+	close(a.at, [-2 * Math.sin(0.5) * Math.cos(0.5), 2 * Math.sin(0.5), -2 * Math.cos(0.5) ** 2], 'where it looks', 1e-4);
+	close(run(60, { ground: true }).at, [-2 * Math.sin(0.5), 0, -2 * Math.cos(0.5)], 'walking stays level', 1e-4);
+	close(run(60, { damping: 0 }).at, a.at, 'no easing', 1e-4);
+	close(run(60, {}, 'KeyE').at, [0, 2, 0], 'E rises', 1e-4);
+
+	// Taking over a camera keeps the way it looks.
+	const posed = controlCamera();
+	posed.setQuaternion(...a.camera.quaternion);
+	const next = new FlyController(posed, null);
+	close([next.yaw, next.pitch], [0.5, 0.5], 'yaw and pitch from the camera');
+
+	const keys = new EventTarget(), el = new FakeElement(), camera = controlCamera();
+	const fly = new FlyController(camera, el.html, { keys, lock: true, damping: 0 });
+	const press = (init: Record<string, unknown>) => { const e = Object.assign(new Event('keydown', { cancelable: true }), { code: 'KeyW', ...init }); keys.dispatchEvent(e); return e.defaultPrevented; };
+	assert.equal(press({ ctrlKey: true }), false);
+	Object.defineProperty(keys, 'tagName', { value: 'INPUT', configurable: true });
+	assert.equal(press({}), false);
+	Object.defineProperty(keys, 'tagName', { value: 'BODY' });
+	fly.update(1);
+	close(camera.position, [0, 0, 0], 'neither moved it');
+	assert.equal(press({}), true);
+	el.ownerDocument.defaultView.dispatchEvent(new Event('blur'));
+	fly.update(1);
+	close(camera.position, [0, 0, 0], 'losing the focus lets go of the keys');
+	// Pointer lock: moves count without a drag, and disposing frees the pointer.
+	el.send('pointerdown');
+	assert.equal(el.ownerDocument.pointerLockElement, el);
+	el.send('pointermove', { movementX: -100, movementY: 0, buttons: 0 });
+	close([fly.yaw], [0.25], 'locked look');
+	fly.push[2] = -1;
+	fly.update(1);
+	close(camera.position, [-3 * Math.sin(0.25), 0, -3 * Math.cos(0.25)], 'pushed by a stick');
+	fly.dispose();
+	assert.equal(el.ownerDocument.pointerLockElement, null);
+	assert.equal(press({}), false);
+});
+
+test('dragNodes(): the point grabbed stays under the pointer, under turned and scaled parents', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using material = registerMaterial(scene, 'Box', pbrMaterial());
+	const camera = controlCamera({}, [0, 0, 5]), el = new FakeElement();
+	const parent = new SceneNode({ position: [0.3, 0, 0], quaternion: [0, 0, Math.SQRT1_2, Math.SQRT1_2], scale: [2, 2, 2] });
+	const node = new SceneNode({ name: 'Box', attachment: { kind: 'mesh', geometry: box, material, castShadow: false, receiveShadow: false } });
+	scene.root.add(camera).add(parent.add(node));
+	const events: string[] = [];
+	const orbit = new OrbitController(camera, el, { radius: 5, theta: 0, phi: Math.PI / 2 });
+	const drag = dragNodes(scene.root, camera, el.html, { onStart: (n) => events.push(`start ${n.name}`), onEnd: (n) => events.push(`end ${n.name}`) });
+	const world = () => { scene.update(); return [...node.worldMatrix.subarray(12, 15)]; };
+	const before = world();
+	// The box's front face is 4 units away: 100 pixels cover 8 units there.
+	el.drag([105, 50], [130, 35]);
+	close(world(), [before[0]! + 2, before[1]! + 1.2, before[2]!], 'moved in the plane it was grabbed in');
+	assert.deepEqual(events, ['start Box', 'end Box']);
+	orbit.update();
+	assert.equal(orbit.theta, 0, 'the orbit kept still');
+	// A miss leaves the event to the orbit.
+	el.drag([5, 5], [25, 5]);
+	orbit.update();
+	assert.ok(orbit.theta < 0 && events.length === 2);
+	drag.dispose();
+	assert.equal(el.style.touchAction, 'pan-y');
+
+	// Along the ground, snapped; a pointer above the horizon moves nothing.
+	node.setPosition(0, 0, 0);
+	parent.setPosition(0, 0, 0).setQuaternion(0, 0, 0, 1).setScale(1, 1, 1);
+	orbit.dispose();
+	camera.setPosition(0, 3, 5).setQuaternion(0, 0, 0, 1);
+	using snapped = dragNodes(scene.root, camera, el.html, { ground: true, onMove: (_, p) => void (p[0] = Math.round(p[0])) });
+	assert.ok(snapped);
+	el.send('pointerdown', { clientX: 100, clientY: 78 });
+	el.send('pointermove', { clientX: 125, clientY: 78 });
+	close(world(), [Math.round((0.25 * 2 * 2.5) / 0.56), 0, 0], 'snapped along X', 1e-3);
+	const at = world();
+	el.send('pointermove', { clientX: 150, clientY: 10 });
+	assert.deepEqual(world(), at);
+});
+
+test('batchMeshes(): draws the same triangles in fewer draws, as meshes move, hide, change color and leave the view', async () => {
+	const backend = new HeadlessMockBackend();
+	using renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const camera = controlCamera({ far: 1000 }, [0, 0, 60]);
+	scene.root.add(camera);
+	scene.root.add(new SceneNode({ position: [0, 50, 0], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true } }));
+	const keep = [
+		uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1)),
+		uploadGeometry(scene, renderer, 'Cone', createConeGeometry(0.5, 1, 12)),
+		uploadGeometry(scene, renderer, 'Plane', { ...createPlaneGeometry(1, 1), colors: new Float32Array(16).fill(0.5) }),
+	] as const;
+	const gray = registerMaterial(scene, 'Gray', pbrMaterial({ baseColor: [0.5, 0.5, 0.5, 1] }));
+	const glass = registerMaterial(scene, 'Glass', pbrMaterial({ alphaMode: 'blend' }));
+	const mesh = (name: string, geometry: (typeof keep)[number], material: ResourceHandle<MaterialData>, position: [number, number, number], extra = {}) => {
+		const node = new SceneNode({ name, position, attachment: { kind: 'mesh', geometry, material, castShadow: true, receiveShadow: true }, ...extra });
+		scene.root.add(node);
+		return { node, geometry: geometry.value, material: material.value };
+	};
+	// 40 boxes in 5 colors and 30 cones each its own (instances); planes, some mirrored, and a few turned cones that cast on their own (merged); a glass box (left).
+	const tints = Array.from({ length: 35 }, (_, i) => registerMaterial(scene, `Tint ${i}`, pbrMaterial({ baseColor: [i / 35, 0.2, 0.3, 1] })));
+	const boxes = Array.from({ length: 40 }, (_, i) => mesh(`Box ${i}`, keep[0], tints[i % 5]!, [(i % 10) * 2 - 10, 0, 0]));
+	const cones = Array.from({ length: 30 }, (_, i) => mesh(`Cone ${i}`, keep[1], tints[i + 5]!, [(i % 10) * 2 - 10, 3, i * 0.1], { quaternion: [0, 0, Math.sin(0.3), Math.cos(0.3)], scale: [1, 2 + i, 0.5] }));
+	const painted = registerMaterial(scene, 'Painted', pbrMaterial({ vertexColors: true, baseColor: [0.4, 0.8, 1, 1] }));
+	const planes = Array.from({ length: 9 }, (_, i) => mesh(`Plane ${i}`, keep[2], i < 5 ? painted : gray, [i * 2 - 8, -4, 0], { scale: [i % 2 ? -2 : 2, 1, 1], quaternion: [0, Math.sin(i), 0, Math.cos(i)] }));
+	const backs = Array.from({ length: 20 }, (_, i) => mesh(`Back ${i}`, keep[1], gray, [i - 10, -7, 0], { scale: [1, -1, 2] }));
+	mesh('Window', keep[0], glass, [0, 5, 0]);
+	const all = [...boxes, ...cones, ...planes, ...backs];
+	const render = () => renderer.render(scene, camera, 1);
+	const before = render(), held = gray.refCount;
+	assert.equal(before.drawCalls, 100);
+
+	/** Every triangle corner: where it is, its normal and its color, and which way its triangle faces. */
+	const corners = (g: GeometryData, m: ArrayLike<number>, color: readonly number[], vertexColors: boolean, to: string[], indices: ArrayLike<number> = g.indices) => {
+		const world = Float32Array.from(m), nm = createMat4(), p: [number, number, number][] = [];
+		normalMatrixFromMat4(nm, world);
+		const mirrored = new DOMMatrixLike(world).det < 0;
+		for (let k = 0; k < indices.length; k++) {
+			const v = indices[k]!, n = transformDirection([0, 0, 0], nm, [...g.normals.subarray(v * 3, v * 3 + 3)] as [number, number, number]), len = Math.hypot(...n);
+			p.push(transformPoint([0, 0, 0], world, [...g.positions.subarray(v * 3, v * 3 + 3)] as [number, number, number]));
+			const c = color.slice(0, 3).map((x, i) => x * (vertexColors ? g.colors![v * 4 + i]! : 1));
+			to.push([...p.at(-1)!, ...n.map((x) => x / len), ...c].map((x) => (Math.round(x * 500) / 500 + 0).toFixed(2)).join());
+			if (k % 3 === 2) {
+				const [a, b, d] = p.splice(0) as number[][] as [number[], number[], number[]];
+				const cross = [0, 1, 2].map((i) => (b[(i + 1) % 3]! - a[(i + 1) % 3]!) * (d[(i + 2) % 3]! - a[(i + 2) % 3]!) - (b[(i + 2) % 3]! - a[(i + 2) % 3]!) * (d[(i + 1) % 3]! - a[(i + 1) % 3]!));
+				const three = to.splice(-3).sort().join(' ');
+				to.push(`${three} ${Math.sign(Math.round(cross.reduce((s, x, i) => s + x * (i + 1.5), 0) * (mirrored ? -1 : 1) * 100))}`);
+			}
+		}
+	};
+	class DOMMatrixLike {
+		readonly det: number;
+		constructor(m: ArrayLike<number>) {
+			this.det = m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) - m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) + m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!);
+		}
+	}
+	const batch = batchMeshes(scene, renderer);
+	assert.equal(batch.meshes, 99);
+	const group = scene.root.children.at(-1)!;
+	const uploaded = (array: Float32Array) => {
+		const { initialData: d } = (backend as unknown as { _buffers: Map<number, { initialData: Uint8Array }> })._buffers.get(renderer._getOrCreateInstanceBuffer(array).id)!;
+		return new Float32Array(d.buffer, d.byteOffset, array.length);
+	};
+	const drawn = (shadow: 0 | 1) => {
+		const out: string[] = [];
+		scene.update();
+		for (const n of group.children) {
+			const a = n.attachment as MeshAttachment, g = a.geometry.value, mat = a.material.value, count = a.drawRange![shadow];
+			if (!a.instances) corners(g, n.worldMatrix, mat.baseColor, !!mat.vertexColors, out, g.indices.subarray(0, count));
+			else
+				for (let i = 0; i < count; i++) {
+					const world = multiplyMat4(createMat4(), n.worldMatrix, uploaded(a.instances).slice(i * 16, i * 16 + 16));
+					corners(g, world, a.instanceColors ? uploaded(a.instanceColors).subarray(i * 4, i * 4 + 4) as unknown as number[] : mat.baseColor, mat.vertexColors === true, out);
+				}
+		}
+		return out.sort();
+	};
+	const expected = (of = all) => {
+		const out: string[] = [];
+		scene.update();
+		for (const { node, geometry, material } of of) corners(geometry, node.worldMatrix, [...material.baseColor], !!material.vertexColors, out);
+		return out.sort();
+	};
+	const motion = () => (group.children.map((n) => (n.attachment as MeshAttachment).lastInstances?.() ?? null));
+	scene.update();
+	assert.deepEqual(drawn(0), expected());
+	assert.deepEqual(drawn(1), expected());
+	assert.ok(batch.draws <= 6 && render().drawCalls === batch.draws + 1, `${batch.draws}`);
+	assert.equal(render().triangles, before.triangles);
+	motion();
+
+	// Moving (a merged one too), and recoloring: in its own instances from then on.
+	const [box, cone, plane] = [boxes[3]!, cones[7]!, planes[1]!];
+	const old = Float32Array.from(box.node.worldMatrix);
+	cone.node.setPosition(4, 5, 6).setQuaternion(0, Math.SQRT1_2, 0, Math.SQRT1_2);
+	box.node.setPosition(1, 2, 3);
+	plane.node.setPosition(3, 3, 3);
+	(tints[9]!.value.baseColor as number[])[1] = 0.9;
+	(painted.value.baseColor as number[])[0] = 0.1;
+	batch.update();
+	assert.deepEqual(drawn(0), expected());
+	// What motion vectors get: that box where it was, and the others where they are.
+	const [first, then] = [group.children[0]!.attachment as MeshAttachment, motion()[0]!];
+	const at = Array.from({ length: 40 }, (_, i) => i).find((i) => first.instances!.subarray(i * 16 + 12, i * 16 + 15).join() === '1,2,3')!;
+	close(then.subarray(at * 16, at * 16 + 16), [...old], 'the last matrix');
+	const other = at ? 0 : 1;
+	close(then.subarray(other * 16, other * 16 + 16), [...first.instances!.subarray(other * 16, other * 16 + 16)], 'stood still');
+	batch.update();
+	assert.equal(motion()[0], null, 'nothing moves');
+	// Picking finds the mesh itself.
+	const hit: RaycastHit = { node: null, triangleIndex: -1, distance: Infinity, point: [0, 0, 0], u: 0, v: 0 };
+	assert.ok(new Raycaster().raycastNodeFirst(scene.root, { origin: [1, 2, 50], direction: [0, 0, -1] }, hit));
+	assert.equal(hit.node, box.node);
+
+	// From a camera: only what it may see is drawn, and shadows still show the rest. A move while the order changes keeps its motion.
+	camera.setPosition(9, 0, 8);
+	const from = Float32Array.from(box.node.worldMatrix);
+	box.node.setPosition(9, 1, 0);
+	batch.update(camera, 1);
+	const seen = drawn(0);
+	assert.ok(seen.length < drawn(1).length * 0.8 && seen.length > 0, `${seen.length} of ${drawn(1).length}`);
+	assert.deepEqual(drawn(1), expected());
+	const moved = motion()[0]!, spot = Array.from({ length: first.drawRange![0] }, (_, i) => i).find((i) => first.instances!.subarray(i * 16 + 12, i * 16 + 15).join() === '9,1,0')!;
+	close(moved.subarray(spot * 16, spot * 16 + 16), [...from], 'the last matrix, from its old place');
+	// Nothing the renderer would draw is missing: the meshes on their own, culled by their boxes, draw no more than that.
+	const culled = render();
+	batch.dispose();
+	const alone = render();
+	assert.equal(alone.drawCalls, all.length + 1 - alone.culledNodes);
+	assert.ok(culled.triangles >= alone.triangles && culled.triangles < alone.triangles * 1.5, `${culled.triangles} ${alone.triangles}`);
+	camera.setPosition(0, 0, 60);
+	assert.equal(render().drawCalls, before.drawCalls, 'as it was');
+	assert.equal(gray.refCount, held, 'nothing kept');
+
+	// Hidden and removed meshes go, and come back.
+	using again = batchMeshes(scene, renderer);
+	void again;
+	const nodes = scene.root.children.at(-1)!;
+	for (const c of cones) c.node.visible = false;
+	planes[4]!.node.visible = false;
+	scene.root.remove(planes[6]!.node);
+	again.update(camera, 1);
+	const left = render();
+	assert.equal(left.triangles, before.triangles - 30 * keep[1].value.indices.length / 3 - 4);
+	assert.ok(nodes.children.length >= 4);
+	cones[7]!.node.visible = true;
+	again.update(camera, 1);
+	assert.equal(render().triangles, left.triangles + keep[1].value.indices.length / 3);
+	scene.root.add(planes[6]!.node);
+});
+
+test('simplifyGeometry(): fewer triangles, whole surfaces, and vertices with all they had', () => {
+	const at = (g: GeometryData, i: number) => [...g.positions.subarray(g.indices[i]! * 3, g.indices[i]! * 3 + 3)].map((v) => v.toFixed(4)).join();
+	/** How many edges don't have a triangle on each side, how much the surface holds, and how large it is. */
+	const measure = (g: GeometryData): [number, number, number] => {
+		const edges = new Map<string, number>(), p = (i: number) => [...g.positions.subarray(g.indices[i]! * 3, g.indices[i]! * 3 + 3)] as [number, number, number];
+		let volume = 0, area = 0;
+		for (let i = 0; i < g.indices.length; i++) {
+			const e = [at(g, i), at(g, i % 3 === 2 ? i - 2 : i + 1)].sort().join('|');
+			edges.set(e, (edges.get(e) ?? 0) + 1);
+			if (i % 3) continue;
+			const [a, b, c] = [p(i), p(i + 1), p(i + 2)], u = b.map((x, k) => x - a[k]!), v = c.map((x, k) => x - a[k]!);
+			const n = [0, 1, 2].map((k) => u[(k + 1) % 3]! * v[(k + 2) % 3]! - u[(k + 2) % 3]! * v[(k + 1) % 3]!);
+			volume += n.reduce((s, x, k) => s + x * a[k]!, 0) / 6;
+			area += Math.hypot(...n) / 2;
+		}
+		return [[...edges.values()].filter((n) => n !== 2).length, volume, area];
+	};
+	// A closed surface with a texture seam both ways round stays closed, and keeps its volume.
+	const torus = createTorusGeometry(1, 0.4, 32, 96), full = measure(torus);
+	for (const [ratio, kept] of [[0.4, 0.995], [0.1, 0.95]] as const) {
+		const { geometry: g, error } = simplifyGeometry(torus, ratio), [open, volume] = measure(g);
+		assert.ok(Math.abs(g.indices.length / torus.indices.length - ratio) < 0.01);
+		assert.equal(open, 0);
+		assert.ok(volume > full[1] * kept && volume <= full[1] * 1.001, `${volume / full[1]}`);
+		assert.ok(error > 0 && error < 0.03);
+		// Every vertex is one of the torus's own, UV and normal and all.
+		const own = new Set(Array.from({ length: torus.positions.length / 3 }, (_, v) => [torus.positions.subarray(v * 3, v * 3 + 3), torus.normals.subarray(v * 3, v * 3 + 3), torus.uvs!.subarray(v * 2, v * 2 + 2)].join()));
+		for (let v = 0; v < g.positions.length / 3; v++) assert.ok(own.has([g.positions.subarray(v * 3, v * 3 + 3), g.normals.subarray(v * 3, v * 3 + 3), g.uvs!.subarray(v * 2, v * 2 + 2)].join()));
+		assert.ok(g.indices.every((i) => i < g.positions.length / 3));
+		// No triangle spans the seam: its corners' UVs are as near as they lie on the surface.
+		for (let i = 0; i < g.indices.length; i += 3) for (const k of [0, 1]) assert.ok(Math.max(...[0, 1, 2].map((j) => g.uvs![g.indices[i + j]! * 2 + k]!)) - Math.min(...[0, 1, 2].map((j) => g.uvs![g.indices[i + j]! * 2 + k]!)) < 0.6);
+	}
+	// A flat sheet comes to a few triangles, with the outline it had.
+	const sheet = simplifyGeometry(createPlaneGeometry(2, 1, 30, 30), 0.02);
+	assert.ok(sheet.geometry.indices.length / 3 <= 40 && sheet.error < 1e-6);
+	close([measure(sheet.geometry)[2]], [2], 'its area', 1e-5);
+	assert.deepEqual(sheet.geometry.bounds, createPlaneGeometry(2, 1).bounds);
+	// Painted vertices hold on to their colors.
+	const plain = createPlaneGeometry(1, 1, 20, 20), colors = new Float32Array(21 * 21 * 4).map((_, i) => (i % 4 === 3 ? 1 : Number((Math.floor(i / 4) % 21) > 10)));
+	const painted = simplifyGeometry({ ...plain, colors }, 0.1).geometry;
+	assert.ok(painted.indices.length <= plain.indices.length * 0.11);
+	const paint = (g: GeometryData) => Array.from({ length: g.indices.length / 3 }, (_, t) => measure({ ...g, indices: g.indices.slice(t * 3, t * 3 + 3) })[2] * [0, 1, 2].reduce((n, k) => n + g.colors![g.indices[t * 3 + k]! * 4]! / 3, 0)).reduce((x, y) => x + y, 0);
+	close([paint(painted)], [paint({ ...plain, colors })], 'as much of it painted', 0.02);
+	// Every face with its own normals, as in an STL file: simplified as one surface, with new normals.
+	const ball = createSphereGeometry(1, 32, 24), corners = [...ball.indices];
+	const faces: GeometryData = { positions: Float32Array.from(corners.flatMap((v) => [...ball.positions.subarray(v * 3, v * 3 + 3)])), normals: Float32Array.from(corners.flatMap((_, i) => [...ball.normals.subarray(corners[i - (i % 3)]! * 3, corners[i - (i % 3)]! * 3 + 3)])), indices: Uint16Array.from(corners.keys()), bounds: ball.bounds };
+	const smooth = simplifyGeometry(faces, 0.3).geometry;
+	assert.ok(smooth.indices.length < faces.indices.length * 0.32 && smooth.positions.length < smooth.indices.length);
+	for (let v = 0; v < smooth.positions.length; v += 3) assert.ok([0, 1, 2].reduce((s, k) => s + smooth.positions[v + k]! * smooth.normals[v + k]!, 0) > 0.9, 'outward');
+	// Skins and morph targets go along, and what can't be simplified stays.
+	const skinned = simplifyGeometry({ ...torus, joints: new Uint16Array((torus.positions.length / 3) * 4), weights: new Float32Array((torus.positions.length / 3) * 4), morphTargets: [{ name: 'Up', positions: torus.normals }] }, 0.2).geometry;
+	assert.equal(skinned.joints!.length / 4, skinned.positions.length / 3);
+	assert.equal(skinned.morphTargets![0]!.positions!.length, skinned.positions.length);
+	assert.equal(skinned.morphTargets![0]!.name, 'Up');
+	assert.equal(simplifyGeometry(createBoxGeometry(1), 0.1).geometry.indices.length, 36);
+	assert.throws(() => simplifyGeometry(lineGeometry([0, 0, 0, 1, 1, 1]), 0.5), /triangles/);
+});
+
+test('addAutoLOD(): levels made once for all that share geometry, shown where they look the same', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const camera = controlCamera({ far: 1e5 }, [0, 0, 2]);
+	scene.root.add(camera);
+	const ball = uploadGeometry(scene, renderer, 'Ball', createSphereGeometry(0.5, 48, 32)), box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using material = registerMaterial(scene, 'M', pbrMaterial());
+	const make = (geometry: ResourceHandle<GeometryData>) => {
+		const node = new SceneNode({ attachment: { kind: 'mesh', geometry, material, castShadow: true, receiveShadow: false } });
+		scene.root.add(node);
+		return node;
+	};
+	const lods = new LODs(), [a, b, c] = [make(ball), make(ball), make(box)] as const, live = scene.registry.liveCount;
+	const [one, two] = [addAutoLOD(lods, a, scene, renderer)!, addAutoLOD(lods, b, scene, renderer)!];
+	assert.equal(addAutoLOD(lods, c, scene, renderer), null, 'a box is as simple as can be');
+	assert.ok(c.attachment && !a.attachment);
+	assert.equal(one.levels.length, 4);
+	assert.equal(scene.registry.liveCount, live + 3);
+	const triangles = (e: typeof one) => e.levels.map((l) => (l.node.attachment as MeshAttachment).geometry.value.indices.length);
+	assert.deepEqual(triangles(one), triangles(two));
+	assert.ok(triangles(one).every((n, i, all) => !i || n < all[i - 1]! * 0.5));
+	const at = (distance: number) => (camera.setPosition(0, 0, distance), lods.update(camera), one.level);
+	const seen = [1, 10, 40, 5000].map(at);
+	assert.equal(seen[0], 0);
+	assert.equal(seen[3], 3);
+	assert.ok(seen.every((l, i) => !i || l >= seen[i - 1]!));
+	// The levels go with the last mesh that uses them.
+	ball.release();
+	a.dispose();
+	assert.equal(scene.registry.liveCount, live + 3);
+	b.dispose();
+	assert.equal(scene.registry.liveCount, live - 1);
+});
+
+test('LODs: levels by size on screen, for any lens, scale and distance, without flicker', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	using box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	using material = registerMaterial(scene, 'Box', pbrMaterial());
+	const make = () => new SceneNode({ attachment: { kind: 'mesh', geometry: box, material, castShadow: false, receiveShadow: false } });
+	const camera = controlCamera({}, [0, 0, 10]), group = new SceneNode(), levels = [make(), make(), make()] as const;
+	scene.root.add(camera).add(group.add(levels[0]).add(levels[1]).add(levels[2]));
+	const lods = new LODs(), entry = lods.add([{ node: levels[0], size: 0.4 }, { node: levels[1], size: 0.1 }, { node: levels[2], size: 0.02 }]);
+	const at = (distance: number, cam = camera) => {
+		cam.setPosition(0, 0, distance);
+		lods.update(cam);
+		assert.deepEqual(levels.map((l) => l.visible), levels.map((_, i) => i === entry.level));
+		return entry.level;
+	};
+	// Its sphere is √3/2 in radius, and the view 1 high to each side at distance 1: size = 0.866 / distance.
+	assert.deepEqual([at(1), at(3), at(20), at(100)], [0, 1, 2, 3]);
+	// Between leaving a level and entering it there is a gap: 0.866 / 0.4 = 2.165.
+	assert.deepEqual([at(2), at(2.25), at(2.5), at(2.25), at(2.1)], [0, 0, 1, 1, 0]);
+	group.setScale(10, 10, 10);
+	assert.equal(at(20), 0, 'a bigger object keeps its detail further');
+	lods.quality = 0.1;
+	assert.equal(at(20), 2, 'and less with less quality');
+	lods.quality = 1;
+	assert.equal(at(20, controlCamera({ fovRad: 2.4 })), 1, 'a wide lens makes it small');
+	assert.equal(at(90, controlCamera({ ortho: { halfHeight: 10 } })), 0, 'distance does not matter without perspective');
+	assert.throws(() => lods.add([{ node: levels[0], size: 0.1 }, { node: levels[1], size: 0.4 }]), /largest/);
+	lods.remove(entry);
+	assert.equal(lods.update(camera), 0);
+});
+
+test('TransformGizmo: moves, turns and scales under the pointer, in turned parents, with steps, undo and cancel', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const camera = controlCamera({}, [0, 0, 5]), el = new FakeElement();
+	const parent = new SceneNode({ quaternion: [0, 0, Math.SQRT1_2, Math.SQRT1_2], scale: [2, 2, 2] }), node = new SceneNode();
+	scene.root.add(camera).add(parent.add(node));
+	const ended: Placement[] = [];
+	const gizmo = new TransformGizmo(scene, renderer, camera, el.html, { size: 0.2, onEnd: (_, before) => ended.push(before) });
+	const world = () => (scene.update(), [...node.worldMatrix]);
+	// Nothing to take hold of without a target: the event goes on to other controls.
+	let passed = 0;
+	el.addEventListener('pointerdown', () => void passed++);
+	el.drag([100, 50], [120, 50]);
+	assert.equal(passed, 1);
+	gizmo.target = node;
+	gizmo.update();
+	// 100 pixels are 10 units there, and the handles 0.2 of them, 20 pixels, long. The red one runs right.
+	el.drag([117, 50], [147, 60]);
+	close(world().slice(12, 15), [3, 0, 0], 'moved along X, in the world');
+	assert.equal(passed, 1, 'the orbit gets nothing');
+	close(ended[0]!.position, [0, 0, 0], 'undo');
+	// The green one runs up; steps of 1.
+	gizmo.moveStep = 1;
+	el.drag([130, 33], [150, 20]);
+	close(world().slice(12, 15), [3, 1, 0], 'snapped along Y');
+	gizmo.moveStep = 0;
+	// The sheet between them moves it both ways (0.34 of a handle out: 6.8 pixels).
+	el.drag([137, 33], [117, 43]);
+	close(world().slice(12, 15), [1, 0, 0], 'moved in the plane', 1e-4);
+	node.setPosition(0, 0, 0);
+
+	// Turning: the blue ring faces the camera. A quarter turn, from the right to the top, then on past half a turn.
+	gizmo.mode = 'turn';
+	const c = Math.cos(1), s = Math.sin(1), ring = (a: number): [number, number] => [100 + 20 * Math.cos(a), 50 - 20 * Math.sin(a)];
+	const start = 0.8;
+	const turnTo = (angles: number[]) => {
+		el.send('pointerdown', { clientX: ring(start)[0], clientY: ring(start)[1] });
+		for (const a of angles) el.send('pointermove', { clientX: ring(start + a)[0], clientY: ring(start + a)[1] });
+		el.send('pointerup', { buttons: 0 });
+	};
+	const base = world();
+	turnTo([0.5, 1]);
+	const turned = world();
+	for (const k of [0, 4]) close([turned[k]!, turned[k + 1]!], [c * base[k]! - s * base[k + 1]!, s * base[k]! + c * base[k + 1]!], 'turned about the world’s Z', 1e-4);
+	node.setQuaternion(0, 0, 0, 1);
+	gizmo.turnStep = Math.PI / 2;
+	turnTo([1, 2, 3, 4, 4.6]);
+	close(node.quaternion.map(Math.abs), [0, 0, Math.SQRT1_2, Math.SQRT1_2], 'three quarters, snapped', 1e-4);
+	gizmo.turnStep = 0;
+	node.setQuaternion(0, 0, 0, 1);
+	// The green ring is seen from its edge: along it to the right turns it by the way gone, over the ring's radius.
+	el.drag([105, 50], [115, 50]);
+	close(world().slice(8, 11).map((v) => v / 2), [Math.sin(0.5), 0, Math.cos(0.5)], 'turned from the side', 1e-3);
+	node.setQuaternion(0, 0, 0, 1);
+
+	// Scaling goes by the object's own axes: its X points up here.
+	gizmo.mode = 'scale';
+	el.drag([100, 34], [100, 18]);
+	close(node.scale, [2, 1, 1], 'twice as long', 1e-4);
+	el.send('pointerdown', { clientX: 100, clientY: 50 });
+	assert.equal(gizmo.dragging, true);
+	el.send('pointermove', { clientX: 150, clientY: 50 });
+	assert.ok(node.scale[2] > 1.3 && Math.abs(node.scale[0] / node.scale[2] - 2) < 1e-6, 'all three alike');
+	gizmo.cancel();
+	close(node.scale, [2, 1, 1], 'canceled');
+	assert.equal(gizmo.dragging, false);
+	// The same size on screen from further off, and over the scene's own meshes.
+	const root = scene.root.children.find((n) => n.name === 'ather3d:gizmo')!;
+	const near = root.scale[0];
+	camera.setPosition(0, 0, 10);
+	gizmo.update();
+	assert.ok(Math.abs(root.scale[0] / near - 2) < 1e-6);
+	assert.equal(renderer.render(scene, camera, 2).drawCalls, 5, 'two for each axis across the view, and the middle');
+	gizmo.dispose();
+	assert.ok(!scene.root.children.includes(root) && el.style.touchAction === 'pan-y');
+});
+
+test('parseSTL(): binary and text, colors, and normals from the corners', () => {
+	const corners = [[0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 1], [0, 1, 1], [1, 0, 1]];
+	const bytes = new Uint8Array(84 + 100), view = new DataView(bytes.buffer);
+	// "solid" at the start doesn't make it text.
+	bytes.set(new TextEncoder().encode('solid COLOR='), 0);
+	bytes.set([255, 0, 0, 255], 12);
+	view.setUint32(80, 2, true);
+	corners.forEach((c, i) => c.forEach((v, k) => view.setFloat32(84 + Math.floor(i / 3) * 50 + 12 + (i % 3) * 12 + k * 4, v, true)));
+	view.setUint16(84 + 48, 0x8000, true);
+	view.setUint16(84 + 98, 31 << 5, true);
+	for (const data of [bytes, bytes.buffer]) {
+		const g = parseSTL(data);
+		assert.deepEqual([...g.positions], corners.flat());
+		assert.deepEqual([...g.normals.subarray(0, 3)], [0, 0, 1]);
+		assert.deepEqual([...g.normals.subarray(9, 12)], [0, 0, -1]);
+		assert.deepEqual([...g.colors!.subarray(0, 4)], [1, 0, 0, 1]);
+		assert.deepEqual([...g.colors!.subarray(12, 16)], [0, 1, 0, 1]);
+		assert.deepEqual(g.bounds, { min: [0, 0, 0], max: [1, 2, 1] });
+	}
+	const text = `solid part\nfacet normal 0 0 0\n outer loop\n${corners.slice(0, 3).map((c) => `  vertex ${c.map((v) => v.toExponential(3)).join(' ')}`).join('\n')}\n endloop\nendfacet\nendsolid part`;
+	for (const data of [text, new TextEncoder().encode(text)]) {
+		const g = parseSTL(data);
+		assert.deepEqual([...g.positions], corners.slice(0, 3).flat());
+		assert.deepEqual([...g.normals], [0, 0, 1, 0, 0, 1, 0, 0, 1]);
+	}
+	assert.throws(() => parseSTL(bytes.subarray(0, 150)), /cut short/);
+	assert.throws(() => parseSTL('hello'), /not an STL/);
+});
+
+test('OBJ and MTL: polygons, indices, smoothing, colors, lines, materials and textures', async () => {
+	const area = (g: GeometryData) => {
+		let sum = 0;
+		for (let t = 0; t < g.indices.length; t += 3) {
+			const [a, b, c] = [0, 1, 2].map((k) => [...g.positions.subarray(g.indices[t + k]! * 3, g.indices[t + k]! * 3 + 3)]) as [number[], number[], number[]];
+			sum += ((b[0]! - a[0]!) * (c[1]! - a[1]!) - (b[1]! - a[1]!) * (c[0]! - a[0]!)) / 2;
+		}
+		return sum;
+	};
+	// A square, shared corners once; relative indices; a line carried on.
+	const square = parseOBJ('mtllib a b.mtl\no Quad\nusemtl Red\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 \\\n 3/3/1 4/4/1\r\nf -4/-4/-1 -3/-3/-1 -2/-2/-1\n');
+	assert.deepEqual(square.libraries, ['a b.mtl']);
+	const quad = square.meshes[0]!;
+	assert.deepEqual([quad.name, quad.material, quad.geometry.positions.length / 3, quad.geometry.indices.length], ['Quad', 'Red', 4, 9]);
+	assert.deepEqual([...quad.geometry.uvs!], [0, 1, 1, 1, 1, 0, 0, 0]);
+	// Hollow polygons, from either end: an arrowhead, and a U.
+	for (const [points, size] of [[[[0, 0], [2, 1], [0, 2], [0.7, 1]], 1.3], [[[0, 0], [3, 0], [3, 3], [2, 3], [2, 1], [1, 1], [1, 3], [0, 3]], 7]] as const)
+		for (let shift = 0; shift < points.length; shift++) {
+			const g = parseOBJ(`${points.map((p) => `v ${p.join(' ')} 0`).join('\n')}\nf ${points.map((_, i) => ((i + shift) % points.length) + 1).join(' ')}`).meshes[0]!.geometry;
+			assert.equal(g.indices.length, (points.length - 2) * 3);
+			assert.ok(Math.abs(area(g) - size) < 1e-5, `area ${area(g)}, expected ${size}, from corner ${shift}`);
+			for (let t = 0; t < g.indices.length; t += 3) assert.ok(area({ ...g, indices: g.indices.slice(t, t + 3) }) >= 0, 'no triangle turned over');
+			assert.deepEqual([...g.normals.subarray(0, 3)], [0, 0, 1]);
+		}
+	// A roof of two faces: flat without smoothing, one normal along the ridge with it.
+	const roof = (s: string) => parseOBJ(`v 0 0 0\nv 0 0 1\nv 1 1 0\nv 1 1 1\nv 2 0 0\nv 2 0 1\n${s}\nf 1 2 4 3\nf 3 4 6 5`).meshes[0]!.geometry;
+	assert.equal(roof('s off').positions.length / 3, 8);
+	const smooth = roof('s 1');
+	assert.equal(smooth.positions.length / 3, 6);
+	assert.ok([...smooth.normals].some((n, i) => i % 3 === 1 && n > 0.999), 'the ridge points straight up');
+	// Vertex colors are sRGB; lines are lines; a mesh for each object and material.
+	const mixed = parseOBJ('o A\nv 0 0 0 1 0.5 0\nv 1 0 0 1 0.5 0\nv 0 1 0 1 0.5 0\nusemtl M\nf 1 2 3\nusemtl N\nf 1 2 3\nusemtl M\nf 1 3 2\nl 1 2 3\n').meshes;
+	assert.deepEqual(mixed.map((m) => [m.material, m.geometry.topology ?? 'triangles', m.geometry.indices.length]), [['M', 'triangles', 6], ['N', 'triangles', 3], ['M', 'lines', 4]]);
+	close(mixed[0]!.geometry.colors!.subarray(0, 4), [1, 0.21404, 0, 1], 'linear color');
+	assert.throws(() => parseOBJ('v 0 0 0\nf 1 2 3'), /no vertex 2/);
+
+	const mtl = parseMTL('newmtl Red paint\nKd 1 0 0\nNs 98\nd 0.5\nmap_Kd -s 2 3 1 -o 0.25 0.5 my wood.png\nmap_Bump -bm 0.3 bump.png\nnewmtl Metal\nKd 0.5 0.5 0.5\nPr 0.2\nPm 1\nNs 10\n');
+	const red = mtl.get('Red paint')!;
+	assert.deepEqual(red.material.baseColor, [1, 0, 0, 0.5]);
+	assert.equal(red.material.alphaMode, 'blend');
+	close([red.material.roughness!], [Math.sqrt(0.02)], 'roughness');
+	assert.deepEqual(red.maps.baseColorTexture, { file: 'my wood.png', transform: { scale: [2, 3], offset: [0.25, -2.5] }, clamp: false, strength: 1 });
+	assert.deepEqual(red.maps.bumpTexture, { file: 'bump.png', clamp: false, strength: 0.3 });
+	assert.deepEqual([mtl.get('Metal')!.material.roughness, mtl.get('Metal')!.material.metallic], [0.2, 1]);
+
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	// A 1 × 1 PNG, next to the MTL file, which is in a folder of its own.
+	const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
+	const asked: string[] = [];
+	const loadUri = async (uri: string) => {
+		asked.push(uri);
+		if (uri.endsWith('.mtl')) return new TextEncoder().encode('newmtl W\nmap_Kd tex/w.png\nnewmtl Lost\nmap_Kd gone.png\nnewmtl Unused\nmap_Kd unused.png');
+		if (uri.endsWith('w.png')) return png;
+		throw new Error('404');
+	};
+	const model = await buildOBJ('mtllib mats/m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl W\nf 1 2 3\nusemtl Lost\nf 1 2 3\nl 1 2\nusemtl None\nf 1 2 3', 'https://example.com/models/chair.obj?v=2', scene, renderer, { loadUri, onWarning: () => {} });
+	assert.deepEqual(asked.sort(), ['https://example.com/models/mats/gone.png', 'https://example.com/models/mats/m.mtl', 'https://example.com/models/mats/tex/w.png']);
+	assert.equal(model.warnings.length, 1);
+	assert.equal(model.root.name, 'chair.obj');
+	const looks = model.root.children.map((n) => (n.attachment as MeshAttachment).material.value);
+	assert.deepEqual([looks[0]!.baseColorTexture?.value.width, looks[1]!.baseColorTexture, looks[2]!.shading], [1, undefined, 'unlit']);
+	assert.ok(scene.root.children.includes(model.root));
+	model.dispose();
+	assert.ok(!scene.root.children.includes(model.root));
+	assert.equal(scene.registry.liveCount, 0);
+	const stop = new AbortController();
+	stop.abort(new Error('stopped'));
+	await assert.rejects(() => buildOBJ('v 0 0 0', 'x.obj', scene, renderer, { signal: stop.signal }), /stopped/);
 });
