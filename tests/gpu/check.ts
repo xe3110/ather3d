@@ -991,11 +991,16 @@ async function lightChecks(kind: Backend): Promise<void> {
 	const mirrorOk = mirror!.left![0] > 150 && mirror!.left![2] < 20 && mirror!.right![2] > 150 && mirror!.right![0] < 20 && mirror!.back![1] > 150 && mirror!.back![0] < 40 && mirror!.gap!.every((c) => c < 40);
 	// Where it fails on WebGL 2: what the capture holds, and which change to its shaders or its drawing mends it.
 	const probeLab = async (): Promise<Record<string, unknown>> => {
-		const G = WebGL2RenderingContext.prototype, { shaderSource, drawElementsInstanced, deleteTexture } = G, out: Record<string, unknown> = {};
+		const G = WebGL2RenderingContext.prototype, { shaderSource, drawElementsInstanced, deleteTexture, framebufferTexture2D, clear } = G, out: Record<string, unknown> = {};
 		const spots = [0.07, 0.21, 0.36, 0.5, 0.64, 0.79, 0.93];
-		type Lab = { patch?: ReadonlyArray<readonly [from: string | RegExp, to: string]>; finish?: boolean; keep?: boolean; wait?: boolean };
+		type Lab = { patch?: ReadonlyArray<readonly [from: string | RegExp, to: string]>; keep?: boolean; mips?: boolean };
+		const faces: Lab['patch'] = [[/vec3 faceDir\(float f, vec2 uv\) \{[^]*?\n\}/, `vec3 faceDir(float f, vec2 uv) {
+  vec2 c = uv * 2.0 - 1.0;
+  float k = floor(f * 0.5 + 0.01), s = 1.0 - 2.0 * (f - 2.0 * k);
+  return k < 0.5 ? vec3(s, -c.y, -s * c.x) : k < 1.5 ? vec3(c.x, s, s * c.y) : vec3(s * c.x, -c.y, s);
+}`]];
 		/** The floor's left, right, back and gap at four roughnesses, one for each level; `read`: also the capture's texels. */
-		const run = async (name: string, { patch = [], finish, keep, wait }: Lab, read = false): Promise<void> => {
+		const run = async (name: string, { patch = [], keep, mips }: Lab, read = false): Promise<void> => {
 			const hits = patch.map(() => 0), seen: number[][][] = [];
 			G.shaderSource = function (sh, src) {
 				patch.forEach(([from, to], i) => {
@@ -1013,11 +1018,21 @@ async function lightChecks(kind: Backend): Promise<void> {
 					hidden = tiles(s, mat, box);
 					if (read && keep) hidden[0]!.parent!.children.find((n) => n.name === 'Room')!.attachment = { kind: 'reflection-probe', size: [12, 8, 12], blend: 1, live: true };
 				}, undefined, { bake: async (s, r) => {
-					if (finish) G.drawElementsInstanced = function (...a) { drawElementsInstanced.apply(this, a), this.finish(); };
+					let skip = false, made = 0;
+					if (mips) {
+						// Once the first level is whole, the driver makes the others, and what would draw them is left out.
+						G.framebufferTexture2D = function (...a: Parameters<typeof framebufferTexture2D>) {
+							if ((skip = a[4] > 0) && a[4] === 1 && a[2] === this.TEXTURE_CUBE_MAP_POSITIVE_X) made++, this.bindTexture(this.TEXTURE_CUBE_MAP, a[3]), this.generateMipmap(this.TEXTURE_CUBE_MAP);
+							framebufferTexture2D.apply(this, a);
+						};
+						G.drawElementsInstanced = function (...a) { if (!skip) drawElementsInstanced.apply(this, a); };
+						// The pass clears the level first.
+						G.clear = function (m) { if (!skip) clear.call(this, m); };
+					}
 					await bakeReflectionProbes(s, r, read ? { format: 'rgba8unorm' } : {});
-					G.drawElementsInstanced = drawElementsInstanced;
+					Object.assign(G, { drawElementsInstanced, framebufferTexture2D, clear });
+					if (mips && !made) out[`${name}: driver`] = 'never asked';
 					const b = r.backend as unknown as { _gl: WebGL2RenderingContext; _textures: Map<number, { label: string }>; _glTextures: Map<number, WebGLTexture> }, gl = b._gl;
-					if (wait) gl.finish(), await new Promise((done) => setTimeout(done, 300));
 					if (read) {
 						const find = (label: string): WebGLTexture | undefined => b._glTextures.get([...b._textures].find(([, t]) => t.label === label)?.[0] ?? -1);
 						const fbo = gl.createFramebuffer(), chain = find('ather3d:reflectionMips'), px = new Uint8Array(4);
@@ -1033,6 +1048,14 @@ async function lightChecks(kind: Backend): Promise<void> {
 							gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_Y, chain, k);
 							rows[`mip${k}`] = lines(128 >> k, 0, 0);
 						}
+						// The top and the middle of each face, at a level drawn as a copy, one just below, and two the blur reads.
+						for (const k of chain ? [0, 1, 3, 5] : []) rows[`faces, mip${k}`] = [0, 1, 2, 3, 4, 5].map((f) => {
+							gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, chain!, k);
+							return [0, 64 >> k].map((y) => {
+								gl.readPixels(64 >> k, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+								return [...px.subarray(0, 3)].map((v) => (v >> 4).toString(16)).join('');
+							}).join(' ');
+						}).join(' | ');
 						gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, find('ather3d:reflectionProbes')!, 0, 0);
 						for (let k = 0; k < 4; k++) rows[`atlas${k}`] = lines(128 >> k, (k ? 384 * (1 - 2 ** (1 - k)) + 6 * (k - 1) : 0) + 2 * ((128 >> k) + 2) + 1, k ? 261 : 1);
 						gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1051,17 +1074,14 @@ async function lightChecks(kind: Backend): Promise<void> {
 			await run('texels, mips kept', { keep: true }, true);
 			await run('texels', {}, true);
 			await run('as it is', {});
-			await run('finish each draw', { finish: true });
-			await run('no texture deleted', { keep: true });
-			await run('wait after the bake', { wait: true });
 			await run('blur from level 0 only', { patch: [['src(l, lod)', 'src(l, 0.0)']] });
-			await run('blur without bit tricks', { patch: [[/float radicalInverse\(uint b\) \{[^]*?\n\}/, 'float radicalInverse(uint b) { float n = float(b), r = 0.0, f = 0.5; for (int i = 0; i < 6; i++) { r += f * mod(n, 2.0); n = floor(n * 0.5); f *= 0.5; } return r; }']] });
-			await run('blur with another tangent', { patch: [['cross(vec3(0.0, 0.0, 1.0), n)', '(abs(n.y) > 0.7 ? cross(vec3(1.0, 0.0, 0.0), n) : cross(vec3(0.0, 1.0, 0.0), n))']] });
-			await run('floor reads its two levels apart', { patch: [[/vec4 s = mix\((reflAt\(r, l0, .*?, a\.w\)), (reflAt\(r, min.*?, a\.w\)), lod - l0\);/, 'vec4 s0 = $1; vec4 s1 = $2; vec4 s = s0 + (s1 - s0) * (lod - l0);']] });
-			await run('floor finds levels without exp2', { patch: [['c.y * exp2(-lv)', 'floor(c.y / float(1 << int(lv + 0.5)) + 0.5)'], ['3.0 * c.y * (1.0 - exp2(1.0 - lv))', '3.0 * (c.y - 2.0 * s)']] });
-			await run('floor picks faces without branches', { patch: [[/float f = 5\.0;[^]*?\n {2}float s = /, 'bool X = a.x >= a.y && a.x >= a.z, Y = !X && a.y >= a.z; float f = X ? (d.x > 0.0 ? 0.0 : 1.0) : Y ? (d.y > 0.0 ? 2.0 : 3.0) : (d.z > 0.0 ? 4.0 : 5.0); vec2 uv = X ? vec2(-sign(d.x) * d.z, -d.y) / a.x : Y ? vec2(d.x, sign(d.y) * d.z) / a.y : vec2(sign(d.z) * d.x, -d.y) / a.z;\n  float s = ']] });
+			await run('smaller copies made by the driver', { mips: true });
+			await run('faces by sign', { patch: faces });
+			await run('faces by sign, copies by the driver', { patch: faces, mips: true });
+			await run('blur from whole levels', { patch: [['src(l, lod)', 'src(l, floor(lod + 0.5))']] });
+			await run('blur never past an edge', { patch: [['src(l, lod)', 'src(l, min(lod, 2.0))']] });
 		} finally {
-			Object.assign(G, { shaderSource, drawElementsInstanced, deleteTexture });
+			Object.assign(G, { shaderSource, drawElementsInstanced, deleteTexture, framebufferTexture2D, clear });
 		}
 		return out;
 	};

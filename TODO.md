@@ -5,12 +5,7 @@
 The device test page (`/device-test/`) passes in desktop Chrome, Safari and Firefox on a Mac. Still open:
 
 - [ ] **Real iPhone or iPad.** Safari in the iOS 26.3 simulator (Xcode 27.2, macOS 27.2) crashes partway through, at a different point each run, inside its own JavaScript engine. A page with no WebGL and no ather3d also restarted partway through and never finished there, so the simulator is the likely cause. A newer iOS simulator runtime may work. WebGPU isn't available in that simulator.
-- [ ] **Real Android phone: run it again.** Version 0.12.0 on an Adreno 750 (Chrome 159) passed 345 of 348 checks on WebGPU and 336 of 348 on WebGL 2. Fixed since, and to be confirmed there:
-  - WebGL 2: shaders now ask for full precision for integers and textures (phones give 16 bits otherwise). Confirmed as the cause of the wrong blur in `prefilterEnvironment()`; likely for the single pixels that differed with deferred lighting.
-  - WebGL 2: reflection probes had wrong colors in their blurred levels. Cause not confirmed. Besides the precision, capture cubes now get all their levels at once, and a new check reads every level back, to show where it goes wrong if it still does.
-  - Traced letters came out up to 6% too bold: they are now drawn in grey. Confirmed in the emulator's Chrome.
-  - Merged one-channel maps: the check waited only 50 ms for the texture packer to load.
-- [ ] **Deferred lighting with cascaded VSM shadows on Adreno WebGPU.** The whole ground differs from forward shading there. Cause unknown; it passes on a Mac and on Chrome's software GPU, and each part passes on the phone without the others. The check now reports what each draws, and which simpler setups fail too.
+- [ ] **Reflection probes on Adreno WebGL 2.** An Adreno 750 (Chrome 159) passes all 348 checks on WebGPU and 346 of 350 on WebGL 2. The 4 are reflection probes: the smaller copies of a capture, which blurred reflections read, show -X's picture on +X and -Z's on +Z. Likely the branches inside the averaging loop of `createPrefilterShaders()`, now moved out of it; to be confirmed on the phone. If it still fails, the check reports which other change mends it (`probeLab` in tests/gpu/check.ts; remove it once solved, with the VSM experiments in `cascadeChecks`).
 - [ ] **Android emulator.** WebGL 2 with `-gpu swangle` and Chrome's `--disable-gpu-watchdog`, by stage: "lights and materials" passes but for one mesh-particle check (4 of 169 points differ, 3 allowed), "deferred lighting" passes. The whole suite in one go crashed Chrome's GPU process there.
 - [ ] **Windows.** Needs a Windows PC or a virtual machine; there are no results yet.
 

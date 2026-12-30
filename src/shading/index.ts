@@ -1207,10 +1207,14 @@ fn filteredRaw(fc: vec2f) -> vec4f {
   let at: vec2f = fc - frame.cameraRight.xy;
   if (p.y > -1.5) { return prefilter(normalize(faceDir(p.x, at / p.w)), p); }
   let n: f32 = p.z / p.w;
+  // The face's corner of this texel and its two sides, found before the loop: in it, an Adreno phone seems to take +X for -X.
+  let o: vec3f = faceDir(p.x, (at - 0.5) / p.w);
+  let u: vec3f = faceDir(p.x, (at + vec2f(0.5, -0.5)) / p.w) - o;
+  let v: vec3f = faceDir(p.x, (at + vec2f(-0.5, 0.5)) / p.w) - o;
   var sum: vec4f = vec4f(0.0);
   for (var j: f32 = 0.5; j < n; j = j + 1.0) {
     for (var i: f32 = 0.5; i < n; i = i + 1.0) {
-      sum = sum + src(normalize(faceDir(p.x, (at - 0.5 + vec2f(i, j) / n) / p.w)), 0.0);
+      sum = sum + src(normalize(o + u * (i / n) + v * (j / n)), 0.0);
     }
   }
   return sum / (n * n);
