@@ -212,15 +212,17 @@ fn fs_main(in: VSOut) -> GOut {
   _ = gTS;
   _ = gZS;
   let at = vec2i(in.clipPos.xy);
-  gA = textureLoad(gT, at, 0);
+  let g = textureLoad(gT, at, 0);
+  gA = g;
   gD = textureLoad(gZ, at, 0).r;
   if (gD == 0.0 || gD == 1.0) { discard; }
   var v = in;
   v.worldPos = gAt(in.uv);
   v.normal = gDir(gA.w, 10u);
   let c = lit(v);
-  if (gA.x == ${MARK}) { return GOut(vec4f(0.0), gBack(gD)); }
-  return GOut(c, gD);
+  // Marked ones have no roughness, and only they. With VSM shadows, an Adreno phone missed MARK in x here.
+  let own = g.w < 0x100000u;
+  return GOut(select(c, vec4f(0.0), own), select(gD, gBack(gD), own));
 }`;
 	},
 });
