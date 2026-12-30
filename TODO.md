@@ -9,7 +9,7 @@ The device test page (`/device-test/`) passes in desktop Chrome, Safari and Fire
   - Depth comparison (`sampler2DShadow`) always answers "in shadow" there, for every depth format, also on a page without ather3d. So shadows other than VSM come out dark and their checks fail.
   - It has no WebGPU.
 - [ ] **Android emulator.** WebGL 2 with `-gpu swangle` and Chrome's `--disable-gpu-watchdog`, by stage: "lights and materials" passes but for one mesh-particle check (4 of 169 points differ, 3 allowed), "deferred lighting" passes. The whole suite in one go crashed Chrome's GPU process there.
-- [ ] **Windows.** Needs a Windows PC or a virtual machine; there are no results yet.
+- [x] **Windows.** Every check passes in Chrome 159 with an Intel UHD Graphics 620 (2026-12-30): WebGPU 346 of 346, WebGL 2 (through Direct3D 11) 348 of 348, in 465 seconds. No NVIDIA or AMD card, and no Firefox on Windows, tried yet.
 
 ## Post-processing
 
