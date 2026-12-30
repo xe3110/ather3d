@@ -14,8 +14,8 @@ export interface WordOptions {
 	readonly canvas?: OffscreenCanvas | HTMLCanvasElement;
 }
 
-/** @internal `words` in white, `px` pixels to a line. */
-export function drawWords(words: string, options: WordOptions): { data: Uint8Array<ArrayBuffer>; w: number; h: number; px: number } {
+/** @internal `words` in white (or `ink`), `px` pixels to a line. */
+export function drawWords(words: string, options: WordOptions, ink = '#fff'): { data: Uint8Array<ArrayBuffer>; w: number; h: number; px: number } {
 	const { size = 1, font = 'sans-serif', align = 'center', maxWidth = Infinity, resolution = 64 } = options;
 	const canvas = options.canvas ?? (typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : document.createElement('canvas'));
 	const ctx = canvas.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
@@ -44,7 +44,7 @@ export function drawWords(words: string, options: WordOptions): { data: Uint8Arr
 	canvas.height = h;
 	// Resizing a canvas resets its context.
 	ctx.font = `${style}${px * 0.8}px ${family}`;
-	ctx.fillStyle = '#fff';
+	ctx.fillStyle = ink;
 	ctx.textBaseline = 'middle';
 	ctx.textAlign = align;
 	lines.forEach((l, i) => ctx.fillText(l, align === 'left' ? px * 0.2 : align === 'right' ? w - px * 0.2 : w / 2, (i + 0.5) * px));

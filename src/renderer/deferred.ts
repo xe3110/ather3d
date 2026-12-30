@@ -63,8 +63,7 @@ fn gStep(p: vec3f, n: vec3f, uv: vec2f) -> vec3f {
   let v: vec3f = a - CAM;
   return a + v * (dot(p - a, n) / dot(v, n)) - p;
 }`;
-// Fragment shaders' integers have 16 bits on some phones unless told otherwise.
-const GLSL_TYPES = '\nprecision highp int;\n#define f32 float\n#define u32 uint\n#define vec2f vec2\n#define vec3f vec3\n#define vec4f vec4\n#define vec4u uvec4';
+const GLSL_TYPES = '\n#define f32 float\n#define u32 uint\n#define vec2f vec2\n#define vec3f vec3\n#define vec4f vec4\n#define vec4u uvec4';
 const glsl = (s: string): string => GLSL_TYPES + s.replace(/fn (\w+)(.*) -> (\w+)/g, '$3 $1$2').replace(/(?:let )?(\w+): (\w+)/g, '$2 $1');
 /** Declarations go where every shader has its output (GLSL), or at the end (WGSL). */
 const OUT = 'out vec4 fragColor;';

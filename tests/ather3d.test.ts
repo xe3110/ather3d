@@ -773,6 +773,7 @@ test('WebGPUBackend gives each draw its own uniforms despite queue.writeBuffer r
 test('WebGL2Backend compiles GLSL 300 es, binds shadow FBO, draws instanced, and recovers on context loss', async () => {
 	const log: string[] = [];
 	const divisors = new Map<number, number>();
+	const sources: string[] = [];
 	const mockGL = new Proxy(
 		{
 			VERTEX_SHADER: 0x8b31,
@@ -835,6 +836,7 @@ test('WebGL2Backend compiles GLSL 300 es, binds shadow FBO, draws instanced, and
 			drawElementsInstanced: () => { log.push('drawElementsInstanced'); },
 			vertexAttribDivisor: (loc: number, divisor: number) => { divisors.set(loc, divisor); },
 			compileShader: () => { log.push('compileShader'); },
+			shaderSource: (_s: unknown, src: string) => { sources.push(src); },
 			linkProgram: () => { log.push('linkProgram'); },
 			generateMipmap: () => { log.push('generateMipmap'); },
 		} as Record<string, unknown>,
@@ -854,6 +856,8 @@ test('WebGL2Backend compiles GLSL 300 es, binds shadow FBO, draws instanced, and
 	assert.equal(stats.drawCalls, 1);
 	assert.ok(log.filter((x) => x === 'linkProgram').length >= 2, 'shadow + PBR GLSL 300 es programs linked');
 	assert.ok(log.filter((x) => x === 'drawElementsInstanced').length === 2, 'shadow + main WebGL2 instanced draws executed');
+	// Phones give integers 16 bits and sampled depths half precision in shaders that don't ask for more.
+	assert.ok(sources.length >= 4 && sources.every((s) => s.startsWith('#version 300 es') && ['int', 'sampler2D', 'samplerCube'].every((k) => s.includes(`precision highp ${k};`))), 'full precision everywhere');
 	// The non-instanced cube binds the 64-byte identity matrix buffer: it must advance per instance (divisor 1),
 	// or GL reads 64 bytes per vertex and rejects the draw ("Vertex buffer is not big enough").
 	assert.deepEqual([3, 4, 5, 6].map((l) => divisors.get(l)), [1, 1, 1, 1], 'instance matrix attributes are per-instance');
@@ -6226,7 +6230,7 @@ test('Reflection probes: bakeReflectionProbes captures each one, and draws that 
 	assert.match(pbr.wgsl, /normalMatrix: mat4x4f,\n  probe: vec4f,\n\}/);
 	assert.match(pbr.wgsl, /fn sampleEnvBase\(dir: vec3f[\s\S]*@group\(2\) @binding\(2\) var reflTex: texture_2d_array<f32>;[\s\S]*fn sampleEnv\(dir: vec3f, rough: f32\) -> vec3f \{\n  let base = sampleEnvBase\(dir, rough\);/);
 	assert.match(pbr.wgsl, /reflP = in\.worldPos;/);
-	assert.match(pbr.glslFragment, /uniform mediump sampler2DArray u_reflTex;[\s\S]*vec3 sampleEnv\(vec3 dir, float rough\)/);
+	assert.match(pbr.glslFragment, /uniform highp sampler2DArray u_reflTex;[\s\S]*vec3 sampleEnv\(vec3 dir, float rough\)/);
 	assert.ok(shaders.filter((d) => d.label.startsWith('lambert:')).every((d) => !d.wgsl.includes('reflTex')), 'Lambert never looks an environment up');
 	assert.ok(pipes.some((d) => d.reflectionProbes) && pipes.filter((d) => d.reflectionProbes).every((d) => !d.colorTarget));
 	assert.ok(captures && captures.descriptor.layers === 1 && captures.descriptor.width === 2 * 3 * 34 && captures.descriptor.height === 3 * 32 + 8, 'both captures side by side in one layer: level 0 on top, level 1 under it');

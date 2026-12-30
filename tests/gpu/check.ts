@@ -951,6 +951,37 @@ async function lightChecks(kind: Backend): Promise<void> {
 		} });
 		reflection[name] = { left: rgbAt(-3, 0), right: rgbAt(3, 0), edge: rgbAt(-0.95, 0), gap: rgbAt(0, 0), back: rgbAt(0, 3), outside: rgbAt(7.6, 0) };
 	}
+	if (kind === 'webgl2') {
+		// The capture itself, level by level, as bytes: its mip chain, then the atlas. Each upward face has the red tile to
+		// its left, the blue one to its right and the green one behind; the smallest levels blend them.
+		const levels: Record<string, number[][]> = {};
+		await render('reflection probe levels', (s, _add, mat, box) => {
+			void room(0)(s, mat, box);
+			tiles(s, mat, box);
+			[...s.root.children].find((n) => n.name === 'Room')!.attachment = { kind: 'reflection-probe', size: [12, 8, 12], blend: 1, live: true };
+		}, undefined, { bake: async (s, r) => {
+			await bakeReflectionProbes(s, r, { format: 'rgba8unorm' });
+			const b = r.backend as unknown as { _gl: WebGL2RenderingContext; _textures: Map<number, { label: string }>; _glTextures: Map<number, WebGLTexture> }, gl = b._gl;
+			const find = (label: string): WebGLTexture => b._glTextures.get([...b._textures].find(([, t]) => t.label === label)![0])!;
+			const chain = find('ather3d:reflectionMips'), atlas = find('ather3d:reflectionProbes'), fbo = gl.createFramebuffer();
+			gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+			// Left, right and back on the upward face, `n` texels wide, from `x`, `y`.
+			const read = (n: number, x: number, y: number): number[][] => [[0.21, 0.5], [0.79, 0.5], [0.5, 0.9]].map(([u, v]) => {
+				const p = new Uint8Array(4);
+				gl.readPixels(x + Math.floor(u! * n), y + Math.floor(v! * n), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+				return [...p.subarray(0, 3)];
+			});
+			for (let k = 0; k < 5; k++) {
+				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_Y, chain, k);
+				levels[`mip${k}`] = read(128 >> k, 0, 0);
+			}
+			gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, atlas, 0, 0);
+			for (let k = 0; k < 2; k++) levels[`atlas${k}`] = read(128 >> k, 2 * ((128 >> k) + 2) + 1, k ? 2 * 130 + 1 : 1);
+			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+			gl.deleteFramebuffer(fbo);
+		} });
+		expect('reflection probe: every level of a capture has the colors where they were', Object.values(levels).every(([l, r, b]) => l![0]! > 90 && l![2]! < 40 && r![2]! > 90 && r![0]! < 40 && b![1]! > 60 && b![0]! < 60), levels);
+	}
 	const { mirror, rough, sky: open, mirror8 } = reflection as Record<string, Record<string, [number, number, number]>>;
 	expect(
 		'reflection probe: 8-bit captures (without float render targets) reflect as the float ones do',
@@ -2226,17 +2257,21 @@ async function lightChecks(kind: Backend): Promise<void> {
 
 	// Traced letters: as much ink as the browser draws, closed, and joined as it joins them: three Arabic letters in one piece, a Hindi word under one bar.
 	{
-		const inkOf = (text: string, font: string): number => {
-			const c = new OffscreenCanvas(1200, 300), x = c.getContext('2d')!;
-			x.font = `204.8px ${font}`;
+		// As drawn at the size it traces, and past 256 pixels, where browsers fill the font's own outlines: smaller letters
+		// are fitted to the pixels (Android) or drawn bolder (macOS). In the grey it traces: Android draws the edges of
+		// white letters thicker, and of black ones thinner.
+		const inkOf = (text: string, font: string, k: 1 | 2): number => {
+			const c = new OffscreenCanvas(1200 * k, 300 * k), x = c.getContext('2d')!;
+			x.font = `${204.8 * k}px ${font}`;
 			x.textBaseline = 'middle';
-			x.fillText(text, 60, 150);
-			const d = x.getImageData(0, 0, 1200, 300).data;
+			x.fillStyle = '#808080';
+			x.fillText(text, 60 * k, 150 * k);
+			const d = x.getImageData(0, 0, c.width, c.height).data;
 			let sum = 0;
 			for (let i = 3; i < d.length; i += 4) sum += d[i]!;
-			return sum / 255 / 256 ** 2;
+			return sum / 255 / (256 * k) ** 2;
 		};
-		const measured: Record<string, { ink: number; area: number; pieces: number }> = {};
+		const measured: Record<string, { ink: number; outline: number; area: number; pieces: number }> = {};
 		for (const [text, font] of [['بيت', 'sans-serif'], ['नमक', 'sans-serif'], ['שלום', 'sans-serif'], ['AVo', 'serif'], ['سسس', 'sans-serif']] as const) {
 			const g = traceTextGeometry(text, { font, resolution: 256, depth: 0 }), root = g.positions.length / 3, up = Array.from({ length: root }, (_, i) => i), at = new Map<string, number>();
 			const find = (i: number): number => (up[i] === i ? i : (up[i] = find(up[i]!)));
@@ -2247,9 +2282,9 @@ async function lightChecks(kind: Backend): Promise<void> {
 				area += ((P[b]! - P[a]!) * (P[c + 1]! - P[a + 1]!) - (P[c]! - P[a]!) * (P[b + 1]! - P[a + 1]!)) / 2;
 				up[find(a / 3)] = find(b / 3), (up[find(c / 3)] = find(b / 3));
 			}
-			measured[text] = { ink: inkOf(text, font), area, pieces: new Set(up.map((_, i) => find(i))).size };
+			measured[text] = { ink: inkOf(text, font, 1), outline: inkOf(text, font, 2), area, pieces: new Set(up.map((_, i) => find(i))).size };
 		}
-		expect('traced letters cover what the browser draws, and join as it joins them', Object.values(measured).every(({ ink, area }) => ink > 0.05 && Math.abs(area - ink) < 0.015 * ink) && measured['سسس']!.pieces === 1 && measured['नमक']!.pieces === 1 && measured['שלום']!.pieces === 4, measured);
+		expect('traced letters cover what the browser draws, and join as it joins them', Object.values(measured).every(({ ink, outline, area }) => ink > 0.05 && area > 0.985 * Math.min(ink, outline) && area < 1.015 * Math.max(ink, outline)) && measured['سسس']!.pieces === 1 && measured['नमक']!.pieces === 1 && measured['שלום']!.pieces === 4, measured);
 	}
 
 	// Text: solid blocks (U+2588) fill their line, so where they are drawn is known in any font. Then other words, in color.
@@ -3108,9 +3143,11 @@ async function lightChecks(kind: Backend): Promise<void> {
 			more: async (frame, _sync, backend) => {
 				// The packer loads on demand; draws until then leave the extra maps out. The last frame is read in this
 				// task (a WebGPU canvas is cleared once shown).
-				await new Promise((r) => setTimeout(r, 50));
-				frame();
-				merged = [...(backend as unknown as { _textures: Map<number, { label: string }> })._textures.values()].filter((t) => t.label === 'ather3d:packed').length;
+				for (let k = 0; k < 200 && !merged; k++) {
+					await new Promise((r) => setTimeout(r, 50));
+					frame();
+					merged = [...(backend as unknown as { _textures: Map<number, { label: string }> })._textures.values()].filter((t) => t.label === 'ather3d:packed').length;
+				}
 			},
 		});
 		const got = rgbAt(0, 0);
@@ -4649,7 +4686,21 @@ async function cascadeChecks(kind: Backend): Promise<void> {
 			const clustered = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
 			effects.splice(effects.length - 1);
 			const d = [deferred, both, clustered].map((x) => off(x.px, forward.px, 3));
-			check(`deferred and clustered lighting, the same picture (${type})`, d.every((n) => n <= 8) && deferred.labels.includes('GBuffer'), { deferred: d[0], both: d[1], clustered: d[2] });
+			const same = d.every((n) => n <= 8);
+			// Where it fails: a few places as each draws them (sky, far, middle and near ground), and what it takes to fail.
+			const why: Record<string, unknown> = {};
+			if (!same) {
+				const at = (x: { px: number[] }): number[] => [10, 40, 70, 120].map((y) => x.px[y * N + 20]!);
+				Object.assign(why, { forward: at(forward), drawn: at(deferred), bare: at(bare) });
+				for (const [name, shadow, casting, lights] of [['no point lights', four, true, 0], ['one cascade', { cascades: 1 }, true, 10], ['two cascades', { cascades: 2 }, true, 10], ['one map', { extent: 30, far: 90 }, true, 10], ['ground casts none', four, false, 10]] as const) {
+					const f = await draw(world('posts', shadow, casting), { type, lights });
+					useDeferredLighting(true);
+					const g = await draw(world('posts', shadow, casting), { type, lights });
+					useDeferredLighting(false);
+					why[name] = off(g.px, f.px, 3);
+				}
+			}
+			check(`deferred and clustered lighting, the same picture (${type})`, same && deferred.labels.includes('GBuffer'), { deferred: d[0], both: d[1], clustered: d[2], ...why });
 		}
 	} finally {
 		useDeferredLighting(false);
@@ -4717,6 +4768,12 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 			device?.destroy();
 			report.results[kind]['every shader variant compiles'] = { ok: errors.length === before, detail: { variants: report.compiledVariants, errors: errors.length - before } };
 		});
+		// Desktop GPUs give every number full precision; phones only where a shader asks for it.
+		const low = new Set<string>(), source = WebGL2RenderingContext.prototype.shaderSource;
+		if (kind === 'webgl2') WebGL2RenderingContext.prototype.shaderSource = function (shader, src) {
+			if (['int', 'sampler2D', 'samplerCube'].some((t) => new RegExp(`\\bu?${t}\\b`).test(src) && !src.includes(`precision highp ${t};`)) || /(lowp|mediump) \w*sampler/.test(src)) low.add(src.slice(0, 300));
+			source.call(this, shader, src);
+		};
 		await stage(kind, 'lights and materials', () => lightChecks(kind));
 		await stage(kind, 'post-processing', () => postChecks(kind));
 		await stage(kind, 'many lights', () => limitChecks(kind));
@@ -4724,6 +4781,12 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 		await stage(kind, 'clustered lighting', () => clusterChecks(kind));
 		await stage(kind, 'deferred lighting', () => deferredChecks(kind));
 		await stage(kind, 'cascaded shadows', () => cascadeChecks(kind));
+		if (kind === 'webgl2') await stage(kind, 'shader precision', async () => {
+			WebGL2RenderingContext.prototype.shaderSource = source;
+			const name = 'no shader leaves integers or textures at low precision', detail = { low: [...low] };
+			report.results[kind][name] = { ok: !low.size, detail };
+			if (low.size) errors.push(`${kind}: ${name} failed: ${JSON.stringify(detail)}`);
+		});
 	}
 	if (options.decoders) await stage('webgpu', 'glTF decoder helpers', decoderChecks);
 	return report;

@@ -1996,23 +1996,22 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		gl.bindTexture(C, tex);
 		const half = desc.format === 'rgba16float';
 		const internal = half ? gl.RGBA16F : desc.format === 'rgba8unorm-srgb' ? gl.SRGB8_ALPHA8 : gl.RGBA8;
-		const levels: (ArrayBufferView | null)[] = desc.initialData
-			? [desc.initialData, ...(desc.mipLevels ?? [])]
-			: new Array(Math.max(1, desc.mipLevelCount ?? 1)).fill(null);
+		const levels = desc.initialData ? [desc.initialData, ...(desc.mipLevels ?? [])] : [], count = levels.length || (desc.mipLevelCount ?? 1);
+		// What is drawn into gets all its levels at once: phones keep a texture made level by level less reliably.
+		if (!levels.length) gl.texStorage2D(C, count, internal, desc.width, desc.width);
 		levels.forEach((data, level) => {
 			const w = Math.max(1, desc.width >> level);
-			const type = !half ? gl.UNSIGNED_BYTE : data instanceof Float32Array || !data ? gl.FLOAT : gl.HALF_FLOAT;
+			const type = !half ? gl.UNSIGNED_BYTE : data instanceof Float32Array ? gl.FLOAT : gl.HALF_FLOAT;
 			for (let f = 0; f < 6; f++) {
 				const n = w * w * 4;
-				const face = data ? (data as Uint8Array).subarray(f * n, (f + 1) * n) : null;
-				gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, level, internal, w, w, 0, gl.RGBA, type, face);
+				gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, level, internal, w, w, 0, gl.RGBA, type, (data as Uint8Array).subarray(f * n, (f + 1) * n));
 			}
 		});
-		gl.texParameteri(C, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
+		gl.texParameteri(C, gl.TEXTURE_MAX_LEVEL, count - 1);
 		gl.texParameteri(C, gl.TEXTURE_MAG_FILTER, desc.magFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
-		gl.texParameteri(C, gl.TEXTURE_MIN_FILTER, levels.length > 1 ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
+		gl.texParameteri(C, gl.TEXTURE_MIN_FILTER, count > 1 ? gl.LINEAR_MIPMAP_LINEAR : desc.minFilter === 'nearest' ? gl.NEAREST : gl.LINEAR);
 		for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(C, p, gl.CLAMP_TO_EDGE);
-		if (levels.length > 1 && desc.magFilter !== 'nearest' && desc.minFilter !== 'nearest') this._anisotropy(C, desc);
+		if (count > 1 && desc.magFilter !== 'nearest' && desc.minFilter !== 'nearest') this._anisotropy(C, desc);
 	}
 
 	/** Sets `TEXTURE_MAX_ANISOTROPY_EXT` on the bound texture when one is asked for and supported. */
@@ -2074,7 +2073,8 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		const compile = (type: number, src: string): WebGLShader => {
 			const sh = gl.createShader(type);
 			if (!sh) throw new Error(`ather3d/webgl2: failed to create shader "${desc.label}"`);
-			gl.shaderSource(sh, src);
+			// Unless told otherwise, phones give integers 16 bits and what samplers read half floats' precision.
+			gl.shaderSource(sh, src.replace('precision highp float;', '$&\nprecision highp int;\nprecision highp sampler2D;\nprecision highp samplerCube;'));
 			gl.compileShader(sh);
 			if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
 				const log = gl.getShaderInfoLog(sh) ?? 'unknown compile error';

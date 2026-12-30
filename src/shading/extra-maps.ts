@@ -343,7 +343,7 @@ fn sampleEnv(dir: vec3f, rough: f32) -> vec3f {
 }`;
 
 const REFLECT_GLSL = `
-uniform mediump sampler2DArray u_reflTex;
+uniform highp sampler2DArray u_reflTex;
 vec4 reflAt(vec3 d, float lv, vec4 c, vec2 o, float layer) {
   vec3 a = abs(d);
   float f = 5.0;

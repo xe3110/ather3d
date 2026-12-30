@@ -757,8 +757,7 @@ const LIGHT_TABLE_WGSL = `@group(0) @binding(3) var lightData: texture_2d<f32>;
 fn lightTexel(i: u32) -> vec4f { return textureLoad(lightData, vec2u(i & 1023u, i >> 10u), 0); }
 fn tileTexel(t: u32, k: u32) -> vec4f { return lightTexel(u32(frame.lightTable.x) + t * 6u + k); }
 `;
-const LIGHT_TABLE_GLSL = `precision highp int;
-uniform highp sampler2D u_lightData;
+const LIGHT_TABLE_GLSL = `uniform highp sampler2D u_lightData;
 vec4 lightTexel(int i) { return texelFetch(u_lightData, ivec2(i & 1023, i >> 10), 0); }
 vec4 tileTexel(int t, int k) { return lightTexel(int(u_lightTable.x) + t * 6 + k); }
 `;
