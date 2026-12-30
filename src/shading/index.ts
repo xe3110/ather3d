@@ -916,15 +916,25 @@ const SHADOW_HEAD_GLSL = `float shadowFactor(int li, vec3 p, vec3 N) {
 `;
 
 const SHADOW_HELPER_GLSL = `${SHADOW_HEAD_GLSL}  float dref = local.z - tileMeta.x;
-  int r = u_shadowFilter < 0.5 ? 0 : (u_shadowFilter < 1.5 ? 1 : 2);
+  float r = u_shadowFilter < 0.5 ? 1.0 : (u_shadowFilter < 1.5 ? 2.0 : 3.0);
   float sum = 0.0;
   float n = 0.0;
-  for (int ox = -2; ox <= 2; ox++) {
-    for (int oy = -2; oy <= 2; oy++) {
-      if (abs(ox) > r || abs(oy) > r) continue;
-      vec2 tapUV = clamp(baseUV + vec2(float(ox), float(oy)) * texel, uvMin, uvMax);
-      sum += texture(u_shadowMap, vec3(tapUV, dref));
-      n += 1.0;
+  // iPhones may compare with the nearest texel only: there, each texel counts by how much of the filter covers it.
+#ifdef NEAREST_DEPTH
+  const int last = 3;
+  vec2 f = fract(baseUV / texel - 0.5);
+  baseUV -= f * texel;
+#else
+  const int last = 2;
+  const vec2 f = vec2(0.0);
+#endif
+  for (int ox = -2; ox <= last; ox++) {
+    for (int oy = -2; oy <= last; oy++) {
+      vec2 o = vec2(float(ox), float(oy)), w = clamp(r - abs(o - f), 0.0, 1.0);
+      float k = w.x * w.y;
+      if (k <= 0.0) continue;
+      sum += k * texture(u_shadowMap, vec3(clamp(baseUV + o * texel, uvMin, uvMax), dref));
+      n += k;
     }
   }
   return mix(1.0 - tileMeta.w, 1.0, sum / n);

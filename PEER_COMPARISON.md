@@ -68,7 +68,7 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 - **Babylon.js** for a whole game or simulation engine in one package: physics, audio, navigation, node editors and an inspector.
 - **PlayCanvas** for teams who build games in an online editor, and for its tools around Gaussian splats, such as SuperSplat.
 
-ather3d is also much younger than the other three: version 0.12, fully tested on one real phone so far (Android, Adreno 750), only partly on an iPhone (WebGPU passed 343 of 344 checks; WebGL 2 is still untested there), and not yet on Windows.
+ather3d is also much younger than the other three: version 0.12, tested on two real phones so far (Android with an Adreno 750, where every check passes, and an iPhone, where WebGPU passes them all and WebGL 2 passed 348 of 349, with the last one since fixed but not yet run there again), and not yet on Windows.
 
 ## Size and speed against Three.js
 

@@ -1866,6 +1866,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 
 	/** GL internal format of each compressed format the context supports (extensions are per context, so re-read after a restore). */
 	private _glCompressed = new Map<CompressedTextureFormat, number>();
+	private _nearestDepth = false;
 
 	private _initInternalResources(): void {
 		const gl = this._gl;
@@ -1883,6 +1884,8 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		}
 		this.compressedTextureFormats = new Set(this._glCompressed.keys());
 		this.floatRenderTargets = !!(gl.getExtension('EXT_color_buffer_float') ?? gl.getExtension('EXT_color_buffer_half_float'));
+		// Apple's GPUs filter 32-bit depths where they filter 32-bit floats.
+		this._nearestDepth = !gl.getExtension('OES_texture_float_linear');
 		const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
 		this.maxAnisotropy = aniso ? Math.max(1, gl.getParameter(0x84ff) as number) : 1;
 		this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
@@ -2074,7 +2077,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 			const sh = gl.createShader(type);
 			if (!sh) throw new Error(`ather3d/webgl2: failed to create shader "${desc.label}"`);
 			// Unless told otherwise, phones give integers 16 bits and what samplers read half floats' precision.
-			gl.shaderSource(sh, src.replace('precision highp float;', '$&\nprecision highp int;\nprecision highp sampler2D;\nprecision highp samplerCube;'));
+			gl.shaderSource(sh, src.replace('precision highp float;', `$&\nprecision highp int;\nprecision highp sampler2D;\nprecision highp samplerCube;${this._nearestDepth ? '\n#define NEAREST_DEPTH' : ''}`));
 			gl.compileShader(sh);
 			if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
 				const log = gl.getShaderInfoLog(sh) ?? 'unknown compile error';

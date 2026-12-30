@@ -63,6 +63,7 @@ async function inspect(): Promise<{ device: Record<string, string>; backends: Ba
 		device['WebGL 2'] = `${gl.getParameter(names ? names.UNMASKED_RENDERER_WEBGL : gl.RENDERER)}`;
 		device['WebGL 2 limits'] = `${gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)} texture units, textures up to ${gl.getParameter(gl.MAX_TEXTURE_SIZE)}, ${gl.getParameter(gl.MAX_SAMPLES)}× antialiasing`;
 		device['Shader integers'] = `${gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_INT)!.rangeMin + 1} bits by default`;
+		device['Shadow maps'] = gl.getExtension('OES_texture_float_linear') ? 'blended by the GPU' : 'blended in the shader';
 		gl.getExtension('WEBGL_lose_context')?.loseContext();
 	} else device['WebGL 2'] = 'not available';
 	return { device, backends };
