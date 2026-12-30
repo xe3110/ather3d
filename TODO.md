@@ -4,7 +4,7 @@
 
 The device test page (`/device-test/`) passes in desktop Chrome, Safari and Firefox on a Mac, and in Chrome 159 on an Android phone (Adreno 750), on WebGPU and WebGL 2. Still open:
 
-- [ ] **Real iPhone or iPad.** Second full report (iPhone, Safari 27.3.1): WebGPU 347 of 347, WebGL 2 348 of 349. The first one's crash is gone since the check's 256 MB comparison shadow map became 64 MB. The one failure: Safari compares 32-bit depths with the nearest texel only, in WebGL on GPUs without 32-bit float filtering, so 'pcf' and 'pcf-soft' edges were a texel too narrow. Without `OES_texture_float_linear` (which goes by the same capability) the shader now blends the texels itself (`NEAREST_DEPTH`); right in a simulation that gave the phone's exact numbers. Needed: one more WebGL 2 run on the phone to confirm. The iOS 26.3 simulator (Xcode 27.2, macOS 27.2) can't replace a device:
+- [x] **Real iPhone.** Every check passes (Safari 27.3.1, 2026-12-30): WebGPU 347 of 347, WebGL 2 349 of 349, with shadow maps blended in the shader (`NEAREST_DEPTH`). No iPad tried yet. The iOS 26.3 simulator (Xcode 27.2, macOS 27.2) can't replace a device:
   - Safari crashes at a different point each run, inside its own JavaScript engine or while the process starts. Run by stage, WebGL 2 passes every check of post-processing, clustered and deferred lighting, and the live video textures. "Lights and materials" never got to its end.
   - Depth comparison (`sampler2DShadow`) always answers "in shadow" there, for every depth format, also on a page without ather3d. So shadows other than VSM come out dark and their checks fail.
   - It has no WebGPU.
