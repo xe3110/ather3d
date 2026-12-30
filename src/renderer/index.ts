@@ -695,7 +695,8 @@ export class Renderer implements Disposable {
 	/** @internal */
 	readonly _deformedBuffers = new Map<SceneNode, DeformedBufferEntry>();
 	private _frameNumber = 0;
-	private _disposed = false;
+	/** @internal */
+	_disposed = false;
 	private readonly _shadowMapSize: number;
 	private _shadowAtlasW: number;
 	private _shadowAtlasH: number;

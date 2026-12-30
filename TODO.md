@@ -4,7 +4,10 @@
 
 The device test page (`/device-test/`) passes in desktop Chrome, Safari and Firefox on a Mac, and in Chrome 159 on an Android phone (Adreno 750), on WebGPU and WebGL 2. Still open:
 
-- [ ] **Real iPhone or iPad.** Safari in the iOS 26.3 simulator (Xcode 27.2, macOS 27.2) crashes partway through, at a different point each run, inside its own JavaScript engine. A page with no WebGL and no ather3d also restarted partway through and never finished there, so the simulator is the likely cause. A newer iOS simulator runtime may work. WebGPU isn't available in that simulator.
+- [ ] **Real iPhone or iPad.** One full report so far (Safari 27.3.1): WebGPU 343 of 344, then the "cascaded shadows" stage broke off (`popErrorScope failed`) and every WebGL 2 shader failed with an empty log. That is what Safari shows once its GPU process has died (killing that process on a Mac gives the same WebGL 2 failure). Likely cause, not confirmed: memory, from the check's own 256 MB comparison shadow map, now 64 MB; the page also waits 3 seconds after such a failure, so that WebGL 2 gets a new process. So WebGL 2 on an iPhone is still untested. The report's "Validation failure." lines were splats sorting for scenes they weren't in, on devices already disposed (fixed). Needed: a new report from the new page. The iOS 26.3 simulator (Xcode 27.2, macOS 27.2) can't replace a device:
+  - Safari crashes at a different point each run, inside its own JavaScript engine or while the process starts. Run by stage, WebGL 2 passes every check of post-processing, clustered and deferred lighting, and the live video textures. "Lights and materials" never got to its end.
+  - Depth comparison (`sampler2DShadow`) always answers "in shadow" there, for every depth format, also on a page without ather3d. So shadows other than VSM come out dark and their checks fail.
+  - It has no WebGPU.
 - [ ] **Android emulator.** WebGL 2 with `-gpu swangle` and Chrome's `--disable-gpu-watchdog`, by stage: "lights and materials" passes but for one mesh-particle check (4 of 169 points differ, 3 allowed), "deferred lighting" passes. The whole suite in one go crashed Chrome's GPU process there.
 - [ ] **Windows.** Needs a Windows PC or a virtual machine; there are no results yet.
 

@@ -11974,6 +11974,15 @@ test('splats: every format gives the same cloud', async () => {
 	using scene = new SceneGraph();
 	const cloud = createSplats(scene, renderer, sides);
 	assert.ok(cloud.count === 40 && scene.root.children.includes(cloud.node));
+	// Another scene's camera leaves its order alone; its own sorts it.
+	const order = (cloud.node.attachment as MeshAttachment).instances!, view = (s: SceneGraph): void => {
+		const cam = new SceneNode({ name: 'Eye', position: [0, 0, 9], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 50, reverseZ: false } });
+		s.add(cam), renderer.render(s, cam, 1), s.root.remove(cam);
+	};
+	view(new SceneGraph());
+	assert.ok(order.every((v) => v === -1), 'sorted by the camera of a scene it is not in');
+	view(scene);
+	assert.deepEqual([...order.subarray(0, 40)].sort((a, b) => a - b), Array.from({ length: 40 }, (_, i) => i));
 	cloud.dispose();
 	assert.deepEqual([scene.root.children.length, scene.registry.liveCount], [0, 0]);
 	await assert.rejects(async () => splat(new Uint8Array(33)), /\.splat/);

@@ -317,6 +317,17 @@ let lastScene: SceneGraph | null = null;
 /** Compressed formats the backend `renderScene` is building for can sample. */
 let deviceFormats: ReadonlySet<CompressedTextureFormat> = new Set();
 
+/** The last check that finished, which says where an error came up. */
+let lastCheck = 'the start';
+const gpuErrors = new Map<string, number>();
+/** Lists an error the GPU reports once for each place it comes up in, with how often. */
+const gpuError = (message: string): void => {
+	const at = `WebGPU: ${message} (after: ${lastCheck})`, n = (gpuErrors.get(at) ?? 0) + 1, old = errors.indexOf(n > 2 ? `${at} × ${n - 1}` : at);
+	gpuErrors.set(at, n);
+	if (old < 0) errors.push(at);
+	else errors[old] = `${at} × ${n}`;
+};
+
 async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn, mat: MatFn, box: Box, upload: UploadFn, tex: TexFn, pmrem: PmremFn) => void, shadowType?: ShadowType, opts: SceneOptions = {}): Promise<Probe> {
 	const canvas = document.createElement('canvas');
 	canvas.width = canvas.height = SIZE;
@@ -327,7 +338,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 		const adapter = await navigator.gpu.requestAdapter();
 		const requiredFeatures = (['texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc'] as GPUFeatureName[]).filter((f) => adapter!.features.has(f));
 		device = await adapter!.requestDevice({ requiredFeatures });
-		device.addEventListener('uncapturederror', (e) => errors.push(`WebGPU: ${(e as GPUUncapturedErrorEvent).error.message}`));
+		device.addEventListener('uncapturederror', (e) => gpuError(`${(e as GPUUncapturedErrorEvent).error.message}`));
 		const context = canvas.getContext('webgpu')!;
 		const format = navigator.gpu.getPreferredCanvasFormat();
 		context.configure({ device, format, alphaMode: 'opaque' });
@@ -401,7 +412,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 		ctx.drawImage(canvas, 0, 0);
 		pixels = ctx.getImageData(0, 0, SIZE, SIZE).data;
 		const err = await device!.popErrorScope();
-		if (err) errors.push(`WebGPU validation: ${err.message}`);
+		if (err) gpuError(`validation: ${err.message}`);
 		await device!.queue.onSubmittedWorkDone();
 	}
 	canvas.remove();
@@ -2265,7 +2276,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 		// are fitted to the pixels (Android) or drawn bolder (macOS). In the grey it traces: Android draws the edges of
 		// white letters thicker, and of black ones thinner.
 		const inkOf = (text: string, font: string, k: 1 | 2): number => {
-			const c = new OffscreenCanvas(1200 * k, 300 * k), x = c.getContext('2d')!;
+			const c = new OffscreenCanvas(1200 * k, 300 * k), x = c.getContext('2d', { willReadFrequently: true })!;
 			x.font = `${204.8 * k}px ${font}`;
 			x.textBaseline = 'middle';
 			x.fillStyle = '#808080';
@@ -4642,13 +4653,13 @@ async function cascadeChecks(kind: Backend): Promise<void> {
 	const installed = effects.length;
 	const four: Shadow = { cascades: 4 };
 	try {
-		const truth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }));
+		const truth = await draw(world('posts', { extent: 100, mapSize: 4096, far: 300, bias: 0.0003 }));
 		const bare = await draw(world('posts', null));
 		const single = await draw(world('posts', { extent: 100, mapSize: 1024, far: 300, bias: 0.0003 }));
 		await useCascadedShadows();
 		const csm = await draw(world('posts', four));
 		const shade = off(truth.px, bare.px);
-		check('near and far shadows as one 64 times bigger map draws them', shade > 150 && off(csm.px, truth.px, 40) < shade * 0.2 && off(csm.px, truth.px, 40) < off(single.px, truth.px, 40), { shadowPixels: shade, off: off(csm.px, truth.px, 40), oneMapOfTheSameTexels: off(single.px, truth.px, 40) });
+		check('near and far shadows as one 16 times bigger map draws them', shade > 150 && off(csm.px, truth.px, 40) < shade * 0.25 && off(csm.px, truth.px, 40) < off(single.px, truth.px, 40), { shadowPixels: shade, off: off(csm.px, truth.px, 40), oneMapOfTheSameTexels: off(single.px, truth.px, 40) });
 		check('one pass each, and only casters in reach drawn', csm.labels.filter((l) => l.startsWith('CascadeShadowPass')).join() === '0,1,2,3'.split(',').map((k) => `CascadeShadowPass:${k}`).join() && csm.draws < 28 && csm.draws >= 7, { labels: csm.labels, draws: csm.draws });
 		for (const type of ['basic', 'pcf-soft', 'vsm'] as const) {
 			const flat = await draw(world('bare', null)), lit = await draw(world('bare', four, true), { type });
@@ -4682,9 +4693,9 @@ async function cascadeChecks(kind: Backend): Promise<void> {
 			}
 		}
 		const o: OrthographicView = { left: -20, right: 20, top: 20, bottom: -20 };
-		const orthoTruth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }), { ortho: o }), ortho = await draw(world('posts', { cascades: 2, distance: 120 }), { ortho: o }), orthoBare = await draw(world('posts', null), { ortho: o });
+		const orthoTruth = await draw(world('posts', { extent: 100, mapSize: 4096, far: 300, bias: 0.0003 }), { ortho: o }), ortho = await draw(world('posts', { cascades: 2, distance: 120 }), { ortho: o }), orthoBare = await draw(world('posts', null), { ortho: o });
 		check('orthographic camera', off(orthoTruth.px, orthoBare.px) > 50 && off(ortho.px, orthoTruth.px, 40) < off(orthoTruth.px, orthoBare.px) * 0.5, { shadowPixels: off(orthoTruth.px, orthoBare.px), off: off(ortho.px, orthoTruth.px, 40) });
-		const eyesTruth = await draw(world('posts', { extent: 100, mapSize: 8192, far: 300, bias: 0.0003 }), { stereo: true }), eyes = await draw(world('posts', four), { stereo: true }), eyesBare = await draw(world('posts', null), { stereo: true });
+		const eyesTruth = await draw(world('posts', { extent: 100, mapSize: 4096, far: 300, bias: 0.0003 }), { stereo: true }), eyes = await draw(world('posts', four), { stereo: true }), eyesBare = await draw(world('posts', null), { stereo: true });
 		check('two views from one set of maps, as WebXR draws them', eyes.labels.filter((l) => l.startsWith('Cascade')).length === 4 && off(eyes.px, eyesTruth.px, 40) < off(eyesTruth.px, eyesBare.px) * 0.25, { shadowPixels: off(eyesTruth.px, eyesBare.px), off: off(eyes.px, eyesTruth.px, 40), labels: eyes.labels });
 		for (const type of ['pcf', 'vsm'] as const) {
 			const forward = await draw(world('posts', four, type === 'vsm'), { type, lights: 10 });
@@ -4746,6 +4757,7 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 		report.results[kind] = new Proxy(report.results[kind], {
 			set(target, name, result: CheckResult) {
 				target[name as string] = result;
+				lastCheck = `${kind}, ${name as string}`;
 				options.onResult?.(kind, name as string, result);
 				return true;
 			},
@@ -4761,6 +4773,8 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 			const message = e instanceof Error ? `${e}\n${e.stack ?? ''}` : String(e);
 			errors.push(`fatal: ${kind}, ${name}: ${message}`);
 			report.results[kind][`${name}: ran to the end`] = { ok: false, detail: { error: message.slice(0, 600), after: Object.keys(report.results[kind]).pop() ?? 'nothing yet' } };
+			// The browser's graphics process may have died, and takes a moment to start again.
+			await new Promise((r) => setTimeout(r, 3000));
 		}
 	};
 	for (const kind of options.backends) {

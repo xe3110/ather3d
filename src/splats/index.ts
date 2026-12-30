@@ -53,6 +53,7 @@ const inOrder = (p: Float32Array, x: number, y: number, z: number, out: Float32A
 interface Cloud {
 	readonly textures: readonly GPUTextureRef[];
 	readonly renderer: Renderer;
+	readonly scene: SceneGraph;
 	readonly degree: number;
 	readonly fine: boolean;
 	sort(right: Float32Array, up: Float32Array): void;
@@ -124,9 +125,10 @@ ${['-0.4886025 * y', '0.4886025 * z', '-0.4886025 * x', '1.0925484 * x * y', '-1
 };
 
 const effect: RenderEffect = {
-	frame(fu) {
+	frame(fu, scene) {
 		const { cameraRight, cameraUp } = FRAME_LAYOUT;
-		for (const c of clouds.values()) c.sort(fu.subarray(cameraRight, cameraRight + 3), fu.subarray(cameraUp, cameraUp + 3));
+		// Only the clouds this camera sees: other scenes have their own cameras, or are gone.
+		for (const c of clouds.values()) if (c.scene === scene) c.sort(fu.subarray(cameraRight, cameraRight + 3), fu.subarray(cameraUp, cameraUp + 3));
 	},
 	draw: (mat, caster) => {
 		const cloud = caster ? undefined : clouds.get(mat);
@@ -190,7 +192,7 @@ export function createSplats(scene: SceneGraph, renderer: Renderer, { count, pos
 			const url = URL.createObjectURL(new Blob([`const f=${inOrder};let p;onmessage=({data:d})=>{if(d.p)p=d.p;else{const o=f(p,...d);postMessage(o,[o.buffer])}}`], { type: 'text/javascript' }));
 			worker = new Worker(url);
 			URL.revokeObjectURL(url);
-			worker.onmessage = ({ data: order }: MessageEvent<Float32Array>) => { busy = false; if (!gone) take(order); };
+			worker.onmessage = ({ data: order }: MessageEvent<Float32Array>) => { busy = false; if (!gone && !renderer._disposed) take(order); };
 			// Pages that allow no workers of this kind sort for themselves.
 			worker.onerror = () => { (worker = undefined), (busy = false), (last = undefined); };
 			worker.postMessage({ p: positions });
@@ -199,7 +201,7 @@ export function createSplats(scene: SceneGraph, renderer: Renderer, { count, pos
 		}
 	};
 	if (typeof Worker !== 'undefined') makeWorker();
-	clouds.set(mat, { textures, renderer, degree, fine: options.antialiased ?? antialiased ?? false, sort([rx, ry, rz], [ux, uy, uz]) {
+	clouds.set(mat, { textures, renderer, scene, degree, fine: options.antialiased ?? antialiased ?? false, sort([rx, ry, rz], [ux, uy, uz]) {
 		if (busy || !node.visible) return;
 		// Straight ahead, as the cloud's own space has it.
 		const w = node.worldMatrix, f = [uy! * rz! - uz! * ry!, uz! * rx! - ux! * rz!, ux! * ry! - uy! * rx!], d = [0, 4, 8].map((c) => w[c]! * f[0]! + w[c + 1]! * f[1]! + w[c + 2]! * f[2]!), long = Math.hypot(...d) || 1, way = d.map((x) => x / long) as [number, number, number];
