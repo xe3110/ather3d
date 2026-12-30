@@ -2,10 +2,9 @@
 
 ## Test on phones and Windows
 
-The device test page (`/device-test/`) passes in desktop Chrome, Safari and Firefox on a Mac. Still open:
+The device test page (`/device-test/`) passes in desktop Chrome, Safari and Firefox on a Mac, and in Chrome 159 on an Android phone (Adreno 750), on WebGPU and WebGL 2. Still open:
 
 - [ ] **Real iPhone or iPad.** Safari in the iOS 26.3 simulator (Xcode 27.2, macOS 27.2) crashes partway through, at a different point each run, inside its own JavaScript engine. A page with no WebGL and no ather3d also restarted partway through and never finished there, so the simulator is the likely cause. A newer iOS simulator runtime may work. WebGPU isn't available in that simulator.
-- [ ] **Reflection probes on Adreno WebGL 2.** An Adreno 750 (Chrome 159) passes all 348 checks on WebGPU and 346 of 350 on WebGL 2. The 4 are reflection probes: the smaller copies of a capture, which blurred reflections read, show -X's picture on +X and -Z's on +Z. Likely the branches inside the averaging loop of `createPrefilterShaders()`, now moved out of it; to be confirmed on the phone. If it still fails, the check reports which other change mends it (`probeLab` in tests/gpu/check.ts; remove it once solved, with the VSM experiments in `cascadeChecks`).
 - [ ] **Android emulator.** WebGL 2 with `-gpu swangle` and Chrome's `--disable-gpu-watchdog`, by stage: "lights and materials" passes but for one mesh-particle check (4 of 169 points differ, 3 allowed), "deferred lighting" passes. The whole suite in one go crashed Chrome's GPU process there.
 - [ ] **Windows.** Needs a Windows PC or a virtual machine; there are no results yet.
 

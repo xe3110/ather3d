@@ -975,6 +975,13 @@ async function lightChecks(kind: Backend): Promise<void> {
 				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_Y, chain, k);
 				levels[`mip${k}`] = read(128 >> k, 0, 0);
 			}
+			// The tops of the faces to the left, right and back, halved three times: an Adreno phone had the opposite ones' there.
+			levels['sides'] = [1, 0, 4].map((f) => {
+				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, chain, 3);
+				const p = new Uint8Array(4);
+				gl.readPixels(8, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+				return [...p.subarray(0, 3)];
+			});
 			gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, atlas, 0, 0);
 			for (let k = 0; k < 2; k++) levels[`atlas${k}`] = read(128 >> k, 2 * ((128 >> k) + 2) + 1, k ? 2 * 130 + 1 : 1);
 			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -989,104 +996,7 @@ async function lightChecks(kind: Backend): Promise<void> {
 		{ mirror8, mirror },
 	);
 	const mirrorOk = mirror!.left![0] > 150 && mirror!.left![2] < 20 && mirror!.right![2] > 150 && mirror!.right![0] < 20 && mirror!.back![1] > 150 && mirror!.back![0] < 40 && mirror!.gap!.every((c) => c < 40);
-	// Where it fails on WebGL 2: what the capture holds, and which change to its shaders or its drawing mends it.
-	const probeLab = async (): Promise<Record<string, unknown>> => {
-		const G = WebGL2RenderingContext.prototype, { shaderSource, drawElementsInstanced, deleteTexture, framebufferTexture2D, clear } = G, out: Record<string, unknown> = {};
-		const spots = [0.07, 0.21, 0.36, 0.5, 0.64, 0.79, 0.93];
-		type Lab = { patch?: ReadonlyArray<readonly [from: string | RegExp, to: string]>; keep?: boolean; mips?: boolean };
-		const faces: Lab['patch'] = [[/vec3 faceDir\(float f, vec2 uv\) \{[^]*?\n\}/, `vec3 faceDir(float f, vec2 uv) {
-  vec2 c = uv * 2.0 - 1.0;
-  float k = floor(f * 0.5 + 0.01), s = 1.0 - 2.0 * (f - 2.0 * k);
-  return k < 0.5 ? vec3(s, -c.y, -s * c.x) : k < 1.5 ? vec3(c.x, s, s * c.y) : vec3(s * c.x, -c.y, s);
-}`]];
-		/** The floor's left, right, back and gap at four roughnesses, one for each level; `read`: also the capture's texels. */
-		const run = async (name: string, { patch = [], keep, mips }: Lab, read = false): Promise<void> => {
-			const hits = patch.map(() => 0), seen: number[][][] = [];
-			G.shaderSource = function (sh, src) {
-				patch.forEach(([from, to], i) => {
-					const next = src.replace(from, to);
-					if (next !== src) hits[i]!++;
-					src = next;
-				});
-				shaderSource.call(this, sh, src);
-			};
-			if (keep) G.deleteTexture = () => {};
-			for (const roughness of read ? [0] : [0, 1 / 3, 2 / 3, 1]) {
-				let hidden: SceneNode[] = [];
-				await render(`probe lab: ${name}`, (s, _add, mat, box) => {
-					void room(roughness)(s, mat, box);
-					hidden = tiles(s, mat, box);
-					if (read && keep) hidden[0]!.parent!.children.find((n) => n.name === 'Room')!.attachment = { kind: 'reflection-probe', size: [12, 8, 12], blend: 1, live: true };
-				}, undefined, { bake: async (s, r) => {
-					let skip = false, made = 0;
-					if (mips) {
-						// Once the first level is whole, the driver makes the others, and what would draw them is left out.
-						G.framebufferTexture2D = function (...a: Parameters<typeof framebufferTexture2D>) {
-							if ((skip = a[4] > 0) && a[4] === 1 && a[2] === this.TEXTURE_CUBE_MAP_POSITIVE_X) made++, this.bindTexture(this.TEXTURE_CUBE_MAP, a[3]), this.generateMipmap(this.TEXTURE_CUBE_MAP);
-							framebufferTexture2D.apply(this, a);
-						};
-						G.drawElementsInstanced = function (...a) { if (!skip) drawElementsInstanced.apply(this, a); };
-						// The pass clears the level first.
-						G.clear = function (m) { if (!skip) clear.call(this, m); };
-					}
-					await bakeReflectionProbes(s, r, read ? { format: 'rgba8unorm' } : {});
-					Object.assign(G, { drawElementsInstanced, framebufferTexture2D, clear });
-					if (mips && !made) out[`${name}: driver`] = 'never asked';
-					const b = r.backend as unknown as { _gl: WebGL2RenderingContext; _textures: Map<number, { label: string }>; _glTextures: Map<number, WebGLTexture> }, gl = b._gl;
-					if (read) {
-						const find = (label: string): WebGLTexture | undefined => b._glTextures.get([...b._textures].find(([, t]) => t.label === label)?.[0] ?? -1);
-						const fbo = gl.createFramebuffer(), chain = find('ather3d:reflectionMips'), px = new Uint8Array(4);
-						gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-						// Across the upward face, then down it: red, green and blue of each place, as hexadecimal digits.
-						const lines = (n: number, x: number, y: number): string => [0, 1].map((down) => spots.map((u) => {
-							const a = Math.floor(u * n), m = n >> 1;
-							gl.readPixels(x + (down ? m : a), y + (down ? a : m), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-							return [...px.subarray(0, 3)].map((v) => (v >> 4).toString(16)).join('');
-						}).join(' ')).join(' | ');
-						const rows: Record<string, string> = {};
-						for (let k = 0; chain && k < 8; k++) {
-							gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_Y, chain, k);
-							rows[`mip${k}`] = lines(128 >> k, 0, 0);
-						}
-						// The top and the middle of each face, at a level drawn as a copy, one just below, and two the blur reads.
-						for (const k of chain ? [0, 1, 3, 5] : []) rows[`faces, mip${k}`] = [0, 1, 2, 3, 4, 5].map((f) => {
-							gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, chain!, k);
-							return [0, 64 >> k].map((y) => {
-								gl.readPixels(64 >> k, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-								return [...px.subarray(0, 3)].map((v) => (v >> 4).toString(16)).join('');
-							}).join(' ');
-						}).join(' | ');
-						gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, find('ather3d:reflectionProbes')!, 0, 0);
-						for (let k = 0; k < 4; k++) rows[`atlas${k}`] = lines(128 >> k, (k ? 384 * (1 - 2 ** (1 - k)) + 6 * (k - 1) : 0) + 2 * ((128 >> k) + 2) + 1, k ? 261 : 1);
-						gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-						gl.deleteFramebuffer(fbo);
-						out[name] = rows;
-					}
-					for (const t of hidden) t.visible = false;
-				} });
-				seen.push([rgbAt(-3, 0), rgbAt(3, 0), rgbAt(0, 3), rgbAt(0, 0)]);
-			}
-			G.shaderSource = shaderSource;
-			G.deleteTexture = deleteTexture;
-			if (!read) out[name] = seen.map((r) => r.map((c) => c.join()).join(' ')).join(' | ') + (hits.some((h) => !h) ? ' (not applied)' : '');
-		};
-		try {
-			await run('texels, mips kept', { keep: true }, true);
-			await run('texels', {}, true);
-			await run('as it is', {});
-			await run('blur from level 0 only', { patch: [['src(l, lod)', 'src(l, 0.0)']] });
-			await run('smaller copies made by the driver', { mips: true });
-			await run('faces by sign', { patch: faces });
-			await run('faces by sign, copies by the driver', { patch: faces, mips: true });
-			await run('blur from whole levels', { patch: [['src(l, lod)', 'src(l, floor(lod + 0.5))']] });
-			await run('blur never past an edge', { patch: [['src(l, lod)', 'src(l, min(lod, 2.0))']] });
-		} finally {
-			Object.assign(G, { shaderSource, drawElementsInstanced, deleteTexture, framebufferTexture2D, clear });
-		}
-		return out;
-	};
-	const lab = (globalThis as { lab?: boolean }).lab;
-	expect('reflection probe: a mirror floor reflects the captured ceiling, the right way round on both axes', mirrorOk, kind === 'webgl2' && (!mirrorOk || lab) ? { ...mirror, lab: await probeLab() } : mirror);
+	expect('reflection probe: a mirror floor reflects the captured ceiling, the right way round on both axes', mirrorOk, mirror);
 	expect('reflection probe: box projection puts the reflection where the ceiling is, not as if it were infinitely far', mirror!.edge![0] > 150, { edge: mirror!.edge });
 	expect('reflection probe: past its box and blend distance, a probe reflects nothing', mirror!.outside!.every((c) => c < 10), { outside: mirror!.outside });
 	expect('reflection probe: a rough floor blurs the reflection (the gap between the tiles takes their color)', rough!.gap![0] > 20 && rough!.gap![2] > 20 && rough!.left![0] < mirror!.left![0] && rough!.left![0] > rough!.left![2] + 60 && rough!.right![2] > rough!.right![0] + 60, rough);
@@ -4276,8 +4186,14 @@ async function materialInputChecks(kind: Backend): Promise<void> {
 	video.srcObject = stream;
 	fill('#f00', '#00f', '#fff');
 	document.body.append(video);
-	await video.play();
 	const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+	// iPhones can abort or refuse a video's start: tried again, and if it never plays, only its own checks fail, saying why.
+	let refused: string | undefined;
+	for (let i = 0; i < 5; i++) {
+		refused = await Promise.race([video.play().then(() => undefined, String), wait(2000).then(() => 'play() never finished')]);
+		if (!refused) break;
+		await wait(200);
+	}
 	for (let i = 0; i < 100 && !video.videoWidth; i++) await wait(20);
 	const base = { position: { x: 0, y: 0, z: 0 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, scale: { x: 1, y: 1, z: 1 }, visible: true, castShadow: false, receiveShadow: false };
 	let live: ReturnType<typeof createLiveTexture> | undefined, played: ReturnType<typeof createLiveTexture> | undefined, renders = 0;
@@ -4316,7 +4232,7 @@ async function materialInputChecks(kind: Backend): Promise<void> {
 	});
 	for (const [name, x, z] of [['a canvas, after update()', -3, -3], ['a playing video', 3, -3], ['a Three.js VideoTexture', 0, 3]] as const) {
 		const got = [at(shown, x - 0.75, z - 0.75), at(shown, x + 0.75, z - 0.75), at(shown, x, z + 0.75)];
-		check(`live texture: ${name}`, is(got[0]!, [0, 255, 0], 30) && is(got[1]!, [255, 255, 0], 30) && is(got[2]!, [255, 0, 255], 30), { left: got[0], right: got[1], bottom: got[2] });
+		check(`live texture: ${name}`, is(got[0]!, [0, 255, 0], 30) && is(got[1]!, [255, 255, 0], 30) && is(got[2]!, [255, 0, 255], 30), { left: got[0], right: got[1], bottom: got[2], ...(refused && x + z !== -6 ? { video: refused, readyState: video.readyState, width: video.videoWidth } : {}) });
 	}
 	live?.dispose();
 	played?.dispose();
@@ -4783,7 +4699,7 @@ async function cascadeChecks(kind: Backend): Promise<void> {
 			const same = d.every((n) => n <= 8);
 			// Where it fails: a few places as each draws them (sky, far, middle and near ground), and what it takes to fail.
 			const why: Record<string, unknown> = {};
-			if (!same || (globalThis as { lab?: boolean }).lab) {
+			if (!same) {
 				const at = (x: { px: number[] }): number[] => [10, 40, 70, 120].map((y) => x.px[y * N + 20]!);
 				Object.assign(why, { forward: at(forward), drawn: at(deferred), bare: at(bare) });
 				for (const [name, shadow, casting, lights] of [['no point lights', four, true, 0], ['one cascade', { cascades: 1 }, true, 10], ['two cascades', { cascades: 2 }, true, 10], ['one map', { extent: 30, far: 90 }, true, 10], ['ground casts none', four, false, 10]] as const) {
@@ -4792,30 +4708,6 @@ async function cascadeChecks(kind: Backend): Promise<void> {
 					const g = await draw(world('posts', shadow, casting), { type, lights });
 					useDeferredLighting(false);
 					why[name] = off(g.px, f.px, 3);
-				}
-				if (kind === 'webgpu') {
-					// What the lighting draw reads of a surface that lights itself, as shades (all white: yes), and other ways to tell.
-					const make = GPUDevice.prototype.createShaderModule, end = /let own = g\.w < 0x100000u;[^]*?own\)\);/;
-					const show = (v: string): string => `return GOut(vec4f(vec3f(${v}), 1.0), gD);`;
-					for (const [name, to] of [
-						['x is the mark', show('f32(g.x == 0xFFFFFFFFu)')], ['x, top bits', show('f32(g.x >> 24u) / 255.0')], ['x, low bits', show('f32(g.x & 255u) / 255.0')],
-						['w has no roughness', show('f32(g.w < 0x100000u)')], ['w, top bits', show('f32(g.w >> 20u) / 4095.0')], ['depth', show('gD * 10.0')],
-						['by x, before', 'let own = g.x == 0xFFFFFFFFu; return GOut(select(c, vec4f(0.0), own), select(gD, gBack(gD), own));'],
-						['by branch', 'if (g.w < 0x100000u) { return GOut(vec4f(0.0), gBack(gD)); } return GOut(c, gD);'],
-						['read again', 'let own = textureLoad(gT, at, 0).w < 0x100000u; return GOut(select(c, vec4f(0.0), own), select(gD, gBack(gD), own));'],
-						['depth further back', 'let own = g.w < 0x100000u; return GOut(select(c, vec4f(0.0), own), select(gD, gD * 0.99, own));'],
-					] as const) {
-						let hit = 0;
-						GPUDevice.prototype.createShaderModule = function (d) {
-							const code = d.code.replace(end, () => (hit++, to));
-							return make.call(this, { ...d, code });
-						};
-						useDeferredLighting(true);
-						const g = await draw(world('posts', four, true), { type, lights: 10 });
-						useDeferredLighting(false);
-						GPUDevice.prototype.createShaderModule = make;
-						why[name] = hit ? [off(g.px, forward.px, 3), ...at(g)] : 'not applied';
-					}
 				}
 			}
 			check(`deferred and clustered lighting, the same picture (${type})`, same && deferred.labels.includes('GBuffer'), { deferred: d[0], both: d[1], clustered: d[2], ...why });
@@ -4865,9 +4757,10 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 		try {
 			await run();
 		} catch (e) {
-			const message = e instanceof Error ? (e.stack ?? e.message) : String(e);
+			// Safari's stack leaves the message out.
+			const message = e instanceof Error ? `${e}\n${e.stack ?? ''}` : String(e);
 			errors.push(`fatal: ${kind}, ${name}: ${message}`);
-			report.results[kind][`${name}: ran to the end`] = { ok: false, detail: e instanceof Error ? e.message : message };
+			report.results[kind][`${name}: ran to the end`] = { ok: false, detail: { error: message.slice(0, 600), after: Object.keys(report.results[kind]).pop() ?? 'nothing yet' } };
 		}
 	};
 	for (const kind of options.backends) {

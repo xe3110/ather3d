@@ -1207,7 +1207,7 @@ fn filteredRaw(fc: vec2f) -> vec4f {
   let at: vec2f = fc - frame.cameraRight.xy;
   if (p.y > -1.5) { return prefilter(normalize(faceDir(p.x, at / p.w)), p); }
   let n: f32 = p.z / p.w;
-  // The face's corner of this texel and its two sides, found before the loop: in it, an Adreno phone seems to take +X for -X.
+  // The face's corner of this texel and its two sides, found before the loop: in it, an Adreno phone took +X for -X.
   let o: vec3f = faceDir(p.x, (at - 0.5) / p.w);
   let u: vec3f = faceDir(p.x, (at + vec2f(0.5, -0.5)) / p.w) - o;
   let v: vec3f = faceDir(p.x, (at + vec2f(-0.5, 0.5)) / p.w) - o;
