@@ -835,7 +835,7 @@ export class Renderer implements Disposable {
 	/** @internal */
 	_effectiveAlphaMode(mat: MaterialData): 'opaque' | 'mask' | 'blend' {
 		if (mat.alphaMode !== undefined) return mat.alphaMode;
-		if ((mat.shading ?? 'pbr') === 'physical' && (mat.transmission ?? 0) > 0) return 'blend';
+		if (mat.blend || ((mat.shading ?? 'pbr') === 'physical' && (mat.transmission ?? 0) > 0)) return 'blend';
 		return 'opaque';
 	}
 
@@ -983,7 +983,8 @@ export class Renderer implements Disposable {
 		const each = vertexColors && mat.vertexColors === 'instance';
 		if (vertexColors) uvSets |= each ? 528 : 16;
 		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? (each ? 'ic|' : 'vc|') : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}${rewrite?.key ?? ''}|${slotKeyParts.join(',')}`;
-		const pipeKey = mirrored ? `${key}|m` : key;
+		const blend = !caster && alphaMode === 'blend' && mat.blend;
+		const pipeKey = key + (mirrored ? '|m' : '') + (blend ? JSON.stringify(blend) : '');
 
 		let pipeline = this._pipelineCache.get(pipeKey);
 		if (!pipeline) {
@@ -1071,6 +1072,7 @@ export class Renderer implements Disposable {
 				...(mat.depthTest === false ? { depthTest: false } : {}),
 				shadowPass: false,
 				alphaBlend: alphaMode === 'blend',
+				...(blend ? { blend } : {}),
 				reverseZ,
 				materialTextures: [...declaredSlots, ...(rewrite?.textures ?? [])],
 				uvSets,
@@ -1644,8 +1646,8 @@ export class Renderer implements Disposable {
 		}
 		// What the main pass draws into.
 		const into = target?.pass.colorTexture?.descriptor ?? (this.backend as { readonly canvas?: { readonly width: number; readonly height: number } }).canvas;
-		if (_spriteBounds || _segmentGeometry) {
-			// Points and lines size themselves in pixels of what the pass draws into, and shrink with distance under a
+		if (_spriteBounds || _segmentGeometry || effects.length) {
+			// Points, lines and splats size themselves in pixels of what the pass draws into, and shrink with distance under a
 			// perspective camera; lines in world units, and the shadows of both, need the pixels a world unit spans.
 			const mip = target?.pass.colorMip ?? 0;
 			const h = Math.max(1, (into?.height ?? 1) >> mip);
@@ -1867,7 +1869,7 @@ export class Renderer implements Disposable {
 			const blend = this._effectiveAlphaMode(mat) === 'blend';
 			const glass = see?.(entry.node, mat);
 			if (glass === null) continue;
-			for (const rewrite of (glass && [glass.rewrite]) || (!blend && deferred?.mesh(mat, receiveSh, topology)) || [undefined]) {
+			for (const rewrite of (glass && [glass.rewrite]) || (!blend && !entry.attachment.placed && deferred?.mesh(mat, receiveSh, topology)) || [undefined]) {
 				const geometry = rewrite?.geometry;
 				const mirrored = isMirrored(entry.node.worldMatrix) !== !!target?.flip;
 				const make = (): MaterialDrawPlan => this._buildMaterialPlan(mat, receiveSh && !geometry, useReverseZ, geometry ? undefined : vsmShaders, sceneEnv, undefined, mirrored, {
@@ -2253,6 +2255,7 @@ import { linearOutput } from './render-target.ts';
 export { createRenderTarget, renderToTarget, type RenderTarget, type RenderTargetOptions } from './render-target.ts';
 export { createAnimatedAVIF, type AnimatedAVIF, type AnimatedAVIFOptions } from './animated-avif.ts';
 export { createLiveTexture, type LiveTexture, type LiveTextureOptions, type LiveTextureSource } from './live-texture.ts';
+export { additiveBlend, maxBlend, multiplyBlend, premultipliedBlend, screenBlend, subtractiveBlend } from './blend-modes.ts';
 export { decodeRGBE } from './hdr.ts';
 export { decodeEXR, type DecodeEXROptions } from './exr.ts';
 export { useEXRZstd } from './exr-zstd.ts';

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ather3d — WebGPU & WebGL2 Browser Demo</title>
-  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, image-based lighting, HDR sky backgrounds, bump and alpha-tested maps, textures, instancing and animation (skins, morph targets, Three.js clips), with a 23.4 KB gzipped core." />
+  <meta name="description" content="Live demo of ather3d, a zero-dependency TypeScript 3D engine for WebGPU and WebGL 2: shadowed PBR, image-based lighting, HDR sky backgrounds, bump and alpha-tested maps, textures, instancing and animation (skins, morph targets, Three.js clips), Gaussian splats, particles and more than 25 file formats. A shadowed cube takes a 35 KB download." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <style>
     html, body { margin: 0; height: 100%; background: #0f141c; color: #e6edf3; font-family: system-ui, sans-serif; overflow: hidden; }
@@ -37,6 +37,7 @@
     #panel .readout:empty { display: none; }
     #panel .info p { margin: 6px 0; color: #c4ceda; }
     #panel .info ul { margin: 4px 0; padding-left: 18px; color: #c4ceda; }
+    #panel .info summary { cursor: pointer; color: #9cc2ff; }
     #panel code { color: #ffd28a; }
     @media (max-width: 720px) {
       :root { --side: 0px; }

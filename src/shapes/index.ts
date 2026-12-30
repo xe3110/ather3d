@@ -2,24 +2,16 @@
 // of its own, so an app carries only the ones it calls. Images show upright on all of them: UV (0, 0) is the top left,
 // a texture's first row. Sizes, axes and argument order follow Three.js's shapes of the same name.
 import type { GeometryData } from '../core/index.ts';
-import { computeAABBFromPositions } from '../math/index.ts';
+import { finish } from './finish.ts';
+
+export { bevelEdges, createExtrudeGeometry, type ExtrudeLayer, type ExtrudeOptions } from './extrude.ts';
+export { createTubeGeometry, smoothPath } from './tube.ts';
 
 /** One circle of a surface of revolution: radius, height, the normal's outward and upward parts, and the V coordinate. */
 type Ring = readonly [r: number, y: number, nr: number, ny: number, v: number];
 
 const TAU = Math.PI * 2;
 const count = (n: number, least: number): number => Math.max(least, Math.floor(n) || 0);
-
-const finish = (positions: number[], normals: number[], uvs: number[], indices: number[]): GeometryData => {
-	const pos = new Float32Array(positions);
-	return {
-		positions: pos,
-		normals: new Float32Array(normals),
-		uvs: new Float32Array(uvs),
-		indices: positions.length / 3 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices),
-		bounds: computeAABBFromPositions(pos),
-	};
-};
 
 /**
  * Turns `strips` (each a run of rings from top to bottom, joined smoothly; strips meet at hard edges) round the Y axis,

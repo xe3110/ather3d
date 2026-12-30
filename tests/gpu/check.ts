@@ -3,7 +3,7 @@
 // Compiles every shader variant on WebGPU and WebGL 2, then renders light and shadow scenes on
 // both backends and checks pixel brightness. The unit tests use a mock backend that never
 // compiles shaders, so this is the only check that catches WGSL/GLSL errors and wrong pixels.
-import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, type LightShadowOptions, lambertMaterial, matcapMaterial, pbrMaterial, skinMaterial, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type RectAreaLightAttachment, type ResourceHandle, type SpotLightAttachment, type TextureData, type ToneMapping } from '../../src/core/index.ts';
+import { SceneGraph, SceneNode, customMaterial, type ClipPlane, type GeometryData, type LightShadowOptions, lambertMaterial, matcapMaterial, pbrMaterial, skinMaterial, type BaseMaterialInput, phongMaterial, physicalMaterial, toonMaterial, unlitMaterial, type MaterialData, type MeshAttachment, type NodeAttachment, type OrthographicView, type RectAreaLightAttachment, type ResourceHandle, type SpotLightAttachment, type TextureData, type ToneMapping } from '../../src/core/index.ts';
 import { WebXRManager } from '../../src/xr/index.ts';
 import { HeadlessMockBackend, WebGL2Backend, WebGPUBackend, type CompressedTextureFormat, type GraphicsBackend } from '../../src/hal/index.ts';
 import { createClusterBuilder } from '../../src/shading/cluster-compute.ts';
@@ -17,11 +17,14 @@ import { losslessWebP, pictureAVIF } from '../fixtures/webp.ts';
 import { animatedAVIF } from '../fixtures/avif.ts';
 import { createSkeletonHelper, useMeshDeformation } from '../../src/animation/index.ts';
 import { lineGeometry, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial } from '../../src/primitives/index.ts';
+import { bounceAhead, bumpEachOther, createGPUParticles, createParticles, glowTexture, movingCollider, planeCollider, sphereCollider } from '../../src/particles/index.ts';
+import { createSplats } from '../../src/splats/index.ts';
+import { createText, traceTextGeometry } from '../../src/text/index.ts';
 import { batchMeshes } from '../../src/optimize/index.ts';
 import { createConeGeometry, createCylinderGeometry, createPlaneGeometry } from '../../src/shapes/index.ts';
 import { composeTRS, createMat4, quatFromAxisAngle } from '../../src/math/index.ts';
 import { importThreeMaterial, importThreeScene, importThreeTexture, whenThreeImagesReady, type ThreeObject3DLike, type ThreeTextureLike } from '../../src/interop-three/index.ts';
-import { Renderer, bakeReflectionProbes, createAnimatedAVIF, createLiveTexture, createRenderTarget, useRefraction, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useCascadedShadows, useDeferredLighting, useShadowMapSizes, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
+import { Renderer, additiveBlend, maxBlend, multiplyBlend, premultipliedBlend, screenBlend, subtractiveBlend, bakeReflectionProbes, createAnimatedAVIF, createLiveTexture, createRenderTarget, useRefraction, renderToTarget, updateReflectionProbes, createBoxGeometry, createSphereGeometry, lightProbeFromEnvironment, prefilterEnvironment, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, useCascadedShadows, useDeferredLighting, useShadowMapSizes, useVSMShadows, type FrameStats, type ShadowType } from '../../src/renderer/index.ts';
 import { PostProcessor, bloomPass, colorGradePass, depthOfFieldPass, fxaaPass, motionBlurPass, outlinePass, smaaPass, ssaoPass, ssrPass, taaPass, toneMapPass, vignettePass, type PostPass } from '../../src/postprocessing/index.ts';
 import {
 	compileShadowToGLSL300, compileShadowToWGSL, compileToGLSL300, compileToWGSL, createBackgroundShaders, createVSMShaders, useClippingPlanes, useExtraMaps, useFog, useClusteredLighting, useCubeMaps, effects, FRAME_LAYOUT, useLightCookies, useLightCutoff, useRectAreaLights, useRectAreaLightShadows, useToneMapping,
@@ -2082,6 +2085,205 @@ async function lightChecks(kind: Backend): Promise<void> {
 		vc,
 	);
 
+	// Blend modes: a box of one color over another, each mode in a column of its own.
+	const modes = [['add', additiveBlend], ['multiply', multiplyBlend], ['screen', screenBlend], ['subtract', subtractiveBlend], ['premultiplied', premultipliedBlend], ['max', maxBlend], ['over', undefined]] as const;
+	const linear = (v: number): number => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+	const behindC = [0.6, 0.4, 0.2], frontC = [0.2, 0.5, 0.8], frontA = 0.5;
+	await render('blend modes', (s, _add, mat, box) => {
+		const plate = (name: string, m: MaterialData, x: number, y: number, z: number, size: number): void => {
+			s.add(new SceneNode({ name, position: [x, y, z], scale: [size, 0.1, size], attachment: { kind: 'mesh', geometry: box, material: mat(m), castShadow: false, receiveShadow: false } }));
+		};
+		modes.forEach(([name, blend], i) => {
+			const x = -6 + 2 * i;
+			plate(`${name} behind`, unlitMaterial({ baseColor: [...behindC.map(linear), 1] as [number, number, number, number] }), x, 0, 0, 1.6);
+			plate(`${name} front`, unlitMaterial({ baseColor: [...frontC.map(linear), 1] as [number, number, number, number] }), x, 1, 3, 0.8);
+			plate(name, unlitMaterial({ baseColor: [...frontC.map(linear), frontA] as [number, number, number, number], ...(blend ? { blend } : { alphaMode: 'blend' as const }) }), x, 1, 0, 0.8);
+		});
+	});
+	const blended: Record<string, { got: number[]; want: number[] }> = {};
+	const formula: Record<(typeof modes)[number][0], (s: number, d: number) => number> = {
+		add: (s, d) => s * frontA + d, multiply: (s, d) => s * d, screen: (s, d) => s + d * (1 - s), subtract: (s, d) => d - s * frontA,
+		premultiplied: (s, d) => s + d * (1 - frontA), max: Math.max, over: (s, d) => s * frontA + d * (1 - frontA),
+	};
+	// Measured in the same picture, after tone mapping: the color behind, beside each box, and the front one, opaque.
+	// The boxes' tops, 1.05 up, show 14 / 12.95 as far out.
+	const out = 14 / 12.95;
+	modes.forEach(([name], i) => {
+		const x = -6 + 2 * i;
+		const back = rgbAt(x - Math.sign(x || 1) * 0.6, 0), front = rgbAt(x * out, 3 * out);
+		blended[name] = { got: rgbAt(x * out, 0), want: back.map((d, k) => Math.round(255 * Math.min(1, Math.max(0, formula[name](front[k]! / 255, d / 255))))) };
+	});
+	expect('blend modes combine with what is behind as their formulas say', Object.values(blended).every(({ got, want }) => got.every((v, k) => Math.abs(v - want[k]!) <= 3)), blended);
+
+	// Particles: three standing still, their size and color halfway through their lives, moved by the node.
+	await render('particles', () => {}, undefined, {
+		customRender: async (s, cam, renderer) => {
+			const glow = uploadTexture(s, renderer, 'Glow', glowTexture());
+			const make = (x: number, material: BaseMaterialInput): void => {
+				const parts = createParticles(s, renderer, { rate: 0, life: 2, speed: 0, sizes: [1, 3], colors: [[1, 0, 0, 1], [0, 1, 0, 1]], material });
+				parts.node.setPosition(x, 0, 0);
+				parts.emit(1);
+				parts.update(1);
+			};
+			make(-4, {});
+			make(4, { baseColorTexture: glow, blend: additiveBlend });
+			lastStats = renderer.render(s, cam, 1);
+		},
+	});
+	const parts = { middle: rgbAt(-4, 0), inside: rgbAt(-4.9, 0.9), outside: rgbAt(-5.1, 0), glow: rgbAt(4, 0), glowEdge: rgbAt(4.8, 0), glowCorner: rgbAt(4.9, 0.9), bare: rgbAt(0, 5), draws: lastStats?.drawCalls };
+	expect(
+		'particles draw at their size and color for their age, square or as soft spots of light',
+		parts.middle[0] > 120 && Math.abs(parts.middle[0] - parts.middle[1]) < 12 && parts.inside.every((v, k) => Math.abs(v - parts.middle[k]!) < 3) && parts.outside.every((v, k) => Math.abs(v - parts.bare[k]!) < 3) &&
+			parts.glow[0] > parts.glowEdge[0] + 40 && parts.glowEdge[0] > parts.bare[0] && parts.glowCorner.every((v, k) => Math.abs(v - parts.bare[k]!) < 3) && parts.draws === 2,
+		parts,
+	);
+
+	// Turning: a sprite's corners go where its sides were. And the same flights, worked out by the CPU (left) and by the GPU (right).
+	await render('turning and GPU particles', () => {}, undefined, {
+		customRender: async (s, cam, renderer) => {
+			const turned = createParticles(s, renderer, { rate: 0, life: 2, speed: 0, sizes: [2], colors: [[1, 1, 1, 1]], angle: Math.PI / 8, spin: Math.PI / 8 });
+			turned.node.setPosition(0, 0, 5);
+			turned.emit(1), turned.update(1);
+			for (const [x, make] of [[-6, createParticles], [2, createGPUParticles]] as const) {
+				const p = make(s, renderer, { rate: 0, life: 4, spread: 0, direction: [1, 0, 0], speed: 3, gravity: [0, 0, -2], drag: 0.5, sizes: [0.4, 1.6], colors: [[1, 0, 0, 1], [0, 0, 1, 1]], angle: Math.PI / 4, origin: [0, 0, 3] });
+				p.node.setPosition(x, 0, 0);
+				// Born at three different times, and drawn once before the last step.
+				p.emit(1), p.update(1);
+				p.emit(1), p.update(1);
+				renderer.render(s, cam, 1);
+				p.emit(1), p.update(0.5);
+			}
+			lastStats = renderer.render(s, cam, 1);
+		},
+	});
+	const none = rgbAt(0, -7), differs = (c: number[]): boolean => c.some((v, k) => Math.abs(v - none[k]!) > 20);
+	const flown = [0.5, 1.5, 2.5].map((age) => {
+		const run = (1 - Math.exp(-0.5 * age)) / 0.5, x = 3 * run, z = 3 - (2 * (age - run)) / 0.5, half = (0.4 + 0.3 * age) * Math.SQRT1_2;
+		// Its middle, inside its right corner, and outside where a corner would be if it hadn't turned.
+		return [[x, z], [x + half * 0.8, z], [x + half * 0.7, z + half * 0.7]].map(([a, b]) => [rgbAt(a! - 6, b!), rgbAt(a! + 2, b!)] as const);
+	});
+	const turnedAt = { corner: rgbAt(1.25, 5), gone: rgbAt(0.9, 5.9) };
+	expect(
+		'sprites turn, and particles moved by the GPU fly, grow, turn and change color as those moved by the CPU',
+		differs(turnedAt.corner) && !differs(turnedAt.gone) && flown.every(([mid, corner, out]) => differs([...mid![1]]) && differs([...corner![1]]) && !differs([...out![1]]) && [mid!, corner!].every(([a, b]) => a.every((v, k) => Math.abs(v - b[k]!) < 4))) &&
+			flown[0]![0]![1][0] > flown[2]![0]![1][0] && lastStats?.drawCalls === 3,
+		{ ...turnedAt, flown, none, draws: lastStats?.drawCalls },
+	);
+
+	// Splats: a long one, and two in one place on the screen, under a node that is moved, turned a quarter and twice as large. Seen from above, from below (in the other order), without perspective, and through post-processing.
+	for (const view of ['above', 'below', 'orthographic', 'post-processed', 'HDR'] as const) {
+		await render(`splats ${view}`, () => {}, undefined, {
+			fromBelow: view === 'below',
+			...(view === 'orthographic' ? { ortho: { halfHeight: VIEW / 2 } } : {}),
+			customRender: async (s, cam, renderer) => {
+				const cloud = createSplats(s, renderer, { count: 3, positions: new Float32Array([0, 0, 0, 2, 1, 0, 2, -1, 0]), shapes: new Float32Array([1, 0, 0, 0.01, 0, 0.01, 0.09, 0, 0, 0.09, 0, 0.09, 0.09, 0, 0, 0.09, 0, 0.09]), colors: new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255]) });
+				cloud.node.setPosition(3, 0, 1).setQuaternion(0, Math.SQRT1_2, 0, Math.SQRT1_2).setScale(2, 2, 2);
+				if (view === 'post-processed' || view === 'HDR') {
+					using pp = new PostProcessor(renderer, { width: SIZE, height: SIZE, hdr: view === 'HDR', toneMapping: 'linear' });
+					pp.addPass(fxaaPass());
+					renderer.render(s, cam, 1);
+					pp.render(s, cam);
+				} else renderer.render(s, cam, 1);
+			},
+		});
+		const flip = view === 'below' ? -1 : 1, along = [rgbAt(3, (1 + 1.5) * flip), rgbAt(3, (1 - 1.5) * flip)], aside = rgbAt(4.5, flip), pair = rgbAt(3, -3 * flip), front = view === 'below' ? 1 : 2;
+		expect(`splats (${view}): each has its shape, turned and scaled with its node, and nearer ones cover farther ones`, along.every((c) => c[0] > aside[0] + 60) && aside[0] < 60 && pair[front]! > 150 && pair[3 - front]! < pair[front]! * 0.6, { along, aside, pair });
+	}
+
+	// Meshes too: a box turned about an axis of its own, with three sizes and colors, beside a plain instance where rays and exports find it; and one that has bounced off a wall.
+	await render('GPU particle meshes', () => {}, undefined, {
+		ortho: { halfHeight: VIEW / 2 },
+		aliased: true,
+		customRender: async (s, cam, renderer) => {
+			const chance = (seed: number) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+			const p = createGPUParticles(s, renderer, { rate: 0, life: 4, speed: 0, sizes: [1, 1, 5], colors: [[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1]], angle: 0.4, spin: 0.6, geometry: createBoxGeometry(1), random: chance(11), material: { alphaMode: 'opaque' } });
+			p.node.setPosition(4, 0, 0);
+			p.emit(1), p.update(3);
+			const { geometry, placed } = p.node.attachment as MeshAttachment;
+			s.add(new SceneNode({ name: 'Plain', position: [-4, 0, 0], attachment: { kind: 'mesh', geometry, material: registerMaterial(s, 'Plain', unlitMaterial({ baseColor: [0, 0.5, 0.5, 1] })), castShadow: false, receiveShadow: false, instances: placed!().slice(0, 16) } }));
+			const b = createGPUParticles(s, renderer, { rate: 0, life: 9, spread: 0, direction: [1, 0, 0], speed: 4, origin: [0, 0, 6], sizes: [1], colors: [[1, 1, 1, 1]], collide: bounceAhead([planeCollider([-1, 0, 0], -4)], { bounce: 1 }) });
+			// Hits at 3.5, its half width before the wall; 1.5 back from there.
+			b.emit(1), b.update(0.5), b.update(0.75);
+			// One at rest, pushed 2 to the right by a ball that comes from the left; and two in one place, that part.
+			const ball = new SceneNode({ name: 'Ball', position: [-3, 0, -6] });
+			s.add(ball);
+			const c = createGPUParticles(s, renderer, { rate: 0, life: 9, speed: 0, origin: [0, 0, -6], sizes: [1], colors: [[1, 1, 1, 1]], collide: bounceAhead([movingCollider(ball, sphereCollider([0, 0, 0], 0.5))], { bounce: 0 }) });
+			c.emit(1), c.update(0.1), ball.setPosition(1, 0, -6), c.update(0.1);
+			const d = createGPUParticles(s, renderer, { rate: 0, life: 9, speed: 0, sizes: [1], colors: [[1, 1, 1, 1]], together: bumpEachOther() });
+			d.settings.origin = [-6.2, 0, -6], d.emit(1), d.settings.origin = [-5.8, 0, -6], d.emit(1), d.update(0.1);
+			lastStats = renderer.render(s, cam, 1);
+		},
+	});
+	const cubes = [];
+	for (let x = -2.4; x < 2.5; x += 0.4) for (let z = -2.4; z < 2.5; z += 0.4) cubes.push([rgbAt(x - 4, z), rgbAt(x + 4, z)] as const);
+	const empty = rgbAt(0, -7), lit = (c: readonly number[]): boolean => c.some((v, k) => Math.abs(v - empty[k]!) > 20);
+	const cubeSame = cubes.filter(([a, b]) => a.every((v, k) => Math.abs(v - b[k]!) < 6)).length, cubeSeen = cubes.filter(([, b]) => lit(b)).length;
+	expect(
+		'mesh particles moved by the GPU are where rays find them, go through all their sizes and colors, bounce, are pushed and part',
+		cubeSeen > 30 && cubeSeen < cubes.length && cubeSame >= cubes.length - 3 && lit(rgbAt(2, 6)) && !lit(rgbAt(3.2, 6)) && lit(rgbAt(2, -6)) && !lit(rgbAt(0.5, -6)) && lit(rgbAt(-6.8, -6)) && lit(rgbAt(-5.2, -6)),
+		{ cubeSeen, cubeSame, off: cubes.map((c, i) => [i, ...c]).filter(([, a, b]) => (a as number[]).some((v, k) => Math.abs(v - (b as number[])[k]!) >= 6)), of: cubes.length, middle: cubes[Math.floor(cubes.length / 2)], bounced: rgbAt(2, 6), wall: rgbAt(3.2, 6), pushed: [0.5, 2, -6.8, -5.2].map((x) => rgbAt(x, -6)) },
+	);
+
+	// Traced letters: as much ink as the browser draws, closed, and joined as it joins them: three Arabic letters in one piece, a Hindi word under one bar.
+	{
+		const inkOf = (text: string, font: string): number => {
+			const c = new OffscreenCanvas(1200, 300), x = c.getContext('2d')!;
+			x.font = `204.8px ${font}`;
+			x.textBaseline = 'middle';
+			x.fillText(text, 60, 150);
+			const d = x.getImageData(0, 0, 1200, 300).data;
+			let sum = 0;
+			for (let i = 3; i < d.length; i += 4) sum += d[i]!;
+			return sum / 255 / 256 ** 2;
+		};
+		const measured: Record<string, { ink: number; area: number; pieces: number }> = {};
+		for (const [text, font] of [['بيت', 'sans-serif'], ['नमक', 'sans-serif'], ['שלום', 'sans-serif'], ['AVo', 'serif'], ['سسس', 'sans-serif']] as const) {
+			const g = traceTextGeometry(text, { font, resolution: 256, depth: 0 }), root = g.positions.length / 3, up = Array.from({ length: root }, (_, i) => i), at = new Map<string, number>();
+			const find = (i: number): number => (up[i] === i ? i : (up[i] = find(up[i]!)));
+			for (let i = 0; i < root; i++) { const k = [...g.positions.subarray(i * 3, i * 3 + 2)].join(); at.has(k) ? (up[find(i)] = find(at.get(k)!)) : at.set(k, i); }
+			let area = 0;
+			for (let t = 0; t < g.indices.length; t += 3) {
+				const [a, b, c] = [g.indices[t]! * 3, g.indices[t + 1]! * 3, g.indices[t + 2]! * 3], P = g.positions;
+				area += ((P[b]! - P[a]!) * (P[c + 1]! - P[a + 1]!) - (P[c]! - P[a]!) * (P[b + 1]! - P[a + 1]!)) / 2;
+				up[find(a / 3)] = find(b / 3), (up[find(c / 3)] = find(b / 3));
+			}
+			measured[text] = { ink: inkOf(text, font), area, pieces: new Set(up.map((_, i) => find(i))).size };
+		}
+		expect('traced letters cover what the browser draws, and join as it joins them', Object.values(measured).every(({ ink, area }) => ink > 0.05 && Math.abs(area - ink) < 0.015 * ink) && measured['سسس']!.pieces === 1 && measured['नमक']!.pieces === 1 && measured['שלום']!.pieces === 4, measured);
+	}
+
+	// Text: solid blocks (U+2588) fill their line, so where they are drawn is known in any font. Then other words, in color.
+	const words = { size: [0, 0], wrapped: [0, 0], narrow: [0, 0], live: [0, 0] };
+	await render('text', () => {}, undefined, {
+		customRender: async (s, cam, renderer) => {
+			const flat = quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -Math.PI / 2);
+			const a = createText(s, renderer, 'x', { size: 2, color: [1, 0, 0, 1] });
+			a.node.setQuaternion(...flat);
+			a.node.setPosition(-4, 0, 0);
+			const before = renderer.backend.liveTextureCount;
+			a.set('\u2588\u2588');
+			words.live = [before, renderer.backend.liveTextureCount];
+			words.size = [a.width, a.height];
+			// Faces the camera by itself. Its right half is on the second line only.
+			const b = createText(s, renderer, '\u2588\n\u2588\u2588\u2588', { size: 1.5, align: 'left', color: [0, 1, 0, 1], quad: spriteGeometry() });
+			b.node.setPosition(4, 0, 0);
+			words.narrow = [b.width, b.height];
+			const c = createText(s, renderer, 'one two three four', { size: 1, maxWidth: 3 });
+			words.wrapped = [c.width, c.height];
+			c.dispose();
+			lastStats = renderer.render(s, cam, 1);
+		},
+	});
+	const [halfW, gw] = [words.size[0]! / 2, words.narrow[0]! / 2];
+	const seenText = { red: rgbAt(-4, 0), beside: rgbAt(-4 - halfW - 0.3, 0), above: rgbAt(-4, -1.4), left: rgbAt(4 - gw + 0.6, -0.75), noRight: rgbAt(4 + gw - 0.6, -0.75), right: rgbAt(4 + gw - 0.6, 0.75), draws: lastStats?.drawCalls };
+	const plain = rgbAt(0, 6), isPlain = (c: number[]): boolean => c.every((v, k) => Math.abs(v - plain[k]!) < 4);
+	expect(
+		'text draws its letters in its color, lines from the top, flat or facing the camera, and wraps; new words free the old texture',
+		seenText.red[0] > 200 && seenText.red[1] < 40 && isPlain(seenText.beside) && isPlain(seenText.above) && seenText.left[1] > 200 && isPlain(seenText.noRight) && seenText.right[1] > 200 &&
+			words.size[1] === 2 && words.narrow[1] === 3 && words.wrapped[0]! <= 3.5 && words.wrapped[1]! >= 2 && words.live[0] === words.live[1] && seenText.draws === 2,
+		{ ...seenText, ...words, plain },
+	);
+
 	// Lines, points and sprites, seen from above (screen right = +X, screen up = −Z, 512 px over 16.16 units).
 	await render('lines, points and sprites', (s, add, mat, _box, upload) => {
 		add('Sun', { kind: 'directional-light', color: [1, 1, 1], intensity: 1, castShadow: true }, [0, 10, 0]);
@@ -3122,6 +3324,27 @@ async function lightChecks(kind: Backend): Promise<void> {
 		const [gr, gg, gb] = rgbAt(5, 0);
 		expect('a render target keeps mid tones (sRGB texture, encoded once)', Math.abs(gr - 124) < 14 && Math.abs(gg - 124) < 14 && Math.abs(gb - 124) < 14, { gray: [gr, gg, gb] });
 	}
+
+	// A target's alpha: glass over a solid background stays solid, so the target's picture covers what it is blended over.
+	await render('render target alpha', () => {}, undefined, {
+		customRender: (s, cam, renderer) => {
+			using rt = createRenderTarget(s, renderer, { width: 64, height: 64, format: 'rgba8unorm', label: 'AlphaCheck' });
+			using inner = new SceneGraph();
+			const eye = new SceneNode({ name: 'Eye', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 20, reverseZ: true } });
+			const card = (scene: SceneGraph, name: string, m: MaterialData, position: [number, number, number], scale: [number, number, number]): void => {
+				scene.add(new SceneNode({ name, position, scale, attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, name, createBoxGeometry(1)), material: registerMaterial(scene, name, m), castShadow: false, receiveShadow: false } }));
+			};
+			inner.add(eye);
+			card(inner, 'Glass', unlitMaterial({ baseColor: [0.2, 0.2, 0.2, 0.5], alphaMode: 'blend', toneMapped: false }), [0, 0, 0], [50, 50, 0.1]);
+			renderToTarget(renderer, inner, eye, rt, 1);
+			card(s, 'Bright', unlitMaterial({ baseColor: [1, 1, 1, 1], toneMapped: false }), [0, -1, 0], [14, 0.1, 8]);
+			card(s, 'Solid', unlitMaterial({ baseColorTexture: rt.texture, toneMapped: false }), [-3, 0, 0], [4, 0.1, 4]);
+			card(s, 'Blended', unlitMaterial({ baseColorTexture: rt.texture, alphaMode: 'blend', toneMapped: false }), [3, 0, 0], [4, 0.1, 4]);
+			renderer.render(s, cam, 1);
+		},
+	});
+	const kept = { solid: rgbAt(-3, 0), blended: rgbAt(3, 0), bright: rgbAt(0, 0) };
+	expect('see-through surfaces leave a render target as solid as it was', kept.bright[0] > 240 && kept.solid[0] < 150 && kept.solid.every((v, k) => Math.abs(v - kept.blended[k]!) < 3), kept);
 
 	// PostProcessor: HDR bloom creates a red glow halo around a bright [6, 0, 0] center square, and vignette darkens corners.
 	await render('postprocessing bloom + vignette + fxaa + colorGrade + toneMap', (s, _add, mat, box) => {

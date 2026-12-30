@@ -62,7 +62,7 @@ const BEHIND = `float behind(vec4 a) {
 export function meshesOf(root: SceneNode, out: SceneNode[] = []): SceneNode[] {
 	if (!root.visible) return out;
 	const a = root.attachment;
-	if (a?.kind === 'mesh' && (a.geometry.value.topology ?? 'triangles') === 'triangles') out.push(root);
+	if (a?.kind === 'mesh' && (a.geometry.value.topology ?? 'triangles') === 'triangles' && !a.placed) out.push(root);
 	for (const c of root.children) meshesOf(c, out);
 	return out;
 }

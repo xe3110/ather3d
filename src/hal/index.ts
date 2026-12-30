@@ -62,6 +62,24 @@ export interface ShaderDescriptor {
 	readonly glslFragment: string;
 }
 
+/** What a blended color or alpha is multiplied by before the two are combined (WebGPU's `GPUBlendFactor` names). */
+export type BlendFactor = 'zero' | 'one' | 'src' | 'one-minus-src' | 'src-alpha' | 'one-minus-src-alpha' | 'dst' | 'one-minus-dst' | 'dst-alpha' | 'one-minus-dst-alpha';
+export interface BlendComponent {
+	readonly srcFactor: BlendFactor;
+	readonly dstFactor: BlendFactor;
+	/** How the two products combine. `'min'` and `'max'` need both factors `'one'`. */
+	readonly operation: 'add' | 'subtract' | 'reverse-subtract' | 'min' | 'max';
+}
+/** How a pipeline's output (`src`) combines with what is already drawn (`dst`). A WebGPU `GPUBlendState`. */
+export interface BlendState {
+	readonly color: BlendComponent;
+	readonly alpha: BlendComponent;
+}
+const OVER: BlendState = {
+	color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+	alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+};
+
 export interface PipelineTextureSlot {
 	/** Canonical material texture slot index (`0..23`; WGSL `@binding(1 + slot * 2)` & `@binding(2 + slot * 2)`). */
 	readonly slot: number;
@@ -103,6 +121,8 @@ export interface PipelineDescriptor {
 	 */
 	readonly shadowMaterial?: boolean;
 	readonly alphaBlend?: boolean;
+	/** With `alphaBlend`: how to blend (default: over what is behind, by alpha). */
+	readonly blend?: BlendState;
 	readonly reverseZ?: boolean;
 	readonly hasBaseColorTexture?: boolean;
 	readonly hasMetallicRoughnessTexture?: boolean;
@@ -1331,14 +1351,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 							targets: [
 								{
 									format: desc.colorTarget ?? this._format,
-									...(desc.alphaBlend
-										? {
-												blend: {
-													color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-													alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-												},
-											}
-										: {}),
+									...(desc.alphaBlend ? { blend: desc.blend ?? OVER } : {}),
 								},
 							],
 						},
@@ -1656,7 +1669,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		}
 		for (let i = 0, m = desc.lookupTextures ?? 0; m >> i; i++) {
 			const t = m & (1 << i) ? this.lookupTextures[i] ?? null : undefined;
-			if (t !== undefined) g2.push({ binding: 4 + 2 * i, resource: (t && this._gpuTextureViews.get(t.id)) ?? this._defaultWhiteView }, { binding: 5 + 2 * i, resource: this._getSamplerForTexture(t) });
+			// Whole numbers are read as they are, without a sampler.
+			if (t !== undefined) g2.push({ binding: 4 + 2 * i, resource: (t && this._gpuTextureViews.get(t.id)) ?? this._defaultWhiteView }, ...(t?.descriptor.format === 'rgba32uint' ? [] : [{ binding: 5 + 2 * i, resource: this._getSamplerForTexture(t) }]));
 		}
 		this._bindGroup(gpuPipe, 2, this._objSlot, g2);
 
@@ -2243,7 +2257,11 @@ export class WebGL2Backend extends HeadlessMockBackend {
 
 		if (pipeline.descriptor.alphaBlend) {
 			gl.enable(gl.BLEND);
-			gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+			const { color, alpha } = pipeline.descriptor.blend ?? OVER;
+			// WebGPU's names are WebGL's in lower case, but for `src` and `dst` (`SRC_COLOR`), and `FUNC_` before all but min and max.
+			const name = (s: string): number => (gl as unknown as Record<string, number>)[s.replace(/(src|dst)$/, '$1-color').replace(/^(add|sub|rev)/, 'func-$1').replaceAll('-', '_').toUpperCase()]!;
+			gl.blendEquationSeparate(name(color.operation), name(alpha.operation));
+			gl.blendFuncSeparate(name(color.srcFactor), name(color.dstFactor), name(alpha.srcFactor), name(alpha.dstFactor));
 		} else {
 			gl.disable(gl.BLEND);
 		}

@@ -1,13 +1,79 @@
 # ather3d compared with its peers
 
-This file collects how ather3d compares with other engines, mostly Three.js r188: benchmarks, Three.js names for ather3d's APIs, and the places where the two behave differently. The [README](README.md) and [FEATURES.md](FEATURES.md) describe ather3d on its own.
+This file collects how ather3d compares with other engines: first Three.js, Babylon.js and PlayCanvas side by side, then Three.js r188 in detail: benchmarks, Three.js names for ather3d's APIs, and the places where the two behave differently. The [README](README.md) and [FEATURES.md](FEATURES.md) describe ather3d on its own.
 
-## Size and speed
+## Three.js, Babylon.js and PlayCanvas
+
+Measured on 29 December 2026 with Three.js 0.188.0, Babylon.js 9.40.0 and PlayCanvas 2.25.0, in Chrome on a Mac.
+
+### Download
+
+All JavaScript that the browser loads to draw the page, minified and gzipped (level 9), shaders that come later included:
+
+| | ather3d | Three.js | Babylon.js | PlayCanvas |
+| --- | ---: | ---: | ---: | ---: |
+| Shadowed PBR cube with an orbit camera, WebGL 2 | **35 KB** | 139 KB | 405 KB | 278 KB |
+| The same, WebGPU | **36 KB** | 261 KB | 473 KB | 286 KB |
+| A glTF viewer, WebGL 2 | **60 KB** | 160 KB | 500 KB | 304 KB |
+| The same, WebGPU | **61 KB** | 280 KB | 569 KB | 311 KB |
+
+### Drawing
+
+Main-thread milliseconds a frame for 5,000 separate boxes that all turn, with 50 materials and no batching or instancing. Each number is the mean of two runs' medians over 250 frames; less is better:
+
+| | ather3d | Three.js | Babylon.js | PlayCanvas |
+| --- | ---: | ---: | ---: | ---: |
+| WebGL 2 | **3.9** | 4.5 | 10.0 | 4.0 |
+| WebGL 2, with shadows | **4.6** | 6.3 | 20.0 | 5.4 |
+| WebGPU | **3.4** | 9.8 | 19.0 | 3.6 |
+| WebGPU, with shadows | 4.9 | 17.3 | 39.2 | **3.8** |
+
+- All ran with their default settings, each engine's own loop timed the same way, and all drew nearly the same number of meshes (Babylon.js culled up to 4% of them, Three.js about 1,000 of the 5,000 shadow casters). ather3d and PlayCanvas are within the noise of each other without shadows.
+- Babylon.js has faster modes that an app can turn on, such as frozen materials, `compatibilityMode = false` and snapshot rendering on WebGPU. They were not used, and neither were render bundles in Three.js or `batchMeshes()` in ather3d.
+- Babylon.js was imported file by file, as its guide says. Its newer `pure` modules left out parts that this page needs; they would save about 15% at best.
+- This is time on the main thread, not on the GPU, on one machine, with small scenes. It says nothing about phones.
+
+### Features
+
+Yes: in the engine's own packages. Add-on: the engine ships it, apart from its core. No: not found in them.
+
+| | ather3d | Three.js | Babylon.js | PlayCanvas |
+| --- | --- | --- | --- | --- |
+| WebGPU and WebGL 2 | Yes | Yes, two renderers | Yes | Yes |
+| Clustered lights | Yes | Add-on, WebGPU | Yes | Yes |
+| Draco and Basis decoding with no files to serve | Yes | No | From a CDN by default | No |
+| Joined and stacked scripts in letters made of geometry | Yes, about 100 scripts | No | No | No |
+| Raycasts through a BVH | Yes | No (`three-mesh-bvh`) | No (octrees) | No (picks by drawing) |
+| Particles | Yes, CPU and GPU | No (examples only) | Yes, with an editor | Yes, CPU and GPU |
+| Batching of separate meshes | Yes | `BatchedMesh` | Instances, merging | Yes |
+| Levels of detail for meshes | Yes, made by itself | Yes | Yes, made by itself | No |
+| Screen-space reflections, motion blur | Yes | Add-on | Yes | No |
+| File formats beyond glTF | OBJ, STL, FBX, USD, Collada, 3DM, STEP, IFC and about 20 more | Dozens, as add-ons | OBJ, STL, FBX, USD, splats | OBJ, splats |
+| Gaussian splats | Yes | Add-on, `WebGPURenderer` only | Yes | Yes |
+| Physics | **No** (particles collide) | Add-on for Rapier, Jolt, Ammo | Yes, Havok | Yes, Ammo |
+| Positional audio | **No** | Yes | Yes | Yes |
+| Inverse kinematics | **No** | Add-on | Yes | No |
+| Global illumination or light baking | **No** (light probes) | Add-on | Yes | Lightmapper, probe volumes |
+| Order-independent transparency | **No** | Add-on, WebGPU | Yes | No |
+| Occlusion culling | **No** | WebGPU queries | Yes | No |
+| Solids cut or joined (CSG) | **No** | No | Yes | No |
+| Navigation meshes | **No** | No | Yes, Recast | No |
+| Compute shaders of your own | **No** | Yes, WebGPU | Yes, WebGPU | Yes, WebGPU |
+| Visual editor | **No** | Yes | Yes | Yes, its main strength |
+
+### Which to pick
+
+- **ather3d** where the download matters and glTF models, lights, animation, effects and text are enough: product pages, embeds, data views.
+- **Three.js** for the biggest community, the most examples and file formats, and React Three Fiber.
+- **Babylon.js** for a whole game or simulation engine in one package: physics, audio, navigation, node editors and an inspector.
+- **PlayCanvas** for teams who build games in an online editor, and for its tools around Gaussian splats, such as SuperSplat.
+
+ather3d is also much younger than the other three: version 0.12, and not yet tested on real phones or on Windows.
+
+## Size and speed against Three.js
 
 | | Three.js r188 | ather3d |
 | --- | ---: | ---: |
-| Shadowed PBR cube bundle, minified *(vs. `WebGLRenderer`)* | 522.5 KB | **86.6 KB** |
-| Same bundle, gzip level 9 | 125.6 KB | **29.1 KB** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. `three-mesh-bvh`; both SAH BVHs)* | ~1.1 µs | **~0.9 µs** |
 | BVH build for a 100k-triangle mesh *(vs. `three-mesh-bvh`)* | ~57 ms | **~43 ms** |
 | Raycast on a 100k-triangle mesh, per ray *(vs. the core `Raycaster`, which has no BVH)* | ~4.5 ms | **~0.9 µs** |
@@ -22,7 +88,7 @@ Drawing 5,000 separate boxes that all turn, main-thread milliseconds per frame (
 | A material for each box | **4.3** | 5.9 | 10.8 | **7.6** |
 
 How to read these numbers:
-- **Bundle size:** ather3d is smaller largely because it does less (see [Not supported yet](FEATURES.md#not-supported-yet)). The comparison is the same scene, not the same feature set.
+- **Bundle size:** (the tables at the top) ather3d is smaller largely because it does less (see [Not supported yet](FEATURES.md#not-supported-yet)). The comparison is the same scene, not the same feature set.
 - **Raycasting:** against `three-mesh-bvh`, which is what most production Three.js apps use, ather3d is about 1.2–2.1× faster per ray and about 1.3× faster to build. Both report the same nearest hit on all 1,001 test rays. The core `Raycaster` row is included because it is Three.js's default, but it scans every triangle.
 - **Picking lines and points:** ather3d picks them through the same BVH as triangles, in O(log n) per ray. Three.js tests every segment or point of each object whose bounding sphere the ray meets, so each ray that reaches a 100,000-point cloud there tests all 100,000 points.
 - **Scene updates:** ather3d only visits the path from each moved node to the root (12 nodes here). `updateMatrixWorld()` visits all 10,001 by design.
@@ -139,7 +205,7 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
 
 ## Basic shapes and controls
 
-- **Names:** `ather3d/shapes` has Three.js's `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule` and `Lathe` geometries, with the same sizes and axes; `createDiscGeometry()` is `CircleGeometry` and `RingGeometry`. It has no `Extrude`, `Shape`, `Tube`, `TorusKnot`, `Text` or polyhedron geometries.
+- **Names:** `ather3d/shapes` has Three.js's `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule` and `Lathe` geometries, with the same sizes and axes; `createDiscGeometry()` is `CircleGeometry` and `RingGeometry`. `createExtrudeGeometry()`, `createTubeGeometry()` and `createTextGeometry()` (in `ather3d/text`) are `ExtrudeGeometry`, `TubeGeometry` and `TextGeometry`. It has no polyhedron geometries.
 - **Images:** V runs down, as in glTF, so a texture shows upright without `flipY`. Three.js's V runs up.
 - **Turned profiles:** `createLatheGeometry()` keeps sharp corners sharp, and faces outward whichever way the profile is listed. Three.js's smooths every corner, and turns inside out when it is listed downward.
 - **Controls:** `OrbitController` with `panZoom()` covers `OrbitControls` and `MapControls`; `FlyController` covers `FlyControls`, `FirstPersonControls` and `PointerLockControls`; `dragNodes()` is `DragControls`; `TransformGizmo` is `TransformControls`. There is no `TrackballControls` or `ArcballControls`, no arrow-key panning, and orthographic cameras don't zoom.
@@ -164,6 +230,54 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
 - **Names:** `ather3d/obj` is `OBJLoader` with `MTLLoader`, and `ather3d/stl` is `STLLoader`.
 - **Polygons:** `parseOBJ()` cuts hollow polygons properly. `OBJLoader` fans every polygon out from its first corner, which covers the hollows.
 - **Materials:** MTL materials become PBR ones here, and `MeshPhongMaterial` in Three.js.
+
+## Other file formats
+
+What each adds to an app, gzipped. Three.js's figures are its loader alone, without what it uses of Three.js itself; `ather3d`'s come on top of 2.8 KB for `loadModel()`, which all share.
+
+| Format | ather3d | Three.js |
+| --- | ---: | ---: |
+| FBX | 8.3 KB, and 1.2 to 5.0 KB on demand | 16.9 KB |
+| USD and USDZ | 9.5 KB, and 1.7 to 14.0 KB on demand | 23.6 KB |
+| Collada | 7.8 KB | 15.0 KB |
+| VRML 2 | 7.3 KB | 46.9 KB |
+| SVG | 9.2 KB, and 0.7 to 4.6 KB on demand for gradients, text, patterns, filters and masks (in Node up to 17.9 KB more, as no browser paints them) | 9.0 KB, with gradients in fills but not in lines, and none of the others |
+| Rhino (3DM) | 5.5 KB, and 2.6 to 13.6 KB on demand for SubDs and solids without render meshes | 20.8 KB, and `rhino3dm`'s WebAssembly |
+| VTK | 5.2 KB | 5.8 KB |
+| LDraw | 4.3 KB | 6.8 KB |
+| LightWave | 5.0 KB, and 0.6 to 14.5 KB on demand for pictures without UVs, subdivision, and version 2018 with its nodes, patterns and mixed materials | 7.7 KB, with pictures by UVs only |
+| 3MF | 4.2 KB | 9.6 KB |
+| AMF | 3.5 KB | 4.9 KB |
+| VOX | 3.0 KB | 4.0 KB |
+| PLY | 2.7 KB | 3.2 KB |
+| 3DS | 3.1 KB, and 3.2 KB on demand for motion | 2.7 KB, without motion |
+| NRRD | 2.7 KB, as a surface, and 1.0 KB on demand for bzip2 | 6.4 KB, as numbers and slices |
+| STEP | 16.3 KB, and 3.7 to 5.0 KB on demand for dimensions and notes | None |
+| IGES | 14.2 KB, and 1.8 to 11.3 KB on demand for drawing sheets, notes and solids made of blocks | None |
+| IFC | 13.8 KB, and 1.2 to 7.5 KB on demand | None of its own |
+| PDB | 2.8 KB, balls and sticks included | 1.8 KB, atoms and bonds only |
+| MD2 | 2.5 KB | 2.0 KB |
+| G-code | 1.0 KB | 1.2 KB |
+| BVH | 1.1 KB | 1.4 KB |
+| PCD | 1.1 KB | 2.2 KB |
+
+- **Checked against it:** 36 of Three.js's own sample files come out with the same triangles, sizes and poses, but for three. `Head_69.fbx` has 4 more triangles of 71,981 here; `skin_and_morph.dae` bends by all its bones, not four; and the rods of `pyramid.3mf` have fewer sides.
+- **More than four bones a vertex:** `FBXLoader` and `ColladaLoader` keep the four strongest; here a vertex follows up to eight.
+- **Curves between keys** of FBX clips are followed here. `FBXLoader` goes straight from key to key.
+- **Units:** here models are scaled to meters and stood Y up. `FBXLoader` leaves FBX files in centimeters, and `3MFLoader` and `AMFLoader` leave theirs in millimeters, lying down.
+- **USD:** here hidden meshes stay hidden and `PointInstancer` is drawn; `USDLoader` does neither.
+- **The newer ones, checked the same way:** 16 VRML, 10 LDraw, 2 MD2, 3 G-code and 6 PDB samples show the same shapes, and `house.wrl` moves here. 43 SVG samples were compared with Chrome's own drawing, and only filters, one shape that crosses itself and lines of a fixed width on the screen differ. Gradients, text (also along a path), patterns, filters and masks were checked the same way on drawings made for that. Rhino files were checked with McNeel's `rhino3dm`, for versions 4 to 8. LightWave 2018's demo file by Three.js comes out with the same triangles. LightWave pictures without UVs were checked on seven sample files, of which none has pictures on a box; those, 3DS meshes that turn into others, LightWave's in-between nodes, patterns and mixed materials, and its pictures thrown from the camera have only been tried on files made for the tests. What Node paints of SVG files was compared with Chrome's painting of the same 59 elements, and differs only slightly, mostly at edges. VTK, OFF, X3D, MDD and FBX 6 have only been tried on small files made for the tests.
+- **CAD files, checked against other programs:** 24 STEP and 4 IGES samples have the same surface as in OpenCascade within 0.2%, and the same volume within 1%. In 10 IFC buildings, 1,530 of 1,540 parts agree with `web-ifc`; the other ten are paper holders, whose tiny arcs are finer here. An eleventh file is mostly structural analysis, which is left out here on purpose, so most of it differs. The dimensions and notes of 22 STEP samples by NIST and one more, and of IGES's own standard drawings, are drawn where they belong, checked by eye; IGES solids made of blocks were checked by their volume, on 20 made for that. Views in perspective on IGES sheets have only been tried on files made for the tests. Rhino solids match their exact size within 2%, and SubDs of Rhino 8 its own code's points. NRRD volumes hold the same numbers as in `NRRDLoader`. 3DS motion was checked against the poses that four sample files store.
+- **What Three.js has and this doesn't:** Tilt Brush drawings and splats in glTF files.
+- **Writing:** `exportUSDZ()`, `exportOBJ()`, `exportSTL()` and `exportPLY()` are `USDZExporter`, `OBJExporter`, `STLExporter` and `PLYExporter`. `exportOBJ()` also writes the materials and pictures, and `exportUSDZ()` skeletons, blend shapes and an animation. Six animated models passed Apple's `usdchecker` and look right in its `usdrecord`.
+
+## Gaussian splats
+
+- **Names:** `createSplats()` is `GaussianSplat`; `spz`, `splat`, `ksplat` and `splatPLY` are `SPZLoader`, `SPLATLoader`, `KSPLATLoader` and `GaussianSplatPLYLoader`.
+- **WebGL 2** draws the same as WebGPU here. `GaussianSplat` needs `WebGPURenderer` (or its WebGL 2 fallback); `WebGLRenderer` can't draw it.
+- **SuperSplat's packed PLY files** load here, and not with `GaussianSplatPLYLoader`.
+- **Thin splats:** Three.js takes every file but SPZ for one trained with antialiasing, and fades thin splats; here that is `antialiased: true`. With the same setting both draw the same picture, to within 2 of 255 on average.
+- **Sorting** is by worker here and by GPU there, so captures of many millions of splats should suit Three.js better. That hasn't been measured.
 
 ## Lines, points and sprites
 

@@ -2,7 +2,7 @@
 
 # ather3d
 
-A strictly typed 3D engine for the web, written in TypeScript and built for WebGPU first, with WebGL 2. It has **zero runtime dependencies**, and **you ship only what you use**: a shadowed PBR cube bundles to 29.1 KB gzipped, and every other feature is tree-shaken out until your app uses it.
+A strictly typed 3D engine for the web, written in TypeScript and built for WebGPU first, with WebGL 2. It has **zero runtime dependencies**, and **you ship only what you use**: a page with a shadowed PBR cube downloads 35 KB gzipped with WebGL 2, or 36 KB with WebGPU, and every other feature is tree-shaken out until your app uses it.
 
 **[Live demo](https://xe3110.github.io/ather3d/)** · [All features in detail](FEATURES.md) · [Compared with Three.js](PEER_COMPARISON.md)
 
@@ -19,10 +19,14 @@ npm install ather3d
 - **[Lights and shadows](FEATURES.md#lights-and-shadows):** directional, point, spot, rect area, ambient and hemisphere lights, light and reflection probes, and image-based lighting with `.hdr` and OpenEXR decoders. Shadows are PCF, soft PCF or VSM, with cascades for large scenes, plus soft area shadows from rect lights. Spot, directional and point lights project cookies, and opt-in clustered and deferred lighting keep scenes with hundreds of lights fast.
 - **[Animation](FEATURES.md#animation):** skinning, morph targets, keyframe clips with blending, clip tools, and motion that differs from body to body.
 - **[glTF 2.0](FEATURES.md#loading-gltf):** `.glb` and `.gltf`, with lights, material extensions and compressed meshes. [OBJ and STL](FEATURES.md#loading-obj-and-stl) have small loaders of their own.
+- **[Other formats](FEATURES.md#loading-other-formats):** FBX, USD and USDZ, Collada, STEP, IGES, IFC, Rhino, LightWave, 3MF, PLY, 3DS, VRML and X3D, LDraw, VTK, SVG, MaterialX, point clouds, motion capture and more, each only in apps that name it. Scenes save as [GLB](FEATURES.md#saving-as-glb), [USDZ with animation, OBJ, STL and PLY](FEATURES.md#saving-in-other-formats).
+- **[Gaussian splats](FEATURES.md#gaussian-splats):** SPZ, PLY, SPLAT and KSPLAT captures, on WebGPU and WebGL 2.
 - **[Large scenes](FEATURES.md#large-scenes):** batching draws thousands of separate objects in a few draw calls, and levels of detail, which it can make by itself, follow their size on screen.
 - **[Basic shapes](FEATURES.md#basic-shapes) and [controls](FEATURES.md#controls):** planes, cylinders, tori, turned profiles and more; orbit, pan and pinch, fly, walk, drag objects, and move, turn and scale them with handles.
 - **[Lines, points and sprites](FEATURES.md#lines-points-and-sprites):** wide and dashed lines, and instanced point clouds, with shadows and picking.
 - **[Rendering](FEATURES.md#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr):** fog, clipping planes with capped cuts, eight tone-mapping curves, render targets, post-processing (ambient occlusion, screen-space reflections, depth of field, motion blur, bloom, outlines, temporal antialiasing, SMAA, FXAA, color grading) and WebXR.
+- **[Particles](FEATURES.md#particles) (with collisions, or by the hundred thousand on the GPU), [text, solid letters and labels](FEATURES.md#text-and-labels), [blend modes](FEATURES.md#blend-modes):** each a small module of its own.
+- **[Saving as GLB](FEATURES.md#saving-as-glb):** scenes, materials, textures, skins and clips, in browsers and in Node.
 - **[Raycasting](FEATURES.md#raycasting):** a built-in BVH, at about 0.9 µs per ray on a 100k-triangle mesh.
 - **[Instancing](FEATURES.md#instancing):** one draw call for many copies of a mesh.
 - **Resources and scene updates:** reference-counted GPU resources that work with `using`, so nothing leaks, and scene updates that cost only what changed.

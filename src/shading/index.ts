@@ -353,6 +353,8 @@ export interface MaterialGraph {
 	 * in world units when positive. Needs the vertex code `usePrimitives()` (`ather3d/primitives`) registers.
 	 */
 	readonly primitive?: 'points' | 'sprite' | 'lines';
+	/** @internal Vertex code of its own (GPU particles), instead of `primitive`'s or a mesh's. */
+	readonly vertexCode?: PrimitiveVertexCode;
 	/** Apply distance fog (`frame.fogColor` / `frame.fogParams`) when `useFog()` is enabled. */
 	readonly fog?: boolean;
 	/** Tone-mapping operator (default `'aces'`; modes other than `'aces'` need `useToneMapping()`). */
@@ -2409,8 +2411,8 @@ export function registerPrimitiveVertex(code: Partial<Record<'points' | 'sprite'
 	Object.assign(primitiveVertex, code);
 }
 const primitiveCode = (graph: MaterialGraph, wgsl: boolean, tex: ResolvedTextures, shadow = false): PrimitiveShaderCode | undefined => {
-	if (!graph.primitive) return undefined;
-	const code = primitiveVertex[graph.primitive];
+	const code = graph.vertexCode ?? primitiveVertex[graph.primitive!];
+	if (!code && !graph.primitive) return undefined;
 	if (!code) throw new Error(`ather3d: ${graph.primitive} need ${graph.primitive === 'lines' ? 'useWideLines' : 'usePrimitives'}()`);
 	return code(wgsl, shadow, tex.vertexColors);
 };

@@ -7,6 +7,8 @@ import { registerPrimitives, registerWideLines } from '../renderer/index.ts';
 import { pointCorners, primitiveVertex, spriteBounds } from './support.ts';
 import { segmentGeometry, wideLineVertex } from './wide-lines.ts';
 
+export { axesGeometry, boxEdgesGeometry, edgesGeometry, gridGeometry } from './helpers.ts';
+
 /** Lets the renderer draw points and sprites (`GeometryData.topology` `'points'` and `'sprite'`). Idempotent. */
 export function usePrimitives(): void {
 	registerPrimitives(primitiveVertex, spriteBounds, pointCorners);

@@ -38,6 +38,7 @@ import {
 } from './materials.ts';
 
 export type { KTX2Info } from './ktx2.ts';
+export { exportGLB, type ExportGLBOptions } from './export.ts';
 export { createKTX2Video, type KTX2Video, type KTX2VideoOptions } from './ktx2-video.ts';
 export { createBasisTranscoder, createDracoDecoder, type BasisTranscoder, type DecoderOptions, type DracoDecoder } from './decoders.ts';
 
@@ -111,6 +112,8 @@ export interface LoadedGLTFScene extends Disposable {
 	 * shadow setting); attach a copy with `castShadow: true` to change that.
 	 */
 	readonly lights: readonly SceneNode[];
+	/** Nodes carrying the file's cameras: pass one to `renderer.render()`. They are as wide as the canvas makes them, and one without a far end sees 10,000 times as far as its near one. */
+	readonly cameras: readonly SceneNode[];
 	/** What the loader approximated or skipped, in order (see `LoadGLTFOptions.onWarning`). */
 	readonly warnings: readonly string[];
 	dispose(): void;
@@ -280,6 +283,7 @@ interface GLTFMesh {
 interface GLTFNode {
 	readonly name?: string;
 	readonly mesh?: number;
+	readonly camera?: number;
 	readonly skin?: number;
 	readonly weights?: readonly number[];
 	readonly children?: readonly number[];
@@ -301,6 +305,11 @@ interface GLTFLight {
 	readonly intensity?: number;
 	readonly range?: number;
 	readonly spot?: { readonly innerConeAngle?: number; readonly outerConeAngle?: number };
+}
+
+interface GLTFCamera {
+	readonly perspective?: { readonly yfov: number; readonly znear: number; readonly zfar?: number };
+	readonly orthographic?: { readonly ymag: number; readonly znear: number; readonly zfar: number };
 }
 
 interface GLTFSkin {
@@ -341,6 +350,7 @@ interface GLTFDocument {
 	readonly samplers?: readonly GLTFSampler[];
 	readonly accessors?: readonly GLTFAccessor[];
 	readonly bufferViews?: readonly GLTFBufferView[];
+	readonly cameras?: readonly GLTFCamera[];
 	readonly skins?: readonly GLTFSkin[];
 	readonly animations?: readonly GLTFAnimation[];
 	readonly extensionsUsed?: readonly string[];
@@ -1229,7 +1239,7 @@ export async function loadGLTF(
 		}
 
 		// Wire node children, meshes, skins, initial morph weights and lights
-		const lights: SceneNode[] = [];
+		const lights: SceneNode[] = [], cameras: SceneNode[] = [];
 		for (let ni = 0; ni < gltfNodes.length; ni++) {
 			const nDef = gltfNodes[ni]!;
 			const node = nodeByIndex.get(ni)!;
@@ -1288,6 +1298,14 @@ export async function loadGLTF(
 						}));
 					}
 				}
+			}
+			const view = doc.cameras?.[nDef.camera!], lens = view?.perspective ?? view?.orthographic;
+			if (lens) {
+				// A node holds one attachment, so a camera on a mesh node gets a child at the same place.
+				const holder = node.attachment ? new SceneNode({ name: `${node.name}:camera` }) : node;
+				if (holder !== node) node.add(holder);
+				holder.attach({ kind: 'camera', fovRad: view!.perspective?.yfov ?? 1, near: lens.znear, far: lens.zfar ?? lens.znear * 1e4, reverseZ: true, ...(view!.orthographic ? { ortho: { halfHeight: Math.abs(view!.orthographic.ymag) } } : {}) });
+				cameras.push(holder);
 			}
 			const lightRef = nDef.extensions?.KHR_lights_punctual;
 			if (lightRef !== undefined && options.lights !== false) {
@@ -1364,6 +1382,7 @@ export async function loadGLTF(
 			animations,
 			warnings,
 			lights,
+			cameras,
 			dispose,
 			[DISPOSE_SYMBOL](): void {
 				dispose();

@@ -5,6 +5,10 @@
 //   large-scenes/index.html     batching and levels of detail (examples/large-demo.ts)
 //   primitives/index.html       lines, points and sprites (examples/primitives-demo.ts)
 //   rendering/index.html        fog, clipping, tone mapping, render targets, post-processing, WebXR (examples/rendering-demo.ts)
+//   file-formats/index.html     files of other programs, the visitor's own too, opened and saved (examples/formats-demo.ts)
+//   particles/index.html        fire, snow on the GPU, piles and bounces (examples/particles-demo.ts)
+//   letters/index.html          solid letters, extrusions and tubes (examples/letters-demo.ts)
+//   splats/index.html           Gaussian splats (examples/splats-demo.ts)
 //   device-test/index.html      the GPU check in any browser (examples/device-test.html), with its own device-test.js
 //   animation/<id>/index.html   one page per animation route (the ids in examples/routes.ts)
 //   404.html                    any other path: finds the site's base itself, so /animation/<unknown>/ says so
@@ -49,7 +53,8 @@ const page = (prefix) =>
 		.replace('<html lang="en">', '<html lang="en" data-routes="path">');
 
 writeFileSync(path.join(out, 'index.html'), page('./'));
-for (const id of ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering']) {
+const TOP = ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering', 'file-formats', 'particles', 'letters', 'splats'];
+for (const id of TOP) {
 	const title = table.match(new RegExp(`id: '${id}',\\s*title: '([^']+)'`))?.[1];
 	if (!title) throw new Error(`build-site: found no route ${id} in examples/routes.ts; did it change shape?`);
 	mkdirSync(path.join(out, id), { recursive: true });
@@ -68,9 +73,9 @@ writeFileSync(
 	}, deviceTest),
 );
 // GitHub Pages answers any other path with 404.html, at that path, so its relative links would break: it finds
-// the base (everything before /animation/, /nature/, /primitives/, /shapes/, /large-scenes/ or /rendering/, or the site's first folder) and loads the script and logo from there.
+// the base (everything before /animation/ or one of TOP, or the site's first folder) and loads the script and logo from there.
 const notFound = page('./')
-	.replace("import { startDemo } from './browser-demo.js';", "const parts = location.pathname.split('/'); const at = Math.max(parts.lastIndexOf('animation'), parts.lastIndexOf('nature'), parts.lastIndexOf('primitives'), parts.lastIndexOf('shapes'), parts.lastIndexOf('large-scenes'), parts.lastIndexOf('rendering')); const base = (at > 0 ? parts.slice(0, at) : parts.slice(0, 2)).join('/') + '/';\n    for (const el of document.querySelectorAll('[data-logo]')) el.setAttribute(el.tagName === 'LINK' ? 'href' : 'src', base + 'logo.svg');\n    const { startDemo } = await import(base + 'browser-demo.js');")
+	.replace("import { startDemo } from './browser-demo.js';", "const parts = location.pathname.split('/'); const at = Math.max(...[" + ['animation', ...TOP].map((d) => `'${d}'`).join() + "].map((d) => parts.lastIndexOf(d))); const base = (at > 0 ? parts.slice(0, at) : parts.slice(0, 2)).join('/') + '/';\n    for (const el of document.querySelectorAll('[data-logo]')) el.setAttribute(el.tagName === 'LINK' ? 'href' : 'src', base + 'logo.svg');\n    const { startDemo } = await import(base + 'browser-demo.js');")
 	.replace('href="./logo.svg"', 'href="./logo.svg" data-logo')
 	.replace('src="./logo.svg"', 'src="./logo.svg" data-logo');
 expect(notFound, 'await import(base');
@@ -81,4 +86,4 @@ writeFileSync(path.join(out, '.nojekyll'), '');
 
 const size = (f) => `${(readFileSync(path.join(out, f)).length / 1024).toFixed(1)} KB`;
 const chunks = readdirSync(out).filter((f) => /^(?!browser-demo).*\.js$/.test(f));
-console.log(`built dist/site: index.html (${size('index.html')}), nature/, primitives/, shapes/, large-scenes/, rendering/, device-test/ (${size('device-test/device-test.js')}), ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}) and ${chunks.length} chunks (${(chunks.reduce((n, f) => n + readFileSync(path.join(out, f)).length, 0) / 1024).toFixed(1)} KB), logo.svg (${size('logo.svg')})`);
+console.log(`built dist/site: index.html (${size('index.html')}), ${TOP.map((d) => `${d}/`).join(', ')}, device-test/ (${size('device-test/device-test.js')}), ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}) and ${chunks.length} chunks (${(chunks.reduce((n, f) => n + readFileSync(path.join(out, f)).length, 0) / 1024).toFixed(1)} KB), logo.svg (${size('logo.svg')})`);

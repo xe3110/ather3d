@@ -21,7 +21,7 @@ import {
 	type MaterialTextureSlot,
 	type ShadingModel,
 } from '../shading/index.ts';
-import type { CompressedTextureFormat } from '../hal/index.ts';
+import type { BlendState, CompressedTextureFormat } from '../hal/index.ts';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -367,6 +367,12 @@ export interface MaterialData {
 	readonly textureTransforms?: Readonly<Partial<Record<MaterialTextureSlot, TextureTransform>>>;
 	readonly doubleSided?: boolean;
 	readonly alphaMode?: 'opaque' | 'mask' | 'blend';
+	/**
+	 * How a blended material combines with what is behind it: a mode of `ather3d/renderer` (`additiveBlend`,
+	 * `multiplyBlend`, `screenBlend`, `subtractiveBlend`, `premultipliedBlend`, `maxBlend`) or factors of your own.
+	 * It makes `alphaMode` default to `'blend'`. Default: over it, by alpha.
+	 */
+	readonly blend?: BlendState;
 	readonly alphaCutoff?: number;
 	/**
 	 * `false` draws the mesh over everything, hidden by nothing (Three.js `material.depthTest`): for gizmos, labels
@@ -545,6 +551,7 @@ export type BaseMaterialInput = Partial<
 		| 'textureTransforms'
 		| 'doubleSided'
 		| 'alphaMode'
+		| 'blend'
 	| 'depthTest'
 	| 'depthWrite'
 		| 'visible'
@@ -797,6 +804,8 @@ export interface MeshAttachment {
 	 * instanced, how many of its indices.) Default: all.
 	 */
 	readonly drawRange?: readonly [main: number, shadow: number];
+	/** @internal Where the instances are now, for rays and exports, when `instances` holds something else that only its own shader reads (`createGPUParticles()`). */
+	readonly placed?: () => Float32Array;
 	/** @internal Where the instances were a frame ago, in the same order, or `null` if none has moved: for motion vectors. */
 	readonly lastInstances?: () => Float32Array | null;
 	/** Optional skeleton for skinned mesh deformation (linear blend skinning). */

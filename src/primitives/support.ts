@@ -28,12 +28,13 @@ const POINTS_GLSL = `vec4 worldP = worldMat * vec4(a_pos, 1.0);
   v_normal = cross(u_cameraRight.xyz, u_cameraUp.xyz);
   v_uv = vec2(q.x, -q.y) * 0.5 + 0.5;`;
 // Sprites, as Three.js draws them: the quad's XY, scaled by the world matrix's X and Y scale and turned by
-// `u_rotation`, laid out along the camera's right and up vectors from the mesh's origin. One that keeps its size on
+// `u_rotation` and by its instance's own turn about Z, laid out along the camera's right and up vectors from the mesh's origin. One that keeps its size on
 // screen (a negative `u_pointSize`) is scaled by its depth, which only a perspective camera's clip w holds.
-const SPRITE_WGSL = `let ctr = worldMat * vec4f(0.0, 0.0, 0.0, 1.0);
-  var a = in.pos.xy * vec2f(length(worldMat[0].xyz), length(worldMat[1].xyz));
-  let cs = cos(mat.u_rotation);
-  let sn = sin(mat.u_rotation);
+const spriteWGSL = (worldMat: string, turn: string): string => `let ctr = ${worldMat} * vec4f(0.0, 0.0, 0.0, 1.0);
+  var a = in.pos.xy * vec2f(length(${worldMat}[0].xyz), length(${worldMat}[1].xyz));
+  let turn = ${turn};
+  let cs = cos(turn);
+  let sn = sin(turn);
   a = vec2f(cs * a.x - sn * a.y, sn * a.x + cs * a.y);
   if (mat.u_pointSize < 0.0) { a = a * (frame.viewProj * ctr).w; }
   let worldP = vec4f(ctr.xyz + frame.cameraRight.xyz * a.x + frame.cameraUp.xyz * a.y, 1.0);
@@ -41,10 +42,11 @@ const SPRITE_WGSL = `let ctr = worldMat * vec4f(0.0, 0.0, 0.0, 1.0);
   out.normal = cross(frame.cameraRight.xyz, frame.cameraUp.xyz);
   out.uv = in.uv;
   out.clipPos = frame.viewProj * worldP;`;
-const SPRITE_GLSL = `vec4 ctr = worldMat * vec4(0.0, 0.0, 0.0, 1.0);
-  vec2 a = a_pos.xy * vec2(length(worldMat[0].xyz), length(worldMat[1].xyz));
-  float cs = cos(u_rotation);
-  float sn = sin(u_rotation);
+const spriteGLSL = (worldMat: string, turn: string): string => `vec4 ctr = ${worldMat} * vec4(0.0, 0.0, 0.0, 1.0);
+  vec2 a = a_pos.xy * vec2(length(${worldMat}[0].xyz), length(${worldMat}[1].xyz));
+  float turn = ${turn};
+  float cs = cos(turn);
+  float sn = sin(turn);
   a = vec2(cs * a.x - sn * a.y, sn * a.x + cs * a.y);
   if (u_pointSize < 0.0) a *= (u_viewProj * ctr).w;
   vec4 worldP = vec4(ctr.xyz + u_cameraRight.xyz * a.x + u_cameraUp.xyz * a.y, 1.0);
@@ -52,7 +54,8 @@ const SPRITE_GLSL = `vec4 ctr = worldMat * vec4(0.0, 0.0, 0.0, 1.0);
   v_normal = cross(u_cameraRight.xyz, u_cameraUp.xyz);
   v_uv = a_uv;
   gl_Position = u_viewProj * worldP;`;
-
+/** @internal A sprite's vertex lines, from its matrix and its turn (in the shader's own language). */
+export const spriteBody = (wgsl: boolean, worldMat: string, turn: string): string => (wgsl ? spriteWGSL : spriteGLSL)(worldMat, turn);
 
 /** A cube about a sprite's origin that holds its quad (`bounds`, in its XY plane) turned any way, scaled as `world` scales X and Y. */
 export function spriteBounds(bounds: AABB, world: Mat4): AABB {
@@ -91,7 +94,7 @@ export const primitiveVertex: { readonly points: PrimitiveVertexCode; readonly s
 		shadow
 			? wgsl ? { decl: VI, body: POINTS_SHADOW_WGSL } : { decl: SHADOW_UNIFORMS_GLSL, body: POINTS_SHADOW_GLSL }
 			: wgsl ? { decl: VI, body: POINTS_WGSL } : { decl: GLSL_UNIFORMS, body: POINTS_GLSL },
-	sprite: (wgsl): PrimitiveShaderCode => (wgsl ? { decl: '', body: SPRITE_WGSL } : { decl: GLSL_UNIFORMS, body: SPRITE_GLSL }),
+	sprite: (wgsl): PrimitiveShaderCode => (wgsl ? { decl: '', body: spriteBody(true, 'worldMat', 'mat.u_rotation + atan2(instMat[0].y, instMat[0].x)') } : { decl: GLSL_UNIFORMS, body: spriteBody(false, 'worldMat', 'u_rotation + atan(instMat[0].y, instMat[0].x)') }),
 };
 
 const _corners = new WeakMap<GeometryData, GeometryData>();

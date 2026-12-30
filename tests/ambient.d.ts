@@ -15,7 +15,11 @@ declare module 'node:assert/strict' {
 }
 declare module 'node:zlib' {
 	export function deflateSync(data: Uint8Array): Uint8Array;
+	export function gzipSync(data: Uint8Array): Uint8Array;
 	export function zstdCompressSync(data: Uint8Array): Uint8Array;
+	export function inflateSync(data: Uint8Array): Uint8Array;
+	export function brotliCompressSync(data: Uint8Array, options?: { params: Record<number, number> }): Uint8Array;
+	export function brotliDecompressSync(data: Uint8Array): Uint8Array;
 }
 declare module 'node:fs' {
 	export function readFileSync(path: URL, encoding: 'utf8'): string;

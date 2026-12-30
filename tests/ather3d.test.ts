@@ -81,8 +81,14 @@ import {
 	worldNormal,
 } from '../src/shading/index.ts';
 import { createClusterBuilder } from '../src/shading/cluster-compute.ts';
+import { brotliCompressSync, brotliDecompressSync, deflateSync, gzipSync, inflateSync } from 'node:zlib';
 import { MeshBVH, Raycaster, type RaycastHit } from '../src/spatial/index.ts';
-import { createAnimatedAVIF, 	Renderer,
+import { appleRules, arabic, atStyle, createColumnGeometry, createLabels, createTextGeometry, hangul, indic, joinedScripts, kerningOf, khmer, myanmar, otherScripts, parseFont, placeMarks, type Font, readCFF, shaperOf, sinhala, syriac, thai, tibetan, traceTextGeometry, unpackFont, upright, visualOrder } from '../src/text/index.ts';
+import { unbrotli } from '../src/text/brotli.ts';
+import { loadWords } from '../src/text/brotli-words.ts';
+import { APPLE, APPLE_LINES, FOUR, FOUR_LINES, MARKS, MORE, MORE_LINES, SHAPED, TINY, VARIABLE, VARY, VARY_LINES } from './fixtures/fonts.ts';
+import { bounceAhead, bounceOff, bumpEachOther, createGPUParticles, createParticles, farthestFirst, glowTexture, meshCollider, movingCollider, planeCollider, sphereCollider, type Particles } from '../src/particles/index.ts';
+import { additiveBlend, multiplyBlend, subtractiveBlend, createAnimatedAVIF, 	Renderer,
 	bakeReflectionProbes,
 	updateReflectionProbes,
 	createBoxGeometry,
@@ -111,14 +117,20 @@ import { createAnimatedAVIF, 	Renderer,
 } from '../src/renderer/index.ts';
 import { LODs, addAutoLOD, batchMeshes, simplifyGeometry } from '../src/optimize/index.ts';
 import { buildOBJ, parseMTL, parseOBJ } from '../src/obj/index.ts';
+import { amf, applyMDD, buildModel, bvh, collada, exportOBJ, exportPLY, exportSTL, exportUSDZ, extrudeSVG, fbx, gcode, kmz, ldraw, loadModel, lwo, materialx, md2, off, parsePCD, parsePDB, parsePLY, parseSVG, parseXYZ, pcd, pdb, ply, rhino, svg, tds, threemf, usd, vox, vrml, vtk, x3d, type Model, type ModelMap, type ModelMesh, type ModelReader, type ModelSource, ifc, iges, nrrd, parseNRRD, step, volumeSlice, volumeSurface } from '../src/formats/index.ts';
+import { ksplat, createSplats, splat, splatPLY, spz, type SplatData } from '../src/splats/index.ts';
+import { FILES } from './fixtures/formats.ts';
+import { unzip } from '../src/formats/zip.ts';
+import { USDA, USDC } from './fixtures/usd.ts';
 import { parseSTL } from '../src/stl/index.ts';
 import { FlyController, OrbitController, TransformGizmo, dragNodes, panZoom, pointerRay, type FlyControllerOptions, type Placement } from '../src/controls/index.ts';
-import { createCapsuleGeometry, createConeGeometry, createCylinderGeometry, createDiscGeometry, createLatheGeometry, createPlaneGeometry, createTorusGeometry } from '../src/shapes/index.ts';
+import { bevelEdges, createExtrudeGeometry, createTubeGeometry, smoothPath, createCapsuleGeometry, createConeGeometry, createCylinderGeometry, createDiscGeometry, createLatheGeometry, createPlaneGeometry, createTorusGeometry } from '../src/shapes/index.ts';
 import { deformedBounds } from '../src/animation/gpu-deform.ts';
 import { computeAABBFromPositions, createMat4, multiplyMat4, normalizeVec3, orthoZeroToOne, quatFromAxisAngle, type Vec3,
 	normalMatrixFromMat4,
 	transformPoint,
 	transformDirection,
+	composeInstanceMatrices,
 } from '../src/math/index.ts';
 import {
 	AnimationMixer,
@@ -162,8 +174,9 @@ import {
 	type AnimationFinishedEvent,
 	type AnimationLoopEvent,
 	type KeyframeTrack,
+	posedCopy,
 } from '../src/animation/index.ts';
-import { createBasisTranscoder, createDracoDecoder, createKTX2Video, loadGLB, loadGLTF, parseGLB, type DracoAttributeRequest, type KTX2Info } from '../src/gltf/index.ts';
+import { createBasisTranscoder, createDracoDecoder, createKTX2Video, exportGLB, loadGLB, loadGLTF, parseGLB, type DracoAttributeRequest, type KTX2Info } from '../src/gltf/index.ts';
 import { readFileSync } from 'node:fs';
 import { decodeMeshopt } from '../src/gltf/meshopt.ts';
 import { readKTX2 } from '../src/gltf/ktx2.ts';
@@ -175,7 +188,7 @@ import { animatedAVIF, avifFiles, layeredAVIF, richAVIF, wideAVIF } from './fixt
 import { losslessWebP, lossyWebP } from './fixtures/webp.ts';
 import { B44, B44A, DWAA, DWAB, NONE, PIZ, PXR24, RLE, ZIP, ZIPS, ZSTD, halfBits, writeEXR, type WPart } from './exr-writer.ts';
 import { ht256EXR, ht32EXR, htYCEXR, lj2kEXR, lj2kFloatEXR, lj2kLegacyEXR } from './fixtures/exr.ts';
-import { lineGeometry, lineIndices, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial, usePrimitives } from '../src/primitives/index.ts';
+import { axesGeometry, boxEdgesGeometry, edgesGeometry, gridGeometry, lineGeometry, lineIndices, lineMaterial, pointsGeometry, pointsMaterial, spriteGeometry, spriteMaterial, usePrimitives } from '../src/primitives/index.ts';
 import { raycastSprite } from '../src/spatial/index.ts';
 import { importThreeAnimations, importThreeGeometry, importThreeLight, importThreeMaterial, importThreeRendererSettings, importThreeScene, importThreeTexture, threeFovRad, whenThreeImagesReady } from '../src/interop-three/index.ts';
 import { runMinimalPBRCube } from '../examples/minimal-pbr-cube.ts';
@@ -8227,6 +8240,836 @@ test('Renderer: lines draw a line list, points a quad a point, sprites unculled 
 	backend.createPipeline = create;
 });
 
+test('blend: a mode makes a material blended, gives it a pipeline of its own, and maps to WebGL; importThreeMaterial() reads blending', async () => {
+	const backend = new PipelineLog();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const shaders = new Set<number>();
+	for (const [name, options] of Object.entries({ over: { alphaMode: 'blend' as const }, add: { blend: additiveBlend }, solid: { blend: additiveBlend, alphaMode: 'opaque' as const } }))
+		scene.add(new SceneNode({ name, attachment: { kind: 'mesh', geometry: box, material: registerMaterial(scene, name, unlitMaterial(options)), castShadow: false, receiveShadow: false } }));
+	renderer.render(scene, cam, 1);
+	const main = backend.bound.filter((d) => !d.shadowPass);
+	assert.equal(main.length, 3);
+	for (const d of main) if (d.alphaBlend) shaders.add(d.shaderId);
+	assert.deepEqual(main.map((d) => [!!d.alphaBlend, d.blend, d.depthWrite]), [[false, undefined, true], [true, undefined, false], [true, additiveBlend, false]]);
+	assert.equal(shaders.size, 1, 'modes share one shader');
+	const read = (m: object) => { const { alphaMode, blend } = importThreeMaterial({ type: 'MeshBasicMaterial', ...m } as never); return [alphaMode, blend]; };
+	assert.deepEqual([read({ blending: 1 }), read({ blending: 2 }), read({ blending: 3 }), read({ blending: 4, transparent: true })], [[undefined, undefined], ['blend', additiveBlend], ['blend', subtractiveBlend], ['blend', multiplyBlend]]);
+});
+
+test('createParticles(): the same flight at any frame rate, bursts, limits, bounds and order', async () => {
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const buffers = backend.liveBufferCount;
+	const mesh = (p: Particles) => p.node.attachment as MeshAttachment;
+	const place = (p: Particles, i = 0) => [...mesh(p).instances!.subarray(i * 16 + 12, i * 16 + 15)];
+	const near = (got: readonly number[], want: readonly number[], eps = 1e-4) => assert.ok(got.length === want.length && got.every((v, i) => Math.abs(v - want[i]!) < eps), `${got} is not ${want}`);
+
+	// One, straight up at 4 units a second under gravity: 60 small steps land where one big one does.
+	const flight = { rate: 0, life: 2, spread: 0, speed: 4, gravity: [1, -2, 0] as [number, number, number], sizes: [1, 3], colors: [[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 0]] as [number, number, number, number][] };
+	const a = createParticles(scene, renderer, flight), b = createParticles(scene, renderer, flight);
+	a.emit(1), b.emit(1);
+	a.update(1);
+	for (let i = 0; i < 60; i++) b.update(1 / 60);
+	near(place(a), [0.5, 4 - 1, 0]);
+	near(place(b), place(a), 1e-3);
+	near([mesh(a).instances![0]!, ...mesh(a).instanceColors!.subarray(0, 4)], [2, 0, 1, 0, 1]);
+	near(mesh(a).instanceBounds!.min, [0.5 - Math.SQRT2, 3 - Math.SQRT2, -Math.SQRT2]);
+	a.update(1.01);
+	assert.deepEqual([a.count, mesh(a).drawRange![0]], [0, 0], 'it dies at the end of its life');
+	assert.equal(renderer.render(scene, cam, 1).drawCalls, 1, 'an empty system draws nothing');
+
+	// Drag: speed falls as e^(-kt), and in the end it falls at gravity / drag.
+	const c = createParticles(scene, renderer, { ...flight, life: 100, gravity: [0, -2, 0], drag: 2 });
+	c.emit(1);
+	c.update(1);
+	near(place(c), [0, 4 * (1 - Math.exp(-2)) / 2 - (1 - (1 - Math.exp(-2)) / 2), 0]);
+	c.update(49);
+	const y = place(c)[1]!;
+	c.update(1);
+	near([place(c)[1]! - y], [-1], 1e-3);
+
+	// A steady flow is spread along its way, not in clumps, and never more than `max`.
+	const d = createParticles(scene, renderer, { ...flight, rate: 10, life: 10, speed: 1, gravity: [0, 0, 0], max: 25 });
+	d.update(1);
+	assert.equal(d.count, 10);
+	near(Array.from({ length: 10 }, (_, i) => place(d, i)[1]!).sort((p, q) => p - q), Array.from({ length: 10 }, (_, i) => i / 10));
+	d.update(60);
+	assert.ok(d.count <= 25);
+
+	// Directions stay in the cone, whichever way it points, and fill it.
+	for (const direction of [[0, 1, 0], [0, 0, -1], [1, -2, 0.5]] as [number, number, number][]) {
+		const e = createParticles(scene, renderer, { rate: 0, life: 9, direction, spread: 0.5, speed: 1 });
+		e.emit(500);
+		e.update(1);
+		const len = Math.hypot(...direction);
+		const off = Array.from({ length: 500 }, (_, i) => place(e, i)).map((p) => Math.acos(Math.min(1, p.reduce((s, v, k) => s + v * direction[k]!, 0) / len / Math.hypot(...p))));
+		assert.ok(Math.max(...off) < 0.501 && Math.max(...off) > 0.45, `${Math.max(...off)}`);
+		e.dispose();
+	}
+
+	// Farthest from the camera first, colors along with them.
+	const f = createParticles(scene, renderer, { rate: 0, life: 9, direction: [0, 0, 1], spread: Math.PI, speed: [1, 5], colors: [[1, 1, 1, 1], [0, 0, 0, 1]] });
+	for (let i = 0; i < 20; i++) f.emit(1), f.update(0.1);
+	f.update(0, farthestFirst(cam));
+	const z = Array.from({ length: 20 }, (_, i) => place(f, i)[2]!);
+	assert.deepEqual(z, [...z].sort((p, q) => p - q));
+	assert.equal(new Set(Array.from({ length: 20 }, (_, i) => mesh(f).instanceColors![i * 4]!.toFixed(4))).size, 20);
+	assert.equal(renderer.render(scene, cam, 1).drawCalls > 0, true);
+	for (const p of [a, b, c, d, f]) p.dispose();
+	for (let i = 0; i < 12; i++) renderer.render(scene, cam, 1);
+	assert.equal(backend.liveBufferCount, buffers, 'every buffer is given back');
+	const glow = glowTexture(8);
+	assert.ok(glow.data[3]! === 0 && glow.data[(4 * 8 + 4) * 4 + 3]! > 150);
+});
+
+test('Particles turn, and bounce off floors, balls and meshes', async () => {
+	const renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const mesh = (p: Particles) => p.node.attachment as MeshAttachment;
+	const place = (p: Particles, i = 0) => [...mesh(p).instances!.subarray(i * 16 + 12, i * 16 + 15)];
+	const near = (got: readonly number[], want: readonly number[], eps = 1e-3) => assert.ok(got.length === want.length && got.every((v, i) => Math.abs(v - want[i]!) < eps), `${got} is not ${want}`);
+	const still = { rate: 0, life: 100, speed: 0, sizes: [2] };
+
+	// Sprites turn about Z, by angle + spin × age; a mesh about an axis of its own. Neither changes size.
+	const a = createParticles(scene, renderer, { ...still, angle: 0.5, spin: 2 });
+	a.emit(1), a.update(0.25);
+	near([...mesh(a).instances!.subarray(0, 3)], [2 * Math.cos(1), 2 * Math.sin(1), 0]);
+	// Rays hit them as they are drawn: at a corner of the turned square, and not where that was before.
+	const eye = new SceneNode({ name: 'Eye', position: [0, 0, 5], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(eye);
+	scene.root.updateWorldMatrices();
+	const raycaster = new Raycaster();
+	raycaster.camera = eye;
+	const hits = (angle: number) => raycaster.raycastNodeFirst(a.node, { origin: [1.3 * Math.cos(angle), 1.3 * Math.sin(angle), 5], direction: [0, 0, -1] }, { node: null, triangleIndex: -1, distance: 0, point: [0, 0, 0], u: 0, v: 0 });
+	assert.deepEqual([hits(Math.PI / 4 + 1), hits(Math.PI / 4)], [true, false]);
+	const b = createParticles(scene, renderer, { ...still, spin: 1, geometry: createBoxGeometry(1) });
+	b.emit(2), b.update(1);
+	const m = mesh(b).instances!;
+	near([0, 4, 8, 16].map((o) => Math.hypot(m[o]!, m[o + 1]!, m[o + 2]!)), [2, 2, 2, 2]);
+	near([(m[0]! + m[5]! + m[10]!) / 2, (m[16]! + m[21]! + m[26]!) / 2], [1 + 2 * Math.cos(1), 1 + 2 * Math.cos(1)]);
+	assert.ok(Math.abs(m[0]! - m[16]!) > 1e-3, 'each about its own axis');
+
+	// Dropped from 2 under g = 8, it lands after 1/√2 s at √32 a second, and comes back up at half that: 0.5 high.
+	const fall = { ...still, origin: [0, 2, 0] as [number, number, number], gravity: [0, -8, 0] as [number, number, number] }, center = { radius: 0 };
+	const c = createParticles(scene, renderer, { ...fall, collide: bounceOff([planeCollider()], { ...center, bounce: 0.5 }) });
+	c.emit(1);
+	let landed = false, high = 0, low = 0;
+	for (let i = 0; i < 2000; i++) {
+		c.update(0.005);
+		const y = place(c)[1]!;
+		landed ||= y < 0.05;
+		if (landed) high = Math.max(high, y);
+		low = Math.min(low, y);
+	}
+	near([high, low], [0.5, 0], 0.02);
+	near(place(c), [0, 0, 0], 0.01);
+	// One big step doesn't fall through, whatever is in the way.
+	const d = createParticles(scene, renderer, { ...fall, collide: bounceOff([planeCollider([0, 2, 0], -1)], { ...center, bounce: 0 }) });
+	d.emit(1), d.update(5);
+	near(place(d), [0, -1, 0]);
+	// Friction stops a sliding one; without it, it slides on at its own speed.
+	const slide = (friction: number): number => {
+		const p = createParticles(scene, renderer, { ...fall, origin: [0, 0, 0], direction: [1, 0, 0], spread: 0, speed: 1, collide: bounceOff([planeCollider()], { ...center, bounce: 0, friction }) });
+		p.emit(1);
+		for (let i = 0; i < 100; i++) p.update(0.01);
+		return place(p)[0]!;
+	};
+	near([slide(0)], [1], 0.01);
+	near([slide(0.5)], [1 / 8], 0.02);
+
+	// A ball, hit straight on, and past which one flies; from inside, one is put on its surface.
+	const ball = sphereCollider([0, 0, 0], 1);
+	near([ball([0, 3, 0], [0, -3, 0], new Float32Array(16), 0)!.at], [1 / 3]);
+	assert.equal(ball([2, 3, 0], [2, -3, 0], new Float32Array(16), 0), undefined);
+	near(ball([0.5, 0, 0], [0.4, 0, 0], new Float32Array(16), 0)!.point, [1, 0, 0]);
+	// A mesh, scaled unevenly and tilted, against particles whose node is turned and moved: the hit is on its face, and the bounce square to it.
+	const slab = new SceneNode({ name: 'Slab', position: [1, 0, 0], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 0, 1], 0.5), scale: [9, 1, 5], attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'Slab', createBoxGeometry(1)), material: registerMaterial(scene, 'Slab', pbrMaterial({})), castShadow: false, receiveShadow: false } });
+	scene.add(slab);
+	const e = createParticles(scene, renderer, { ...still, direction: [0, 0, -1], spread: 0, speed: 1, collide: bounceOff([meshCollider(new Raycaster(), slab)], { ...center, bounce: 1, friction: 0 }) });
+	// Its -Z is the world's down.
+	e.node.setPosition(1, 3, 0);
+	e.node.setQuaternion(...quatFromAxisAngle([0, 0, 0, 1], [1, 0, 0], -Math.PI / 2));
+	e.emit(1);
+	const top = 0.5 / Math.cos(0.5), after = 5 - (3 - top);
+	e.update(5);
+	const world = transformPoint([0, 0, 0], e.node.worldMatrix, place(e) as [number, number, number]);
+	near(world, [1 - Math.sin(1) * after, top + Math.cos(1) * after, 0], 2e-3);
+
+	// By default it is a particle's side that touches, half its size from its middle: on a plane, a ball, and a mesh, also one it only slides along.
+	const rest = (collider: Parameters<typeof bounceOff>[0][number], from: [number, number, number], more = {}): number[] => {
+		const p = createParticles(scene, renderer, { ...fall, sizes: [0.4], origin: from, spread: 0, ...more, collide: bounceOff([collider], { bounce: 0, friction: 0 }) });
+		p.emit(1);
+		for (let i = 0; i < 100; i++) p.update(0.01);
+		return place(p);
+	};
+	near(rest(planeCollider(), [0, 1, 0]), [0, 0.2, 0], 2e-3);
+	near(rest(sphereCollider([0, 0, 0], 1), [0, 2, 0]), [0, 1.2, 0], 2e-3);
+	const table = new SceneNode({ name: 'Table', position: [0, 50, 0], scale: [20, 1, 20], attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'Table', createBoxGeometry(1)), material: registerMaterial(scene, 'Table', pbrMaterial({})), castShadow: false, receiveShadow: false } });
+	scene.add(table);
+	near(rest(meshCollider(new Raycaster(), table), [0, 51, 0]), [0, 50.7, 0], 2e-3);
+	near(rest(meshCollider(new Raycaster(), table), [0, 50.7, 0], { direction: [1, 0, 0], speed: 3 }), [3, 50.7, 0], 0.01);
+});
+
+test('bumpEachOther(): particles push one another apart as balls do', async () => {
+	const renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const at = (p: Particles, i: number) => [...(p.node.attachment as MeshAttachment).instances!.subarray(i * 16 + 12, i * 16 + 15)] as [number, number, number];
+	const x = (p: Particles, i: number) => at(p, i)[0];
+	// Two head on, without loss: they swap speeds. With `bounce: 0` they go on together, standing still.
+	for (const [bounce, far] of [[1, 2.5], [0, 0.5]] as const) {
+		const p = createParticles(scene, renderer, { rate: 0, life: 99, spread: 0, sizes: [1], speed: 1, together: bumpEachOther({ bounce }) });
+		p.settings.direction = [1, 0, 0], p.settings.origin = [-2, 0, 0], p.emit(1);
+		p.settings.direction = [-1, 0, 0], p.settings.origin = [2, 0, 0], p.emit(1);
+		for (let i = 0; i < 350; i++) p.update(0.01);
+		assert.ok(Math.abs(x(p, 0) + far) < 0.03 && Math.abs(x(p, 1) - far) < 0.03, `${x(p, 0)} ${x(p, 1)}`);
+	}
+	// A heap poured into a corner: at the end none lies in another, nor in the floor, and they have piled up.
+	let seed = 5;
+	const p = createParticles(scene, renderer, {
+		rate: 0, life: 99, sizes: [0.4], radius: 1, origin: [0, 2, 0], speed: 0, gravity: [0, -9, 0], drag: 0.5, random: () => (seed = (seed * 16807) % 2147483647) / 2147483647,
+		collide: bounceOff([planeCollider(), planeCollider([1, 0, 0], -1), planeCollider([-1, 0, 0], -1), planeCollider([0, 0, 1], -1), planeCollider([0, 0, -1], -1)], { bounce: 0 }), together: bumpEachOther({ bounce: 0 }),
+	});
+	p.emit(80);
+	for (let i = 0; i < 600; i++) p.update(1 / 60);
+	const all = Array.from({ length: 80 }, (_, i) => at(p, i));
+	const closest = Math.min(...all.flatMap((a, i) => all.slice(i + 1).map((b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]))));
+	assert.ok(closest > 0.34, `${closest}`);
+	assert.ok(Math.min(...all.map((a) => a[1])) > 0.199 && Math.max(...all.map((a) => a[1])) > 0.6, `${Math.min(...all.map((a) => a[1]))} ${Math.max(...all.map((a) => a[1]))}`);
+});
+
+test('movingCollider(), bumpEachOther(): particles are carried, struck and pushed, moved by the CPU or the GPU', async () => {
+	const renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const at = (p: Particles, i = 0) => { const { instances, placed } = p.node.attachment as MeshAttachment; return [...(placed?.() ?? instances!).subarray(i * 16 + 12, i * 16 + 15)] as [number, number, number]; };
+	const near = (a: number[], b: number[], eps: number, what: string) => assert.ok(a.every((v, k) => Math.abs(v - b[k]!) < eps), `${what}: ${a} is not ${b}`);
+	const box = (name: string, scale: [number, number, number]) => {
+		const node = new SceneNode({ name, scale, attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, name, createBoxGeometry(1)), material: registerMaterial(scene, name, pbrMaterial({})), castShadow: false, receiveShadow: false } });
+		scene.add(node);
+		return node;
+	};
+	type Colliders = Parameters<typeof bounceOff>[0];
+	const kinds = [
+		(o: object, c: Colliders, b: object) => createParticles(scene, renderer, { rate: 0, life: 99, spread: 0, speed: 0, ...o, collide: bounceOff(c, b) }),
+		(o: object, c: Colliders, b: object) => createGPUParticles(scene, renderer, { rate: 0, life: 99, spread: 0, speed: 0, ...o, collide: bounceAhead(c, b) }),
+	];
+	for (const [k, make] of kinds.entries()) for (const dt of [1 / 60, 1 / 10]) {
+		const name = `${k ? 'GPU' : 'CPU'}, ${dt}`;
+		// A lift that goes up, stops and goes aside, with one particle on it.
+		const lift = box('Lift', [8, 1, 8]), rider = make({ origin: [0, 1, 0], gravity: [0, -10, 0], sizes: [0.4] }, [planeCollider([0, 1, 0], -5), movingCollider(lift, meshCollider(new Raycaster(), lift))], { bounce: 0, friction: 1 });
+		rider.emit(1);
+		const go = (seconds: number, way: [number, number, number]) => { for (let i = 0; i < Math.round(seconds / dt); i++) lift.setPosition(...(lift.position.map((v, j) => v + way[j]! * dt) as [number, number, number])), rider.update(dt); };
+		go(1, [0, 0, 0]);
+		near(at(rider), [0, 0.7, 0], 0.01, `${name}: at rest`);
+		go(2, [0, 6, 0]);
+		near(at(rider), [0, 12.7, 0], 0.02, `${name}: lifted`);
+		go(1, [0, 0, 0]);
+		go(2, [1, 0, 0]);
+		const [x, y] = at(rider);
+		assert.ok(Math.abs(y - 12.7) < 0.02 && x > 1.7 && x < 2.02, `${name}: carried ${x} ${y}`);
+		go(2, [0, -3, 0]);
+		near([at(rider)[1]], [6.7], 0.03, `${name}: let down`);
+		rider.dispose();
+		// A ball on a turned, scaled arm goes past in one step, and strikes it.
+		const arm = new SceneNode({ name: 'Arm', position: [-20, 0, 0], quaternion: [0, 0, Math.SQRT1_2, Math.SQRT1_2], scale: [2, 2, 2] });
+		scene.add(arm);
+		const struck = make({ sizes: [0.2] }, [movingCollider(arm, sphereCollider([0, 0, 0], 0.5))], { bounce: 1, friction: 0 });
+		struck.emit(1);
+		struck.update(dt);
+		near(at(struck), [0, 0, 0], 1e-6, `${name}: not yet`);
+		arm.setPosition(4, 0, 0);
+		struck.update(dt);
+		const first = at(struck)[0], speed = 24 / dt;
+		struck.update(dt);
+		// It parts with twice the ball's speed, and the ball has stopped.
+		near([at(struck)[0] - first], [speed * 2 * dt], 0.5, `${name}: struck`);
+		assert.ok(first > 5, `${name}: ${first}`);
+		struck.dispose();
+	}
+	// Two head on swap speeds; a heap in a corner piles up, and none of it is in the floor.
+	for (const [bounce, far] of [[1, 2.5], [0, 0.5]] as const) {
+		const p = createGPUParticles(scene, renderer, { rate: 0, life: 99, spread: 0, sizes: [1], speed: 1, together: bumpEachOther({ bounce }) });
+		p.settings.direction = [1, 0, 0], p.settings.origin = [-2, 0, 0], p.emit(1);
+		p.settings.direction = [-1, 0, 0], p.settings.origin = [2, 0, 0], p.emit(1);
+		for (let i = 0; i < 350; i++) p.update(0.01);
+		near([at(p, 0)[0], at(p, 1)[0]], [-far, far], 0.03, 'head on');
+	}
+	const floor = box('Floor', [9, 1, 9]);
+	for (const make of [createParticles, createGPUParticles] as (typeof createParticles)[]) {
+		let seed = 5;
+		const walls = [meshCollider(new Raycaster(), floor), planeCollider([1, 0, 0], -1), planeCollider([-1, 0, 0], -1), planeCollider([0, 0, 1], -1), planeCollider([0, 0, -1], -1)];
+		const p = make(scene, renderer, { rate: 0, life: 99, sizes: [0.4], radius: 1, origin: [0, 3, 0], speed: 0, gravity: [0, -9, 0], drag: 0.5, random: () => (seed = (seed * 16807) % 2147483647) / 2147483647, collide: (make === createParticles ? bounceOff : bounceAhead)(walls, { bounce: 0 }) as ReturnType<typeof bounceOff>, together: bumpEachOther({ bounce: 0 }) });
+		p.emit(80);
+		for (let i = 0; i < 600; i++) p.update(1 / 60);
+		const all = Array.from({ length: 80 }, (_, i) => at(p, i)), heights = all.map((a) => a[1]);
+		const closest = Math.min(...all.flatMap((a, i) => all.slice(i + 1).map((b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]))));
+		assert.ok(closest > 0.34 && Math.min(...heights) > 0.699 && Math.max(...heights) > 1.1, `${make.name}: ${closest} ${Math.min(...heights)} ${Math.max(...heights)}`);
+		p.dispose();
+	}
+});
+
+test('posedCopy(): rays and particles hit a skinned mesh as it stands', async () => {
+	const renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const joint = new SceneNode({ name: 'Joint' });
+	const box = createBoxGeometry(1), n = box.positions.length / 3;
+	const mesh = new SceneNode({ name: 'Body', attachment: { kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'Body', { ...box, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => +(i % 4 === 0)) }), material: registerMaterial(scene, 'Body', pbrMaterial({})), castShadow: false, receiveShadow: false, skin: { joints: [joint] } } });
+	scene.add(mesh);
+	scene.add(joint);
+	joint.setPosition(3, 0, 0);
+	const copy = posedCopy(mesh), raycaster = new Raycaster();
+	const hits = (x: number) => raycaster.raycastNodeFirst(copy.node, { origin: [x, 5, 0], direction: [0, -1, 0] }, { node: null, triangleIndex: -1, distance: 0, point: [0, 0, 0], u: 0, v: 0 });
+	assert.deepEqual([hits(0), hits(3)], [false, true]);
+	joint.setPosition(-3, 1, 0);
+	copy.update();
+	assert.deepEqual([hits(3), hits(-3)], [false, true]);
+	const p = createParticles(scene, renderer, { rate: 0, life: 9, speed: 0, origin: [-3, 4, 0], gravity: [0, -9, 0], sizes: [0.2], collide: bounceOff([meshCollider(raycaster, copy.node)], { bounce: 0 }) });
+	p.emit(1);
+	for (let i = 0; i < 120; i++) p.update(1 / 60);
+	assert.ok(Math.abs((p.node.attachment as MeshAttachment).instances![13]! - 1.6) < 0.01);
+});
+
+test('createGPUParticles(): writes each particle once, reuses places, and winds back its clock', async () => {
+	const backend = new HeadlessMockBackend(), renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+	scene.add(cam);
+	renderer.render(scene, cam, 1);
+	const buffers = backend.liveBufferCount;
+	const p = createGPUParticles(scene, renderer, { rate: 10, life: 2, max: 25, speed: 3, spread: 0, gravity: [0, -2, 0], sizes: [1, 2] });
+	const at = p.node.attachment as MeshAttachment, i = at.instances!;
+	const written: number[] = [], write = backend.writeBuffer.bind(backend);
+	backend.writeBuffer = (b, d, o) => (written.push(d.byteLength), write(b, d, o));
+	p.update(1);
+	assert.deepEqual([p.count, written], [10, [640]]);
+	written.length = 0;
+	p.update(0.05);
+	assert.deepEqual([p.count, written], [10, []], 'nothing new, nothing written');
+	// The box holds the whole flight: up by at most 6, down by at most 4 from there, and the sprite.
+	assert.ok(at.instanceBounds!.max[1] >= 6 && at.instanceBounds!.min[1] <= -4 && at.instanceBounds!.max[1] < 8);
+	assert.ok(renderer.render(scene, cam, 1).drawCalls === 1);
+	p.update(1);
+	for (let k = 0; k < 200; k++) {
+		p.update(0.05);
+		assert.ok(p.count >= 18 && p.count <= 21, `${p.count}`);
+	}
+	assert.equal(at.drawRange![0], 25);
+	// Past 1000 s the clock goes back to 0, and the births with it: ages stay as they were.
+	const ages = () => Array.from({ length: 25 }, (_, k) => at.material.value.customParams![0] - i[k * 16 + 7]!).filter((a) => a < 2).sort((a, b) => a - b);
+	for (let k = 0; k < 10000; k++) p.update(0.1);
+	assert.ok(at.material.value.customParams![0] < 1000);
+	const now = ages();
+	assert.ok(now.length >= 19 && now.every((a, k) => k === 0 || Math.abs(a - now[k - 1]! - 0.1) < 1e-2), `${now}`);
+	// No more than `max`, and none that still flies is lost to a new one.
+	(p.settings as { rate: number }).rate = 0;
+	p.update(3);
+	assert.equal(p.count, 0);
+	p.emit(100), p.update(0.1);
+	assert.equal(p.count, 25);
+	p.emit(5), p.update(0.1);
+	assert.deepEqual([p.count, i[3]], [25, 0]);
+	p.dispose();
+
+	// Where rays, sorting and exports find them is where createParticles() puts them, turned as it turns them, with any number of sizes.
+	const flight = { rate: 0, life: 4, speed: [1, 3] as const, gravity: [0, -3, 1] as [number, number, number], drag: 0.4, angle: 0.3, spin: 2, sizes: [1, 3, 0.5] };
+	const chance = (seed: number) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+	const cpu = createParticles(scene, renderer, { ...flight, random: chance(3) }), gpu = createGPUParticles(scene, renderer, { ...flight, random: chance(3) });
+	for (const q of [cpu, gpu]) q.emit(1), q.update(0.9), q.update(0.4);
+	const [one, two] = [(cpu.node.attachment as MeshAttachment).instances!, (gpu.node.attachment as MeshAttachment).placed!()];
+	for (let k = 0; k < 16; k++) assert.ok(Math.abs(one[k]! - two[k]!) < 1e-4, `${k}: ${one[k]} ${two[k]}`);
+	const raycaster = new Raycaster();
+	raycaster.camera = cam;
+	scene.root.updateWorldMatrices();
+	const ray = (px: number, py: number) => raycaster.raycastNodeFirst(gpu.node, { origin: [px, py, 10], direction: [0, 0, -1] }, { node: null, triangleIndex: -1, distance: 0, point: [0, 0, 0], u: 0, v: 0 });
+	assert.deepEqual([ray(two[12]!, two[13]!), ray(two[12]! + 3, two[13]!)], [true, false]);
+
+	// Farthest first, with each one's next bounce kept with it.
+	const heap = createGPUParticles(scene, renderer, { rate: 0, life: 99, speed: 0, radius: 4, origin: [0, 6, 0], gravity: [0, -5, 0], sizes: [0.2], random: chance(9), collide: bounceAhead([planeCollider()], { bounce: 0.4 }) });
+	heap.emit(30);
+	const spots = () => { const m = (heap.node.attachment as MeshAttachment).placed!(); return Array.from({ length: 30 }, (_, k) => [...m.subarray(k * 16 + 12, k * 16 + 15)]); };
+	for (let k = 0; k < 300; k++) {
+		heap.update(1 / 30, farthestFirst(cam));
+		assert.ok(spots().every((q, j, l) => q[1]! > 0.09 && (!j || q[2]! >= l[j - 1]![2]! - 1e-5)));
+	}
+	assert.ok(spots().every((q) => Math.abs(q[1]! - 0.1) < 0.005), 'all at rest on the floor');
+	written.length = 0;
+	for (let k = 0; k < 60; k++) heap.update(1 / 60);
+	assert.deepEqual(written, [], 'what lies still costs nothing');
+
+	// Bounces and slides end up where bounceOff() has them, on a tilted plane and past its ball.
+	for (const [bounce, friction, normal] of [[0.7, 0, [0, 1, 0]], [0, 0.3, [0, 1, 0]], [0, 0.2, [1, 3, 0]], [0, 0.9, [1, 3, 0]]] as [number, number, [number, number, number]][]) {
+		const fall = { rate: 0, life: 99, speed: 2, spread: 0, direction: [1, 0, 0] as [number, number, number], origin: [0, 1, 0] as [number, number, number], gravity: [0, -9, 0] as [number, number, number], sizes: [0.2] };
+		const [c, g] = [createParticles(scene, renderer, { ...fall, collide: bounceOff([planeCollider(normal)], { bounce, friction }) }), createGPUParticles(scene, renderer, { ...fall, collide: bounceAhead([planeCollider(normal)], { bounce, friction }) })];
+		for (const q of [c, g]) q.emit(1);
+		for (let k = 0; k < 1500; k++) c.update(1 / 1000), g.update(1 / 1000);
+		const [u, v] = [(c.node.attachment as MeshAttachment).instances!, (g.node.attachment as MeshAttachment).placed!()];
+		assert.ok(Math.hypot(u[12]! - v[12]!, u[13]! - v[13]!) < 0.06, `bounce ${bounce} friction ${friction}: ${u.slice(12, 14)} and ${v.slice(12, 14)}`);
+		c.dispose(), g.dispose();
+	}
+	for (const q of [cpu, gpu, heap]) q.dispose();
+	for (let k = 0; k < 12; k++) renderer.render(scene, cam, 1);
+	assert.equal(backend.liveBufferCount, buffers, 'every buffer is given back');
+});
+
+/** A TrueType file with a square ring for "O" (1000 wide), a disc for "." all in control points, and "Ö" made of both. */
+function tinyFont(format: 4 | 12): Uint8Array {
+	const be = (...v: Array<[number, 1 | 2 | 4]>): number[] => v.flatMap(([n, size]) => Array.from({ length: size }, (_, i) => (n >> ((size - 1 - i) * 8)) & 255));
+	const w = (...v: number[]): number[] => be(...v.map((n) => [n, 2] as [number, 2])), l = (...v: number[]): number[] => be(...v.map((n) => [n, 4] as [number, 4]));
+	const simple = (contours: Array<Array<[number, number, number]>>): number[] => {
+		const all = contours.flat();
+		let end = -1, x = 0, y = 0;
+		return [...w(contours.length, 0, 0, 0, 0), ...contours.flatMap((c) => w((end += c.length))), ...w(0), ...all.map((p) => p[2]), ...all.flatMap((p) => { const d = p[0] - x; x = p[0]; return w(d); }), ...all.flatMap((p) => { const d = p[1] - y; y = p[1]; return w(d); })];
+	};
+	const ring = simple([[[100, 0, 1], [100, 700, 1], [800, 700, 1], [800, 0, 1]], [[300, 200, 1], [600, 200, 1], [600, 500, 1], [300, 500, 1]]]);
+	const dot = simple([[[0, 0, 0], [0, 200, 0], [200, 200, 0], [200, 0, 0]]]);
+	// The ring as it is, then the disc at half its size, 400 and 800 further.
+	const both = [...w(-1, 0, 0, 0, 0), ...w(0x23, 1, 0, 0), ...w(0x0b, 2, 400, 800, 0x2000)];
+	const pad = (b: number[]): number[] => [...b, ...Array(-b.length & 3).fill(0)];
+	const glyphs = [[], ring, dot, both].map(pad), loca = [0];
+	for (const g of glyphs) loca.push(loca.at(-1)! + g.length);
+	const map = format === 12 ? [...w(12, 0), ...l(16 + 36, 0, 3, 46, 46, 2, 79, 79, 1, 214, 214, 3)] : [...w(4, 48, 0, 8, 0, 0, 0), ...w(46, 79, 214, 0xffff, 0), ...w(46, 79, 214, 0xffff), ...w(2 - 46, 1 - 79, 3 - 214, 1), ...w(0, 0, 0, 0)];
+	const tables: Array<[string, number[]]> = [
+		['cmap', [...w(0, 1, 3, format === 12 ? 10 : 1), ...l(12), ...map]],
+		['glyf', glyphs.flat()],
+		['head', [...l(0x10000, 0, 0, 0x5f0f3cf5), ...w(0, 1000), ...Array(30).fill(0), ...w(1, 0)]],
+		['hhea', [...l(0x10000), ...w(800, -200), ...Array(26).fill(0), ...w(2)]],
+		['hmtx', w(500, 0, 1000, 0, 0, 0)],
+		['loca', l(...loca)],
+	];
+	const out = [...l(0x10000), ...w(tables.length, 0, 0, 0)], body: number[] = [];
+	for (const [name, data] of tables) {
+		out.push(...[...name].map((c) => c.charCodeAt(0)), ...l(0, 12 + tables.length * 16 + body.length, data.length));
+		body.push(...pad(data));
+	}
+	return new Uint8Array([...out, ...body]);
+}
+
+test('parseFont() and createTextGeometry(): letters as shapes, with no browser', () => {
+	const area = (o: readonly (readonly [number, number])[]) => o.reduce((s, p, i) => { const q = o[(i + 1) % o.length]!; return s + (p[0] * q[1] - q[0] * p[1]) / 2; }, 0);
+	for (const format of [4, 12] as const) {
+		const font = parseFont(tinyFont(format));
+		assert.deepEqual([font.ascent, font.descent, font.glyph('O').advance, font.glyph('?').outlines], [0.8, -0.2, 1, []]);
+		assert.deepEqual(font.glyph('O').outlines, [[[0.1, 0], [0.1, 0.7], [0.8, 0.7], [0.8, 0]], [[0.3, 0.2], [0.6, 0.2], [0.6, 0.5], [0.3, 0.5]]]);
+		// Four control points and no corner: a round shape between them, passing halfway along each side.
+		const [disc] = font.glyph('.', 16).outlines;
+		assert.equal(disc!.length, 64);
+		assert.ok(disc!.some(([x, y]) => x === 0 && Math.abs(y - 0.1) < 1e-9) && Math.abs(Math.abs(area(disc!)) - 0.04 * (5 / 6)) < 1e-4, `${area(disc!)}`);
+		const parts = font.glyph('Ö').outlines;
+		assert.equal(parts.length, 3);
+		assert.ok(Math.min(...parts[2]!.map((p) => p[0])) === 0.4 && Math.max(...parts[2]!.map((p) => p[1])) === 0.9);
+	}
+	// Bytes in the middle of a bigger buffer read the same.
+	const file = tinyFont(4), shifted = new Uint8Array(file.length + 7);
+	shifted.set(file, 7);
+	const font = parseFont(shifted.subarray(7));
+	const volume = (g: GeometryData): number => {
+		let v = 0;
+		const p = (i: number) => g.positions.subarray(g.indices[i]! * 3, g.indices[i]! * 3 + 3);
+		for (let t = 0; t < g.indices.length; t += 3) { const [a, b, c] = [p(t), p(t + 1), p(t + 2)] as [Float32Array, Float32Array, Float32Array]; v += (a[0]! * (b[1]! * c[2]! - b[2]! * c[1]!) + a[1]! * (b[2]! * c[0]! - b[0]! * c[2]!) + a[2]! * (b[0]! * c[1]! - b[1]! * c[0]!)) / 6; }
+		return v;
+	};
+	const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 1e-3 * want, `${got} is not ${want}`);
+	// 0.7² less a 0.3² hole, in ems of 0.8.
+	const ring = (0.49 - 0.09) * 0.64;
+	near(volume(createTextGeometry(font, 'OO\nO', { depth: 0.5 })), 3 * ring * 0.5);
+	near(volume(createTextGeometry(font, 'O', { size: 2, depth: 0.5 })), 4 * ring * 0.5);
+	const beveled = volume(createTextGeometry(font, 'Ö', { bevel: bevelEdges(0.02) }));
+	assert.ok(beveled > ring * 0.18 && beveled < (ring + 0.01 * 0.64) * 0.2, `${beveled}`);
+	// Lines stack downward, a line's height apart, and line up as asked.
+	const left = createTextGeometry(font, 'OO\nO', { align: 'left' }).bounds, one = createTextGeometry(font, 'O').bounds;
+	near(left.max[1] - left.min[1], 1 + (one.max[1] - one.min[1]));
+	assert.ok(Math.abs(left.min[0] - (-0.8 + 0.08)) < 1e-6 && left.min[2] === 0 && Math.abs(left.max[2] - 0.2) < 1e-6);
+	assert.deepEqual([createTextGeometry(font, '').indices.length, createTextGeometry(font, 'O', { depth: 0 }).bounds.max[2]], [0, 0]);
+	assert.throws(() => parseFont(new TextEncoder().encode('wOF2' + ' '.repeat(40))), /needs a .ttf or .otf font/);
+	// Two rings that turn against each other are still two rings.
+	const ringOf = (x: number, flip: boolean): [number, number][][] => [[[x, 0], [x + 3, 0], [x + 3, 3], [x, 3]], [[x + 1, 1], [x + 1, 2], [x + 2, 2], [x + 2, 1]]].map((l) => (flip ? [...l].reverse() : l) as [number, number][]);
+	const odd = { ...font, glyph: () => ({ advance: 1, outlines: [...ringOf(0, false), ...ringOf(5, true)] }) };
+	near(volume(createTextGeometry(odd, 'x', { size: 1.25, depth: 1 })), 16);
+});
+
+/** Tables as a font file, and the `.woff` and `.woff2` of it. */
+const b16 = (...v: number[]): number[] => v.flatMap((n) => [(n >> 8) & 255, n & 255]), b32 = (...v: number[]): number[] => v.flatMap((n) => b16(n >>> 16, n & 0xffff));
+const sfnt = (flavor: number, tables: Array<[string, number[]]>): Uint8Array => {
+	const out = [...b32(flavor), ...b16(tables.length, 0, 0, 0)], body: number[] = [];
+	for (const [name, data] of tables) out.push(...[...name].map((c) => c.charCodeAt(0)), ...b32(0, 12 + tables.length * 16 + body.length, data.length)), body.push(...data, ...Array(-data.length & 3).fill(0));
+	return new Uint8Array([...out, ...body]);
+};
+
+test('unpackFont(): .woff and .woff2 files, with their glyphs taken apart, read as the .ttf', async () => {
+	const file = tinyFont(4), plain = parseFont(file), names = ['cmap', 'glyf', 'head', 'hhea', 'hmtx', 'loca'];
+	const table = (n: string): number[] => { const t = plain.table(n)!; return [...new Uint8Array(t.buffer, t.byteOffset, t.byteLength)]; };
+	const looks = (data: Uint8Array): unknown => { const f = parseFont(data); return ['O', '.', 'Ö', '?'].map((c) => f.glyph(c)); };
+	assert.equal(await unpackFont(file).then((d) => d.length), file.length, 'others come back as they are');
+	// .woff: each table deflated, unless that is no shorter.
+	const parts = names.map((n) => { const raw = table(n), small = [...deflateSync(Uint8Array.from(raw))]; return { n, raw, data: small.length < raw.length ? small : raw }; });
+	let at = 44 + parts.length * 20;
+	const dir = parts.flatMap(({ n, raw, data }) => { const row = [...[...n].map((c) => c.charCodeAt(0)), ...b32(at, data.length, raw.length, 0)]; at += data.length; return row; });
+	const woff = new Uint8Array([...b32(0x774f4646, 0x10000, at), ...b16(parts.length, 0), ...Array(28).fill(0), ...dir, ...parts.flatMap((p) => p.data)]);
+	assert.deepEqual(looks(await unpackFont(woff)), looks(file));
+	// .woff2: the glyphs in streams, by hand. An empty one, the ring (8 points, two contours), the disc and the one made of both.
+	const points = (list: Array<[number, number, number]>) => { let x = 0, y = 0; return list.map(([px, py, on]) => { const dx = px - x, dy = py - y; (x = px), (y = py); return { flag: (on ? 0 : 128) | (124 + +(dx >= 0) + 2 * +(dy >= 0)), data: b16(Math.abs(dx), Math.abs(dy)) }; }); };
+	const ring = points([[100, 0, 1], [100, 700, 1], [800, 700, 1], [800, 0, 1], [300, 200, 1], [600, 200, 1], [600, 500, 1], [300, 500, 1]]), dot = points([[0, 0, 0], [0, 200, 0], [200, 200, 0], [200, 0, 0]]);
+	const streams = [b16(0, 2, 1, 0xffff), [4, 4, 4], [...ring, ...dot].map((p) => p.flag), [...ring.flatMap((p) => p.data), 0, ...dot.flatMap((p) => p.data), 0], [...b16(0x23, 1, 0, 0), ...b16(0x0b, 2, 400, 800, 0x2000)], [0, 0, 0, 0], []];
+	const glyf = [...b16(0, 0, 4, 1), ...b32(...streams.map((s) => s.length)), ...streams.flat()], widths = [1, ...b16(500, 1000)];
+	const short = (n: number): number[] => (n < 128 ? [n] : [128 | (n >> 7), n & 127]);
+	const entry = (n: string, data: number[]): number[] => (n === 'glyf' ? [10, ...short(table(n).length), ...short(data.length)] : n === 'loca' ? [11, ...short(20), 0] : n === 'hmtx' ? [3 | 64, ...short(12), ...short(data.length)] : [['cmap', 'head', 'hhea'].indexOf(n), ...short(data.length)]);
+	const kept = ['cmap', 'head', 'hhea', 'hmtx', 'glyf', 'loca'].map((n) => [n, n === 'glyf' ? glyf : n === 'loca' ? [] : n === 'hmtx' ? widths : table(n)] as [string, number[]]);
+	const packed = [...brotliCompressSync(Uint8Array.from(kept.flatMap(([, d]) => d)))];
+	const woff2 = new Uint8Array([...b32(0x774f4632, 0x10000, 0), ...b16(kept.length, 0), ...b32(0, packed.length), ...Array(24).fill(0), ...kept.flatMap(([n, d]) => entry(n, d)), ...packed]);
+	const brotli = (d: Uint8Array) => new Uint8Array(brotliDecompressSync(d));
+	assert.deepEqual(looks(await unpackFont(woff2, { brotli })), looks(file));
+	// Where the runtime can't take Brotli apart, the library does.
+	const Native = globalThis.DecompressionStream;
+	(globalThis as { DecompressionStream: unknown }).DecompressionStream = class { constructor(format: CompressionFormat) { if ((format as string) === 'brotli') throw new TypeError(); return new Native(format); } };
+	try {
+		assert.deepEqual(looks(await unpackFont(woff2)), looks(file));
+	} finally {
+		globalThis.DecompressionStream = Native;
+	}
+});
+
+test('unbrotli(): what Brotli packed, with and without its dictionary', async () => {
+	const words = await loadWords();
+	let seed = 3;
+	const next = () => (seed = (seed * 16807) % 2147483647) / 2147483647, text = (s: string) => new TextEncoder().encode(s);
+	const plain = [new Uint8Array(0), new Uint8Array([7]), new Uint8Array(70000), Uint8Array.from({ length: 90000 }, () => next() * 256), Uint8Array.from({ length: 50000 }, () => next() * next() * 9), text(readFileSync(new URL('../src/text/font.ts', import.meta.url), 'utf8')), text('<div class="a"> the The information, http://www. Подробнее ИНФОРМАЦИЯ 中文 ')];
+	let needed = 0;
+	for (const data of plain) for (const quality of [0, 1, 2, 5, 9, 11]) for (const window of [10, 16, 18, 24]) for (const mode of [0, 1, 2]) {
+		// The parameters: 0 the mode, 1 the quality, 2 the window.
+		const packed = brotliCompressSync(data, { params: { 0: mode, 1: quality, 2: window } }), alone = unbrotli(packed), out = alone ?? unbrotli(packed, words)!;
+		needed += +!alone;
+		assert.ok(out.length === data.length && out.every((v, i) => v === data[i]), `${data.length} bytes, quality ${quality}, window ${window}, mode ${mode}`);
+	}
+	assert.ok(needed > 20, 'some use the dictionary');
+	assert.throws(() => unbrotli(brotliCompressSync(plain[3]!).slice(0, 5000), words), /cut short/);
+});
+
+test('shaperOf(): ligatures, joined Arabic and Indic letters, marks in place, as HarfBuzz sets them', () => {
+	const unpack = (s: string) => new Uint8Array(inflateSync(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)))), font = parseFont(unpack(TINY)), shape = shaperOf(font, [arabic, indic]);
+	for (const [line, want] of SHAPED) {
+		let pen = 0;
+		const got: unknown[] = shape(line).map(({ glyph, x, y, advance }) => { const at = [glyph, Math.round((pen + x) * 1000), Math.round(y * 1000)]; pen += advance; return at; });
+		assert.deepEqual([...got, Math.round(pen * 1000)], want, line);
+	}
+	// Words of both directions in one line, each shaped in its own; numbers stay as they are read.
+	const ids = (s: string) => shape(s).map((g) => g.glyph), [ab, latin] = [ids('بب'), ids('fl')];
+	assert.deepEqual(ids('fl بب'), [...latin, 1, ...ab]);
+	assert.deepEqual(ids('بب fl'), [...latin, 1, ...ab]);
+	// Without the add-on, letters stay as they are.
+	assert.deepEqual(shaperOf(font)('بب').map((g) => g.glyph), [2, 2]);
+	// In the mesh, each letter goes where the shaper has it.
+	const mesh = createTextGeometry(font, 'र्क', { depth: 0, size: 1.25, shape }), xs = [...mesh.positions].filter((_, i) => i % 3 === 0);
+	const [ka, reph] = shape('र्क'), wide = ka!.advance + reph!.advance;
+	assert.ok(Math.abs(Math.min(...xs) + wide / 2) < 1e-6 && xs.some((x) => Math.abs(x - (ka!.advance + reph!.x - wide / 2)) < 1e-6), `${xs}`);
+	assert.equal(visualOrder('مـح'), 'حـم', 'the stretching stroke is part of its word');
+	// A variable font with PostScript outlines, at its default.
+	const triangle = parseFont(unpack(VARIABLE), readCFF);
+	assert.deepEqual(triangle.glyph('a').outlines, [[[0.1, 0], [0.5, 0], [0.3, 0.7]]]);
+	assert.ok(Math.max(...triangle.glyph('b', 40).outlines[0]!.map((p) => p[1])) < 0.7);
+});
+
+const inflated = (s: string) => new Uint8Array(inflateSync(Uint8Array.from(atob(s), (c) => c.charCodeAt(0))));
+/** Each glyph's number and place in thousandths, and how long the line is. */
+const placed = (line: ReturnType<ReturnType<typeof shaperOf>>): unknown[] => {
+	let pen = 0;
+	return [...line.map(({ glyph, x, y, advance }) => { const at = [glyph, Math.round((pen + x) * 1000), Math.round(y * 1000)]; pen += advance; return at; }), Math.round(pen * 1000)];
+};
+
+test('khmer, myanmar, sinhala and tibetan put syllables together as HarfBuzz does', () => {
+	const shape = shaperOf(parseFont(inflated(FOUR)), [khmer, myanmar, sinhala, tibetan]);
+	for (const [line, want] of FOUR_LINES) assert.deepEqual(placed(shape(line as string)), want, line as string);
+});
+
+test('otherScripts, joinedScripts, syriac, thai and hangul put letters together as HarfBuzz does', () => {
+	const font = parseFont(inflated(MORE)), shape = shaperOf(font, [otherScripts, joinedScripts, syriac, thai, hangul, sinhala, indic]);
+	for (const [line, want] of MORE_LINES) assert.deepEqual(placed(shape(line as string)), want, line as string);
+	const glyph = (c: string) => font.index(c);
+	assert.deepEqual(shape('\u0D91\u0DD9').map((g) => g.glyph).filter((g) => g === glyph('\u25CC')).length, 1, 'a sign that makes a letter look like another is told apart');
+	assert.ok(shaperOf(font)('\u1200')[0]!.glyph !== glyph('\u1200'), 'a script without an add-on still has the rules its font gives it');
+	// A tone mark that is made to stand over its block stays behind it, and gets a circle too.
+	const over = { ...font, glyph: (c: string | number) => (c === '\u302E' ? { advance: 0, outlines: [] } : font.glyph(c)) };
+	assert.deepEqual(shaperOf(over, [hangul])('\uAC00\u302E\u302E').map((g) => g.glyph), ['\uAC00', '\u302E', '\u25CC', '\u302E'].map(glyph));
+	// Numbers of N'Ko and Adlam run with their letters, those of Arabic against them.
+	assert.equal(visualOrder('\u07CA\u07C1\u07C2'), '\u07C2\u07C1\u07CA');
+	assert.equal(visualOrder('\u{1E900}\u{1E951}\u{1E952}'), '\u{1E952}\u{1E951}\u{1E900}');
+	assert.equal(visualOrder('\u0628\u0661\u0662'), '\u0661\u0662\u0628');
+	// A font that has no lookups at all.
+	const empty = new DataView(new ArrayBuffer(14)), none = { ...font, table: (tag: string) => (tag === 'GSUB' ? empty : font.table(tag)) };
+	[1, 0, 10, 12].forEach((v, i) => empty.setUint16(i * 2, v));
+	assert.equal(shaperOf(none)('a').length, 1);
+});
+
+test('createColumnGeometry(): lines run down, Mongolian lies on its side, and upright letters stand', () => {
+	const font = parseFont(inflated(MORE)), size = 1.25, flat = { size, depth: 0 }, middle = (font.ascent + font.descent) / 2;
+	const near = (got: readonly number[], want: readonly number[], what: string) => got.forEach((v, i) => assert.ok(Math.abs(v - want[i]!) < 1e-6, `${what}: ${got}, not ${want}`));
+	const edges = (text: string, options = {}) => { const { min, max } = createColumnGeometry(font, text, { ...flat, align: 'top', ...options }).bounds; return [min[0], min[1], max[0], max[1]]; };
+	const box = (glyph: string | number) => { const { advance, outlines } = font.glyph(glyph), xs = outlines.flat().map((p) => p[0]); return { advance, wide: Math.max(...xs) }; };
+	// Every glyph is a box, 0.5 high, on the baseline. On its side, what was up is to the right, and what was left is on top.
+	const a = box('\u1820'), n = box('\u1828');
+	near(edges('\u1820'), [-middle, a.advance / 2 - a.wide, 0.5 - middle, a.advance / 2], 'one letter');
+	near(edges('\u1820\n\u1828'), [-size / 2 - middle, n.advance / 2 - Math.max(a.wide, n.wide), size / 2 + 0.5 - middle, n.advance / 2], 'the next line is to the right');
+	// The longer line tells which side a line is on.
+	const middles = (text: string, options = {}) => { const p = createColumnGeometry(font, text, { ...flat, align: 'top', ...options }).positions; let low = 0; for (let i = 0; i < p.length; i += 3) if (p[i + 1]! < p[low + 1]!) low = i; return Math.sign(p[low]!); };
+	assert.equal(middles('\u1820\u1820\n\u1828'), -1, 'Mongolian goes on to the right');
+	assert.equal(middles('\u3042\u3042\n\u3042', { upright }), 1, 'Japanese to the left');
+	assert.equal(middles('\u3042\u3042\n\u3042', { upright, next: 'right' }), -1);
+	// Joined as in a line from side to side.
+	const joined = shaperOf(font, [joinedScripts]), long = joined('\u182a\u182a').reduce((sum, g) => sum + g.advance, 0), last = joined('\u182a\u182a')[1]!;
+	near([edges('\u182a\u182a', { shape: joined })[1]!], [long / 2 - (long - last.advance) - box(last.glyph).wide], 'joined');
+	// Old Uyghur and Sogdian turn the other way, so that the start of a right-to-left line is on top: what was up is to the left.
+	const one = { glyph: font.index('\u1820'), x: 0, y: 0, advance: a.advance };
+	near(edges('\u{10f70}', { shape: () => [one] }), [middle - 0.5, -a.advance / 2, middle, a.wide - a.advance / 2], 'the other way');
+	// Upright: in the middle of its line, 0.15 below the top of its place, which is 0.9 high.
+	const stands = (glyph: string | number) => { const { advance, wide } = box(glyph); return [-advance / 2, 0.3 - 0.5, wide - advance / 2, 0.3]; };
+	near(edges('\u3042', { upright }), stands('\u3042'), 'a letter');
+	near(edges('\u3001', { upright }), stands(font.table('maxp')!.getUint16(4) - 1), 'a comma, in its form for columns');
+	near(edges('\u3002', { upright }), stands('\ufe12'), 'a full stop, which has a character of its own for columns');
+	near(edges('\u300c', { upright }), edges('\u300c'), 'a bracket without such a form lies on its side');
+	near([edges('\u3042\u3042', { upright })[1]!], [0.9 - 0.9 - 0.15 - 0.5], 'the next one is below');
+	near(edges('\u3042\n', { upright, align: 'bottom' }).slice(1, 2), [-0.2], 'an empty line');
+	assert.equal(createColumnGeometry(font, '').indices.length, 0);
+});
+
+test("appleRules follows morx, kerx and ankr; placeMarks puts marks by the shape of letters", () => {
+	const shape = shaperOf(parseFont(inflated(APPLE)), [appleRules]);
+	for (const [line, want] of APPLE_LINES) assert.deepEqual(placed(shape(line as string)), want, line as string);
+	const font = parseFont(inflated(TINY)), bare = { ...font, table: (tag: string) => (tag === 'GPOS' ? undefined : font.table(tag)) };
+	for (const [line, want] of MARKS) placed(shaperOf(bare, [arabic, placeMarks])(line as string)).flat().forEach((v, i) => assert.ok(Math.abs((v as number) - (want as number[][]).flat()[i]!) <= 1, `${line} at ${i}: ${v}`));
+	// A font that says where marks go is left alone.
+	assert.deepEqual(shaperOf(font, [arabic, placeMarks])('\u0628\u064e'), shaperOf(font, [arabic])('\u0628\u064e'));
+});
+
+test('atStyle(): outlines, widths, pairs and swapped glyphs of a variable font at any style', () => {
+	for (const [axes, line, boxes] of VARY_LINES as unknown as [Record<string, number>, unknown[], number[][]][]) {
+		const font = parseFont(inflated(VARY), undefined, atStyle(axes)), got = placed(shaperOf(font)('ab2'));
+		line.flat().forEach((v, i) => assert.ok(Math.abs((v as number) - (got.flat()[i] as number)) <= 1, `${JSON.stringify(axes)}: ${JSON.stringify(got)}, not ${JSON.stringify(line)}`));
+		['a', '2'].forEach((c, k) => {
+			const points = font.glyph(c, 16).outlines.flat(), at = (i: 0 | 1, best: (...n: number[]) => number) => best(...points.map((p) => p[i])) * 1000;
+			[at(0, Math.min), at(1, Math.min), at(0, Math.max), at(1, Math.max)].forEach((v, i) => assert.ok(Math.abs(v - boxes[k]![i]!) <= 1.01, `${JSON.stringify(axes)} ${c}: ${v}, not ${boxes[k]![i]}`));
+		});
+		if ((line[1] as number[])[0] === 2) assert.ok(Math.abs(kerningOf(font)!(1, 2) * 1000 - (line[1] as number[])[1]! + font.glyph('a').advance * 1000) <= 1.01, 'kerningOf() goes along');
+	}
+	assert.deepEqual(parseFont(inflated(VARY)).glyph('a'), parseFont(inflated(VARY), undefined, atStyle({})).glyph('a'), 'the default is the default');
+});
+
+test('readCFF, kerningOf() and visualOrder(): PostScript outlines, pairs of letters, and right-to-left lines', () => {
+	const near = (got: number, want: number, eps = 1e-6) => assert.ok(Math.abs(got - want) < eps, `${got} is not ${want}`);
+	const num = (n: number): number[] => [28, ...b16(n)], list = (items: number[][]): number[] => (items.length ? [...b16(items.length), 2, ...b16(...items.reduce((o, d) => [...o, o.at(-1)! + d.length], [1])), ...items.flat()] : b16(0));
+	// Glyph 1, a 700 square with a 300 square hole: a width, hints and a mask, lines along the axes, a routine. Glyph 2: a circle of radius 100 in four curves.
+	const routine = [...num(300), ...num(300), ...num(-300), 7, 11];
+	const ring = [...num(20), ...num(0), ...num(10), 1, ...num(5), ...num(10), 19, 0xc0, ...num(100), ...num(0), 21, ...num(700), ...num(700), ...num(-700), 6, ...num(200), ...num(-500), 21, ...num(-107), 10, 14];
+	const disc = [...num(0), 22, ...[55, 45, 45, 55, 55, 45, -45, -55, -55, -45, -45, -55, -55, -45, 45, 55].flatMap(num), 30, 14];
+	const programs = list([[14], ring, disc]), start = [1, 0, 4, 2, ...list([[65]])];
+	const top = (a: number, b: number): number[] => [...num(a), 17, ...num(4), ...num(b), 18], fixed = [...list([top(0, 0)]), ...list([]), ...list([])], from = start.length + fixed.length;
+	const cff = [...start, ...list([top(from, from + programs.length)]), ...list([]), ...list([]), ...programs, ...num(4), 19, ...list([routine])];
+	const kerns = { cmap: [...b16(0, 1, 3, 10), ...b32(12), ...b16(12, 0), ...b32(28, 0, 1, 65, 66, 1)], head: [...Array(18).fill(0), ...b16(1000), ...Array(34).fill(0)], hhea: [...Array(4).fill(0), ...b16(800, -200), ...Array(26).fill(0), ...b16(1)], hmtx: b16(800, 0) };
+	const base = Object.entries(kerns) as Array<[string, number[]]>, otf = sfnt(0x4f54544f, [['CFF ', cff], ...base]);
+	const font = parseFont(otf, readCFF);
+	assert.deepEqual(font.glyph('A').outlines, [[[0.1, 0], [0.8, 0], [0.8, 0.7], [0.1, 0.7]], [[0.3, 0.2], [0.3, 0.5], [0.6, 0.5], [0.6, 0.2]]]);
+	const [round] = font.glyph('B', 16).outlines, area = round!.reduce((sum, p, i) => { const q = round![(i + 1) % round!.length]!; return sum + (p[0] * q[1] - q[0] * p[1]) / 2; }, 0);
+	near(Math.abs(area), Math.PI / 100, 1e-4);
+	assert.throws(() => parseFont(otf), /readCFF/);
+
+	// The older table: A then B, closer by 80. The newer one: by pairs, then by kinds of letters, the first that knows A having the say.
+	const kern = b16(0, 1, 0, 20, 1, 1, 0, 0, 0, 1, 2, -80);
+	const spacing = (tables: Array<[string, number[]]>) => kerningOf(parseFont(sfnt(0x4f54544f, [['CFF ', cff], ...base, ...tables]), readCFF));
+	const old = spacing([['kern', kern]]);
+	near(old(1, 2), -0.08);
+	assert.equal(old(2, 1), 0);
+	const cover = b16(1, 1, 1), one = b16(1, 18, 4, 0, 1, 12, 1, 2, -50), byPair = [...one, ...cover];
+	const byKind = [...b16(2, 32, 5, 0, 38, 46, 2, 2), ...b16(0, 0, 0, 0, 0, 0, 9, -30), ...cover, ...b16(1, 1, 1, 1), ...b16(2, 1, 2, 3, 1)];
+	const lookups = [...b16(1, 4), ...b16(2, 0, 2, 10, 10 + byPair.length), ...byPair, ...byKind], features = [...b16(1), ...[...'kern'].map((c) => c.charCodeAt(0)), ...b16(8, 0, 1, 0)];
+	const modern = spacing([['GPOS', [...b16(1, 0, 0, 10, 10 + features.length), ...features, ...lookups]], ['kern', kern]]);
+	near(modern(1, 2), -0.05);
+	near(modern(1, 3), -0.03);
+	assert.deepEqual([modern(1, 1), modern(2, 2)], [0, 0]);
+	const wide = (kern?: (l: number, r: number) => number) => { const { min, max } = createTextGeometry(font, 'AA', kern ? { kern } : {}).bounds; return max[0] - min[0]; };
+	near(wide() - wide(() => -0.1), 0.08);
+
+	assert.deepEqual(['שלום 12.5 (abc)', 'abc שלום 123 def', '(שלום)!', 'a-b 1.5\nאב'].map(visualOrder), ['(abc) 12.5 םולש', 'abc 123 םולש def', '!(םולש)', 'a-b 1.5\nבא']);
+	assert.equal(visualOrder('שָׁלוֹם'), 'םוֹלשָׁ', 'points stay on their letters');
+});
+
+test('traceTextGeometry(): follows the edges of what is drawn', () => {
+	// A canvas whose every text is a ring, 40 and 20 pixels across, and a touching pair of squares.
+	const canvas = { width: 0, height: 0, getContext: () => ({ measureText: () => ({ width: 100 }), fillText() {}, getImageData: (_x: number, _y: number, w: number, h: number) => {
+		const data = new Uint8ClampedArray(w * h * 4);
+		for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+			const r = Math.hypot(x + 0.5 - 40, y + 0.5 - 50), soft = (d: number) => Math.min(1, Math.max(0, d + 0.5));
+			data[(y * w + x) * 4 + 3] = 255 * Math.max(soft(20 - r) * soft(r - 10), +(x >= 80 && x < 90 && y >= 10 && y < 20), +(x >= 90 && x < 100 && y >= 20 && y < 30));
+		}
+		return { data };
+	} }) } as unknown as HTMLCanvasElement;
+	const g = traceTextGeometry('x', { canvas, resolution: 100, size: 1, depth: 0.5 });
+	let volume = 0;
+	const p = (i: number) => g.positions.subarray(g.indices[i]! * 3, g.indices[i]! * 3 + 3), edges = new Map<string, number>(), key = (v: Float32Array) => [...v].map((n) => Math.round(n * 1e5)).join();
+	for (let t = 0; t < g.indices.length; t += 3) {
+		const [a, b, c] = [p(t), p(t + 1), p(t + 2)] as [Float32Array, Float32Array, Float32Array];
+		volume += (a[0]! * (b[1]! * c[2]! - b[2]! * c[1]!) + a[1]! * (b[2]! * c[0]! - b[0]! * c[2]!) + a[2]! * (b[0]! * c[1]! - b[1]! * c[0]!)) / 6;
+		for (const [q, r] of [[a, b], [b, c], [c, a]] as const) { const [x, y] = [key(q), key(r)]; edges.set(x < y ? x + y : y + x, (edges.get(x < y ? x + y : y + x) ?? 0) + (x < y ? 1 : -1)); }
+	}
+	const want = (Math.PI * (400 - 100) + 200) / 1e4 / 2;
+	assert.ok(Math.abs(volume - want) < 0.01 * want, `${volume} is not ${want}`);
+	assert.ok([...edges.values()].every((n) => !n), 'closed');
+	// 140 pixels wide with its margins, so x = 40 is 0.3 left of the middle; y grows upward.
+	assert.ok(Math.abs(g.bounds.min[0] - (20 - 70) / 100) < 1e-3 && Math.abs(g.bounds.max[1] - 0.4) < 1e-3, `${g.bounds.min} ${g.bounds.max}`);
+	assert.ok(g.indices.length / 3 < 900, `${g.indices.length / 3} triangles`);
+});
+
+test('exportGLB(): a scene comes back through loadGLB() as it was', async () => {
+	const backend = new HeadlessMockBackend();
+	const renderer = new Renderer({ backend });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const pixels = Uint8Array.from({ length: 5 * 3 * 4 }, (_, i) => (i * 37) % 256);
+	const picture = uploadTexture(scene, renderer, 'Picture', { width: 5, height: 3, format: 'rgba8unorm-srgb', data: pixels, wrapS: 'clamp-to-edge', magFilter: 'nearest' });
+	const rough = uploadTexture(scene, renderer, 'Rough', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([1, 100, 3, 255]) });
+	const metal = uploadTexture(scene, renderer, 'Metal', { width: 1, height: 1, format: 'rgba8unorm', data: new Uint8Array([4, 5, 200, 255]) });
+	const box = uploadGeometry(scene, renderer, 'Box', createBoxGeometry(1));
+	const mesh = (name: string, material: MaterialData, more: Partial<MeshAttachment> = {}, geometry = box) =>
+		new SceneNode({ name, attachment: { kind: 'mesh', geometry, material: registerMaterial(scene, name, material), castShadow: true, receiveShadow: true, ...more } });
+	const group = new SceneNode({ name: 'Group', position: [1, 2, 3], quaternion: quatFromAxisAngle([0, 0, 0, 1], [0, 1, 0], 0.7), scale: [2, 2, 2] });
+	scene.add(group);
+	group.add(mesh('Pbr', pbrMaterial({ baseColor: [0.5, 0.25, 0.125, 1], metallic: 0.5, roughness: 0.75, baseColorTexture: picture, roughnessTexture: rough, metalnessTexture: metal, emissiveFactor: [4, 2, 0], doubleSided: true, textureTransforms: { baseColor: { offset: [0.5, 0.25], scale: [2, 3] } } })));
+	group.add(mesh('Cut', unlitMaterial({ alphaMode: 'mask', alphaCutoff: 0.25 })));
+	group.add(mesh('Glass', physicalMaterial({ transmission: 0.875, ior: 1.25, thickness: 0.5, clearcoat: 1, clearcoatRoughness: 0.25, sheen: 0.5, sheenColor: [1, 0.5, 0], attenuationDistance: Infinity })));
+	const spots = composeInstanceMatrices([{ position: [1, 0, 0] }, { position: [0, 5, 0], scale: [2, 3, 4] }]);
+	group.add(mesh('Many', pbrMaterial({}), { instances: spots }));
+	group.add(mesh('Lines', unlitMaterial({}), {}, uploadGeometry(scene, renderer, 'Lines', lineGeometry([0, 0, 0, 1, 0, 0, 1, 1, 0], 'loop'))));
+	const hidden = mesh('Hidden', pbrMaterial({}));
+	hidden.visible = false;
+	group.add(hidden);
+	// A skinned, morphing triangle with 8 joints a vertex, and a clip that moves it.
+	const joint = new SceneNode({ name: 'Joint', position: [0, 1, 0] });
+	group.add(joint);
+	const tri: GeometryData = {
+		positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), indices: new Uint16Array([0, 1, 2]), bounds: { min: [0, 0, 0], max: [1, 1, 0] },
+		colors: Float32Array.from({ length: 12 }, (_, i) => i / 16), joints: new Uint16Array(24), weights: Float32Array.from({ length: 24 }, (_, i) => (i % 8 === 0 ? 0.75 : i % 8 === 4 ? 0.25 : 0)),
+		morphTargets: [{ name: 'smile', positions: new Float32Array([0, 0, 1, 0, 0, 0, 0, 0, 0]) }],
+	};
+	const inverse = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1]);
+	const skinned = mesh('Skinned', pbrMaterial({ vertexColors: true }), { skin: { joints: [joint], inverseBindMatrices: inverse }, morphWeights: new Float32Array([0.5]) }, uploadGeometry(scene, renderer, 'Tri', tri));
+	group.add(skinned);
+	const times = new Float32Array([0, 0.5, 2]);
+	const clip = { name: 'Move', duration: 2, tracks: [
+		{ target: joint, path: 'translation' as const, times, values: new Float32Array([0, 1, 0, 0, 2, 0, 0, 1, 0]), interpolation: 'LINEAR' as const },
+		{ target: skinned, path: 'weights' as const, times, values: new Float32Array([0, 1, 0]), interpolation: 'STEP' as const },
+	] };
+	// Lights: aimed at a point of the world from inside a turned group, and along a direction of the node's own.
+	const spot = new SceneNode({ name: 'Spot', position: [0, 3, 1], attachment: { kind: 'spot-light', color: [1, 0.5, 0.25], intensity: 8, castShadow: false, target: [4, 0, -2], angle: 0.5, penumbra: 0.25, range: 20 } });
+	group.add(spot);
+	scene.add(new SceneNode({ name: 'Sun', position: [5, 5, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 2, castShadow: false, direction: [0, 0, 1] } }));
+	scene.add(new SceneNode({ name: 'Sky', attachment: { kind: 'ambient-light', color: [1, 1, 1], intensity: 1 } }));
+	scene.add(new SceneNode({ name: 'Eye', position: [0, 0, 9], attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 50, reverseZ: true } }));
+	group.add(new SceneNode({ name: 'Plan', attachment: { kind: 'camera', fovRad: 1, near: 1, far: 20, reverseZ: true, ortho: { halfHeight: 3 } } }));
+
+	const said: string[] = [];
+	const bytes = await exportGLB(scene.root, { animations: [clip], onWarning: (m) => said.push(m) });
+	assert.deepEqual(said, ['glTF has no ambient lights']);
+	const { json } = parseGLB(bytes.buffer as ArrayBuffer) as { json: Record<string, any> };
+	assert.deepEqual(json['cameras'].map((c: any) => c.type).sort(), ['orthographic', 'perspective']);
+	assert.equal(json['images'].length, 2, 'the picture, and roughness and metalness as one');
+	assert.ok(json['bufferViews'].every((v: any) => v.byteOffset % 4 === 0));
+	assert.equal(new Set(json['meshes'].slice(0, 4).map((m: any) => m.primitives[0].attributes.POSITION)).size, 1, 'meshes share the box');
+
+	using back = new SceneGraph();
+	const got = await loadGLB(bytes.buffer as ArrayBuffer, back, renderer);
+	assert.deepEqual(got.warnings, []);
+	back.root.updateWorldMatrices();
+	const find = (name: string, n: SceneNode = got.root): SceneNode | undefined => (n.name === name ? n : n.children.map((c) => find(name, c)).find(Boolean));
+	const at = (name: string) => find(name)!.attachment as MeshAttachment;
+	const close = (a: ArrayLike<number>, b: ArrayLike<number>, what: string) => assert.ok(a.length === b.length && Array.from(a).every((v, i) => Math.abs(v - b[i]!) < 1e-5), `${what}: ${Array.from(a)} is not ${Array.from(b)}`);
+	close(find('Group')!.worldMatrix, group.worldMatrix, 'group');
+	assert.equal(find('Hidden'), undefined);
+	const pbr = at('Pbr').material.value;
+	assert.deepEqual([pbr.baseColor, pbr.metallic, pbr.roughness, pbr.emissiveFactor, pbr.doubleSided], [[0.5, 0.25, 0.125, 1], 0.5, 0.75, [4, 2, 0], true]);
+	assert.deepEqual([pbr.textureTransforms!.baseColor!.offset, pbr.textureTransforms!.baseColor!.scale], [[0.5, 0.25], [2, 3]]);
+	const image = pbr.baseColorTexture!.value;
+	assert.deepEqual([image.width, image.height, image.wrapS, image.wrapT, image.magFilter, [...image.data]], [5, 3, 'clamp-to-edge', 'repeat', 'nearest', [...pixels]]);
+	assert.deepEqual([...pbr.metallicRoughnessTexture!.value.data], [255, 100, 200, 255]);
+	const cut = at('Cut').material.value;
+	assert.deepEqual([cut.shading, cut.alphaMode, cut.alphaCutoff], ['unlit', 'mask', 0.25]);
+	const glass = at('Glass').material.value;
+	assert.deepEqual([glass.shading, glass.transmission, glass.ior, glass.thickness, glass.clearcoat, glass.clearcoatRoughness, glass.sheenColor], ['physical', 0.875, 1.25, 0.5, 1, 0.25, [0.5, 0.25, 0]]);
+	close(at('Many').instances!, spots, 'instances');
+	assert.deepEqual([at('Lines').geometry.value.topology, [...at('Lines').geometry.value.indices]], ['lines', [0, 1, 1, 2, 2, 0]]);
+	close(at('Glass').geometry.value.positions, box.value.positions, 'box');
+	close(at('Glass').geometry.value.uvs!, box.value.uvs!, 'uvs');
+	const skin = at('Skinned'), g = skin.geometry.value;
+	close(g.colors!, tri.colors!, 'colors');
+	close(g.weights!, tri.weights!, 'weights');
+	assert.deepEqual([skin.skin!.joints[0]!.name, [...skin.skin!.inverseBindMatrices!], [...skin.morphWeights!], g.morphTargets![0]!.name, [...g.morphTargets![0]!.positions!]], ['Joint', [...inverse], [0.5], 'smile', [0, 0, 1, 0, 0, 0, 0, 0, 0]]);
+	const [move] = got.animations;
+	assert.deepEqual([move!.name, move!.duration, move!.tracks.map((t) => [(t.target as SceneNode).name, t.path, t.interpolation, [...t.values]])], ['Move', 2, [['Joint', 'translation', 'LINEAR', [0, 1, 0, 0, 2, 0, 0, 1, 0]], ['Skinned', 'weights', 'STEP', [0, 1, 0]]]]);
+	// Each light shines the same way through the world as it did.
+	const shines = (n: SceneNode): number[] => { const m = n.worldMatrix, l = Math.hypot(m[8]!, m[9]!, m[10]!); return [-m[8]! / l, -m[9]! / l, -m[10]! / l]; };
+	const [spotBack, sunBack] = ['Spot', 'Sun'].map((n) => got.lights.find((l) => l.name.startsWith(n))!) as [SceneNode, SceneNode];
+	const w = spot.worldMatrix, way = [4 - w[12]!, 0 - w[13]!, -2 - w[14]!], far = Math.hypot(...way);
+	close(shines(spotBack), way.map((v) => v / far), 'spot');
+	close(shines(sunBack), [0, 0, 1], 'sun');
+	const lamp = spotBack.attachment as SpotLightAttachment;
+	close([lamp.angle!, lamp.penumbra!, lamp.range!, lamp.intensity, ...lamp.color], [0.5, 0.25, 20, 8, 1, 0.5, 0.25], 'lamp');
+
+	// Cameras: ready to render through, where they were.
+	assert.deepEqual(got.cameras.map((c) => c.name).sort(), ['Eye', 'Plan']);
+	const [eye, plan] = ['Eye', 'Plan'].map((n) => got.cameras.find((c) => c.name === n)!) as [SceneNode, SceneNode];
+	assert.deepEqual(eye.attachment, { kind: 'camera', fovRad: 1, near: 0.1, far: 50, reverseZ: true });
+	assert.deepEqual((plan.attachment as { ortho?: object }).ortho, { halfHeight: 3 });
+	close([...eye.worldMatrix.subarray(12, 15)], [0, 0, 9], 'eye');
+	assert.ok(renderer.render(back, eye, 1).drawCalls > 0);
+
+	assert.equal((await exportGLB(new SceneNode({ name: 'Nothing' }))).length % 4, 0, 'an empty node is a valid file');
+});
+
+test('createLabels(): elements follow their nodes, hidden when behind, off screen, covered or on a hidden node', () => {
+	const g = globalThis as { getComputedStyle?: unknown }, saved = g.getComputedStyle;
+	g.getComputedStyle = () => ({ position: 'static' });
+	try {
+		const held: object[] = [];
+		const element = () => { const e = { style: {} as Record<string, string>, remove: () => void held.splice(held.indexOf(e), 1) }; return e; };
+		const container = { style: {} as Record<string, string>, clientWidth: 200, clientHeight: 100, append: (e: object) => void held.push(e) };
+		const scene = new SceneGraph();
+		const cam = new SceneNode({ name: 'Cam', position: [0, 0, 10], attachment: { kind: 'camera', fovRad: Math.PI / 2, near: 0.1, far: 100, reverseZ: true } });
+		scene.add(cam);
+		const nodes = ([[0, 0, 0], [5, 5, 0], [0, 0, 20], [30, 0, 0], [0, 0, 5]] as [number, number, number][]).map((position, i) => new SceneNode({ name: `${i}`, position }));
+		nodes.forEach((n) => scene.add(n));
+		let block = false;
+		const labels = createLabels(container as never, (p) => block && p[0] === 0);
+		const els = nodes.map((n) => { const e = element(); labels.add(n, e as never); return e; });
+		scene.update();
+		labels.update(cam);
+		assert.equal(container.style['position'], 'relative');
+		assert.deepEqual(els.map((e) => e.style['visibility']), ['', '', 'hidden', 'hidden', '']);
+		assert.equal(els[0]!.style['transform'], 'translate(100.00px, 50.00px) translate(-50%, -50%)');
+		assert.equal(els[1]!.style['transform'], 'translate(125.00px, 25.00px) translate(-50%, -50%)');
+		assert.ok(+els[4]!.style['zIndex']! > +els[0]!.style['zIndex']!, 'the nearer one is on top');
+		block = true;
+		nodes[1]!.visible = false;
+		labels.update(cam);
+		assert.deepEqual(els.map((e) => e.style['visibility']), ['hidden', 'hidden', 'hidden', 'hidden', 'hidden']);
+		labels.remove(nodes[0]!);
+		assert.equal(held.length, 4);
+		labels.dispose();
+		assert.equal(held.length, 0);
+	} finally {
+		g.getComputedStyle = saved;
+	}
+});
+
 test('Points with a positive size shrink with distance; 1 pixel wide WebGPU points become quads: layouts step once a point', async () => {
 	const descs: Array<Record<string, unknown>> = [];
 	const dev: GPUDeviceLike = {
@@ -8337,6 +9180,7 @@ test('Demo site routes: the showcase, /primitives/, /rendering/ and /animation/<
 	assert.equal(rend.href('primitives'), '/ather3d/primitives/');
 	assert.equal(at('/ather3d/animation/smooth/').href('rendering'), '/ather3d/rendering/');
 	assert.equal(at('/ather3d/animation/rendering/').id, undefined, 'rendering is not an animation route');
+	for (const id of ['file-formats', 'particles', 'letters', 'splats'] as const) assert.deepEqual([at(`/ather3d/${id}/`).id, root.href(id), at(`/ather3d/animation/${id}/`).id], [id, `/ather3d/${id}/`, undefined], id);
 	assert.equal(deviceTestHref(at('/ather3d/animation/smooth/', '?backend=webgl2'), true), '/ather3d/device-test/', 'a page of its own, not a route');
 	const local = currentRoute({ pathname: '/examples/browser-demo.html', search: '?demo=primitives' }, false);
 	assert.equal(local.id, 'primitives');
@@ -9801,6 +10645,46 @@ test('Basic shapes: closed where they should be, faces and normals outward, imag
 		['lathe, a closed ring', createLatheGeometry([[1, 0], [2, 0], [2, 1], [1, 1], [1, 0]], 96), Math.PI * 3],
 		['lathe, a cup with an inside', createLatheGeometry([[0, 0], [1, 0], [1, 1], [0.9, 1], [0.9, 0.1], [0, 0.1]], 96), Math.PI * (1 - 0.81 * 0.9)],
 	];
+	// Extrusions: a hollow outline in either direction, holes, and random star shapes full of holes.
+	const L = [[0, 0], [3, 0], [3, 1], [1, 1], [1, 3], [0, 3]] as [number, number][];
+	const ringOf = (x: number, y: number, r: number, n: number): [number, number][] => Array.from({ length: n }, (_, i) => [x + r * Math.cos((i / n) * Math.PI * 2), y + r * Math.sin((i / n) * Math.PI * 2)]);
+	const polygon = (r: number, n: number) => (n / 2) * r * r * Math.sin((2 * Math.PI) / n);
+	solids.push(
+		['extrusion', createExtrudeGeometry(L, { depth: 2 }), 10],
+		['extrusion, listed clockwise', createExtrudeGeometry([...L].reverse(), { depth: 2 }), 10],
+		['extrusion with a hole', createExtrudeGeometry([[0, 0], [4, 0], [4, 4], [0, 4]], { holes: [[[1, 1], [3, 1], [3, 3], [1, 3]]] }), 12],
+		['extrusion with windows', createExtrudeGeometry([[0, 0], [9, 0], [9, 4], [0, 4]], { holes: [1, 4, 7].map((x) => [[x, 1], [x + 1, 1], [x + 1, 3], [x, 3]] as [number, number][]) }), 30],
+		// Beveled: each layer is the outline moved inward, so a square's volume is known.
+		['flat bevel', createExtrudeGeometry([[0, 0], [2, 0], [2, 2], [0, 2]], { depth: 1, bevel: bevelEdges(0.25, 1) }), 4 * 0.5 + 2 * (0.25 / 3) * (4 + 2.25 + 3)],
+		['round bevel', createExtrudeGeometry([[0, 0], [2, 0], [2, 2], [0, 2]], { depth: 1, bevel: bevelEdges(0.25, 32) }), 4 * 0.5 + 2 * 0.25 * (1.5 ** 2 + 2 * 1.5 * 0.5 * (Math.PI / 4) + 0.5 ** 2 * (2 / 3))],
+		['beveled hole', createExtrudeGeometry([[0, 0], [4, 0], [4, 4], [0, 4]], { depth: 1, holes: [[[1, 1], [3, 1], [3, 3], [1, 3]]], bevel: bevelEdges(0.2, 1) }), 12 * 0.6 + 2 * ((0.2 / 6) * (12 + 4 * (3.8 ** 2 - 2.2 ** 2) + 3.6 ** 2 - 2.4 ** 2))],
+		['tube', createTubeGeometry([[0, 0, 0], [0, 0, 5]], 0.5, 96), Math.PI * 0.25 * 5],
+		['tapering tube', createTubeGeometry(Array.from({ length: 65 }, (_, i) => [i / 16, 0, 0] as [number, number, number]), (t) => 1 - t / 2, 96), (Math.PI * 4 * (1 + 0.5 + 0.25)) / 3],
+		['closed tube', createTubeGeometry(ringOf(0, 0, 3, 96).map(([x, y]) => [x, y, 0]), 0.5, 48, true), 2 * Math.PI ** 2 * 3 * 0.25],
+	);
+	let seed = 7;
+	const chance = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+	for (let round = 0; round < 25; round++) {
+		const holes: [number, number][][] = [];
+		let volume = 0;
+		const n = 8 + Math.floor(chance() * 40), radii = Array.from({ length: n }, () => 6 + chance() * 5);
+		const outline = radii.map((r, i) => [r * Math.cos((i / n) * Math.PI * 2), r * Math.sin((i / n) * Math.PI * 2)] as [number, number]);
+		radii.forEach((r, i) => (volume += (r * radii[(i + 1) % n]! * Math.sin((2 * Math.PI) / n)) / 2));
+		for (let x = -2; x <= 2; x += 2) for (let y = -2; y <= 2; y += 2) {
+			const sides = 3 + Math.floor(chance() * 9), r = 0.3 + chance() * 0.6;
+			holes.push(ringOf(x * 0.98, y * 0.98, r, sides));
+			volume -= polygon(r, sides);
+		}
+		solids.push([`random extrusion ${round}`, createExtrudeGeometry(outline, { holes }), volume]);
+		// Too big a bevel is made smaller, not turned inside out: the shape stays closed and inside the plain one.
+		const beveled = createExtrudeGeometry(outline, { holes, bevel: bevelEdges(5, 3) }), m = measure(beveled);
+		assert.equal(m.open, 0, `random bevel ${round} has no gaps`);
+		assert.ok(m.volume > 0 && m.volume < volume && m.facing > 0.5, `random bevel ${round}: ${m.volume} of ${volume}, ${m.facing}`);
+	}
+	// A path that climbs as it goes round comes back turned: no gap, and no sudden twist at the seam.
+	const knot = Array.from({ length: 512 }, (_, i) => { const a = (i / 512) * Math.PI * 2; return [(2 + Math.cos(3 * a)) * Math.cos(2 * a), (2 + Math.cos(3 * a)) * Math.sin(2 * a), Math.sin(3 * a)] as [number, number, number]; });
+	const knotLength = knot.reduce((sum, p, i) => sum + Math.hypot(...p.map((v, k) => v - knot[(i + 1) % 512]![k]!)), 0);
+	solids.push(['knot', createTubeGeometry(knot, 0.2, 48, true), Math.PI * 0.04 * knotLength]);
 	for (const [name, g, volume] of solids) {
 		const m = measure(g);
 		near(m.volume, volume, 0.01, `${name} volume`);
@@ -9826,6 +10710,28 @@ test('Basic shapes: closed where they should be, faces and normals outward, imag
 		const top = p.reduce((best, _, i) => (i % 3 === 1 && p[i]! > p[best]! ? i : best), 1), bottom = p.reduce((best, _, i) => (i % 3 === 1 && p[i]! < p[best]! ? i : best), 1);
 		assert.ok(uv[((top - 1) / 3) * 2 + 1]! < uv[((bottom - 1) / 3) * 2 + 1]!, `${name}: V 0 is at the top`);
 	}
+	// A flat extrusion faces +Z; a round one is smooth, a square one is not; an open tube has two rims.
+	const flat = createExtrudeGeometry(L, { depth: 0 });
+	near(measure(flat).area, 5, 1e-6, 'flat area');
+	assert.ok(flat.normals.every((v, i) => v === (i % 3 === 2 ? 1 : 0)) && flat.uvs!.every((v) => v >= 0 && v <= 1));
+	assert.ok(createExtrudeGeometry(ringOf(0, 0, 1, 48)).normals.some((v, i) => i % 3 === 0 && Math.abs(v - 1) < 1e-6), 'round sides are smooth');
+	assert.ok(createExtrudeGeometry([[0, 0], [1, 0], [1, 1], [0, 1]]).normals.every((v) => v === 0 || Math.abs(v) === 1), 'square ones are not');
+	assert.deepEqual(createExtrudeGeometry([[0, 0], [2, 0], [2, 2], [0, 2]], { depth: 1, bevel: bevelEdges(0.25) }).bounds, { min: [0, 0, 0], max: [2, 2, 1] }, 'a bevel keeps the size');
+	assert.equal(measure(createTubeGeometry([[0, 0, 0], [1, 0, 0]], 0.1, 12, false, true)).open, 24);
+	assert.throws(() => createTubeGeometry([[1, 1, 1], [1, 1, 1]]), /at least 2 points/);
+	// A smooth path goes through its points, evenly spaced ones on a line stay there, and a closed one comes round.
+	const through = [[0, 0, 0], [1, 2, 0], [4, 2, 1], [4, 0, 0]] as [number, number, number][];
+	const path = smoothPath(through, 10);
+	assert.equal(path.length, 31);
+	through.forEach((p, i) => assert.ok(Math.hypot(...p.map((v, k) => v - path[i * 10]![k]!)) < 1e-9));
+	assert.ok(smoothPath([[0, 0, 0], [1, 0, 0], [2, 0, 0]], 4).every((p, i) => Math.abs(p[0] - i / 4) < 1e-9 && p[1] === 0));
+	assert.equal(smoothPath(through, 10, true).length, 40);
+	// Line drawings: a box has 12 edges and 18 with its faces' diagonals; a cylinder's outline is its two rims.
+	const segments = (g: GeometryData) => g.indices.length / 2;
+	const cube = createBoxGeometry(1);
+	assert.deepEqual([segments(edgesGeometry(cube)), segments(edgesGeometry(cube, 0)), segments(boxEdgesGeometry(cube.bounds)), segments(edgesGeometry(createCylinderGeometry(1, 1, 1, 32))), segments(edgesGeometry(createPlaneGeometry()))], [12, 18, 12, 64, 4]);
+	assert.deepEqual([boxEdgesGeometry(cube.bounds).bounds, segments(gridGeometry(4, 8)), gridGeometry(4, 8).bounds], [cube.bounds, 18, { min: [-2, 0, -2], max: [2, 0, 2] }]);
+	assert.deepEqual([...axesGeometry(2).colors!.subarray(8, 12)], [0, 1, 0, 1]);
 	// A bend of 10° is smoothed and one of 90° is not; `crease` decides.
 	const verts = (g: GeometryData) => g.positions.length / 3;
 	const bend: Array<[number, number]> = [[1, 2], [1, 1], [1.17, 0]];
@@ -10501,4 +11407,999 @@ test('OBJ and MTL: polygons, indices, smoothing, colors, lines, materials and te
 	const stop = new AbortController();
 	stop.abort(new Error('stopped'));
 	await assert.rejects(() => buildOBJ('v 0 0 0', 'x.obj', scene, renderer, { signal: stop.signal }), /stopped/);
+});
+
+/** What a reader makes of a file, with what it warns of. */
+const readModel = async (format: ModelReader, file: Uint8Array | string, files: Record<string, Uint8Array> = {}): Promise<Model & { said: string[] }> => {
+	const said: string[] = [], source: ModelSource = { read: async (name) => files[name] ?? assert.fail(`asked for ${name}`), warn: (m) => void said.push(m), subdivide: 2 };
+	return { ...(await format(typeof file === 'string' ? new TextEncoder().encode(file) : file, source)), said };
+};
+/** Bytes from numbers, each of a kind: `u8 1`, `u16 2`, `f32 0.5`, or text. */
+const packBytes = (...parts: (string | Uint8Array | readonly ['u8' | 'u16' | 'u32' | 'i32' | 'i64' | 'f32' | 'f64', ...number[]])[]): Uint8Array => {
+	const out: number[] = [];
+	for (const part of parts) {
+		if (typeof part === 'string') out.push(...new TextEncoder().encode(part));
+		else if (part instanceof Uint8Array) for (const b of part) out.push(b);
+		else for (const x of part.slice(1) as number[]) {
+			const v = new DataView(new ArrayBuffer(8)), kind = part[0];
+			if (kind === 'f32') v.setFloat32(0, x, true); else if (kind === 'f64') v.setFloat64(0, x, true); else if (kind === 'i64') v.setBigInt64(0, BigInt(x), true); else v.setInt32(0, x, true);
+			for (let i = 0; i < +kind.slice(1) / 8; i++) out.push(v.getUint8(i));
+		}
+	}
+	return new Uint8Array(out);
+};
+/** A zip archive: `packed` files are deflated. */
+const zipOf = (files: Record<string, string | Uint8Array>, packed = true): Uint8Array => {
+	const local: Uint8Array[] = [], index: Uint8Array[] = [];
+	let at = 0;
+	for (const [name, content] of Object.entries(files)) {
+		const raw = typeof content === 'string' ? new TextEncoder().encode(content) : content, data = packed ? deflateSync(raw).slice(2, -4) : raw, how = packed ? 8 : 0, length = new TextEncoder().encode(name).length;
+		const one = packBytes(['u32', 0x04034b50], ['u16', 20, 0, how, 0, 33], ['u32', 0, data.length, raw.length], ['u16', length, 0], name, data);
+		index.push(packBytes(['u32', 0x02014b50], ['u16', 20, 20, 0, how, 0, 33], ['u32', 0, data.length, raw.length], ['u16', length, 0, 0, 0, 0], ['u32', 0, at], name));
+		local.push(one);
+		at += one.length;
+	}
+	const all = packBytes(...index);
+	return packBytes(...local, all, ['u32', 0x06054b50], ['u16', 0, 0, index.length, index.length], ['u32', all.length, at], ['u16', 0]);
+};
+const boxOf = (m: Model): number[] => {
+	const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+	m.root.updateWorldMatrices();
+	for (const { node, geometry: { positions: p } } of m.meshes) for (let i = 0; i < p.length; i += 3) for (let k = 0; k < 3; k++) {
+		const w = node.worldMatrix, x = w[k]! * p[i]! + w[4 + k]! * p[i + 1]! + w[8 + k]! * p[i + 2]! + w[12 + k]!;
+		(lo[k] = Math.min(lo[k]!, x)), (hi[k] = Math.max(hi[k]!, x));
+	}
+	return [...lo, ...hi];
+};
+const near = (a: ArrayLike<number>, b: ArrayLike<number>, what: string, by = 1e-4): void => {
+	assert.equal(a.length, b.length, what);
+	for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i]! - b[i]!) < by, `${what}: ${i} is ${a[i]}, not ${b[i]}`);
+};
+
+test('PLY: text and both binary orders read the same, and points without faces are a cloud', async () => {
+	const head = (format: string) => `ply\nformat ${format} 1.0\ncomment made here\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n`;
+	const square = [[0, 0, 0, 255, 0, 0], [1, 0, 0, 0, 255, 0], [1, 1, 0, 0, 0, 255], [0, 1, 0, 188, 188, 188]], text = parsePLY(`${head('ascii')}${square.map((v) => v.join(' ')).join('\n')}\n4 0 1 2 3\n`);
+	const little = packBytes(head('binary_little_endian'), ...square.flatMap((v) => [['f32', ...v.slice(0, 3)] as const, ['u8', ...v.slice(3)] as const]), ['u8', 4], ['i32', 0, 1, 2, 3]);
+	const big = packBytes(head('binary_big_endian'), ...square.flatMap((v) => [packBytes(['f32', v[2]!, v[1]!, v[0]!]).reverse(), ['u8', ...v.slice(3)] as const]), ['u8', 4], packBytes(['i32', 3, 2, 1, 0]).reverse());
+	for (const g of [parsePLY(little), parsePLY(big)]) assert.deepEqual(g, text);
+	assert.equal(text.indices.length, 6);
+	near(text.normals.subarray(0, 3), [0, 0, 1], 'worked out normals');
+	near(text.colors!.subarray(12), [0.5029, 0.5029, 0.5029, 1], 'linear colors', 1e-3);
+	const cloud = parsePLY('ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 2 3\n');
+	assert.deepEqual([cloud.topology, [...cloud.indices]], ['points', [0, 1]]);
+	assert.throws(() => parsePLY('nothing'), /not a PLY file/);
+	assert.equal((await readModel(ply, little)).meshes[0]!.geometry.indices.length, 6);
+});
+
+test('PCD, XYZ: points with their colors, in every way PCD packs them', async () => {
+	const head = (data: string) => `# .PCD v.7\nVERSION .7\nFIELDS x y z rgb\nSIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\nWIDTH 3\nHEIGHT 1\nPOINTS 3\nDATA ${data}\n`;
+	const rows = [[0, 0, 0, 0xff0000], [1, 2, 3, 0x00ff00], [NaN, 0, 0, 0]] as const, text = parsePCD(new TextEncoder().encode(`${head('ascii')}${rows.map((r) => r.join(' ')).join('\n')}\n`));
+	assert.deepEqual([[...text.positions], [...text.colors!]], [[0, 0, 0, 1, 2, 3], [1, 0, 0, 1, 0, 1, 0, 1]]);
+	assert.deepEqual(parsePCD(packBytes(head('binary'), ...rows.flatMap(([x, y, z, c]) => [['f32', x, y, z] as const, ['u32', c] as const]))), text);
+	// Packed: field after field; a run of 32 as it is, then 12 bytes that repeat those 32 back, then the last 4.
+	const all = packBytes(['f32', 0, 1, NaN, 0, 2, 0, 0, 3], ['f32', 0], ['u32', 0xff0000, 0xff00, 0]), packed = packBytes(['u8', 31], all.subarray(0, 32), ['u8', 15], all.subarray(32));
+	assert.deepEqual(parsePCD(packBytes(head('binary_compressed'), ['u32', packed.length, 48], packed)), text);
+	const xyz = parseXYZ('# a comment\n0 0 0 255 0 0\n1, 2, 3, 0, 255, 0\n');
+	assert.deepEqual([xyz.topology, [...xyz.positions], [...xyz.colors!]], ['points', [0, 0, 0, 1, 2, 3], [1, 0, 0, 1, 0, 1, 0, 1]]);
+	assert.equal((await readModel(pcd, `${head('ascii')}0 0 0 1`)).meshes[0]!.geometry.topology, 'points');
+});
+
+test('BVH: bones and motion', async () => {
+	const m = await readModel(bvh, 'HIERARCHY\nROOT Hips\n{\nOFFSET 0 0 0\nCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\nJOINT Arm\n{\nOFFSET 0 2 0\nCHANNELS 3 Zrotation Xrotation Yrotation\nEnd Site\n{\nOFFSET 1 0 0\n}\n}\n}\nMOTION\nFrames: 2\nFrame Time: 0.5\n0 0 0 0 0 0 0 0 0\n1 2 3 0 0 0 90 0 0\n');
+	const hips = m.root.children[0]!, arm = hips.children[0]!, tip = arm.children[0]!;
+	assert.deepEqual([hips.name, arm.name, tip.name, m.animations![0]!.duration], ['Hips', 'Arm', 'Arm end', 0.5]);
+	const mixer = new AnimationMixer();
+	mixer.clipAction(m.animations![0]!).play();
+	mixer.update(0.49999);
+	m.root.updateWorldMatrices();
+	// The arm turns a quarter about Z: its tip, once to the right, is above.
+	near(tip.worldMatrix.subarray(12, 15), [1, 5, 3], 'the tip', 1e-3);
+});
+
+test('VOX: the outsides of cubes, in as few faces as their colors allow', async () => {
+	const chunk = (id: string, ...parts: Parameters<typeof packBytes>): Uint8Array => { const body = packBytes(...parts); return packBytes(id, ['i32', body.length, 0], body); };
+	const cubes = [[0, 0, 0, 1], [1, 0, 0, 1], [0, 1, 0, 2]] as const, palette = new Uint8Array(1024).fill(255);
+	palette.set([255, 0, 0, 255, 0, 255, 0, 255]);
+	const body = packBytes(chunk('SIZE', ['i32', 2, 2, 1]), chunk('XYZI', ['i32', 3], ['u8', ...cubes.flat()]), chunk('RGBA', palette));
+	const m = await readModel(vox, packBytes('VOX ', ['i32', 150], 'MAIN', ['i32', 0, body.length], body)), g = m.meshes[0]!.geometry;
+	// Two red cubes in a row have 5 faces that show (one is half hidden, so 1 wide), and the green one 5.
+	assert.equal(g.indices.length / 6, 11);
+	assert.deepEqual([...boxOf(m)], [-1, -1, 0, 1, 1, 1]);
+	assert.equal(m.up, 'z');
+	assert.deepEqual([...new Set(Array.from({ length: g.colors!.length / 4 }, (_, i) => [...g.colors!.subarray(i * 4, i * 4 + 3)].join()))].sort(), ['0,1,0', '1,0,0']);
+});
+
+test('3DS: meshes by material, with smoothing groups', async () => {
+	const chunk = (id: number, ...parts: Parameters<typeof packBytes>): Uint8Array => { const body = packBytes(...parts); return packBytes(['u16', id], ['u32', body.length + 6], body); };
+	const roof = [[0, 0, 0], [0, 1, 0], [1, 0, 1], [1, 1, 1], [2, 0, 0], [2, 1, 0]], faces = [[0, 2, 3], [0, 3, 1], [2, 4, 5], [2, 5, 3]];
+	const file = (smooth: number[]) => chunk(0x4d4d, chunk(0x3d3d,
+		chunk(0xafff, chunk(0xa000, 'Red\0'), chunk(0xa020, chunk(0x11, ['u8', 255, 0, 0])), chunk(0xa200, chunk(0xa300, 'WOOD.PNG\0')), chunk(0xa050, chunk(0x30, ['u16', 50]))),
+		chunk(0x4000, 'Roof\0', chunk(0x4100, chunk(0x4110, ['u16', 6], ['f32', ...roof.flat()]), chunk(0x4120, ['u16', 4], ...faces.map((f) => ['u16', ...f, 0] as const), chunk(0x4130, 'Red\0', ['u16', 2, 0, 1]), chunk(0x4150, ['u32', ...smooth]))))));
+	const m = await readModel(tds, file([1, 1, 1, 1]));
+	assert.deepEqual(m.meshes.map((x) => [x.node.name, x.material?.name, x.geometry.indices.length]), [['Roof', 'Red', 6], ['Roof', undefined, 6]]);
+	assert.deepEqual([m.meshes[0]!.material!.maps!.baseColorTexture!.file, m.meshes[0]!.material!.data.baseColor, m.meshes[0]!.material!.data.alphaMode], ['WOOD.PNG', [1, 1, 1, 0.5], 'blend']);
+	near(m.meshes[0]!.geometry.normals.subarray(0, 3), [-Math.SQRT1_2, 0, Math.SQRT1_2], 'the slope');
+});
+
+test('3MF and AMF: colors, parts, places, units and zipped files', async () => {
+	const tetra = '<vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/></vertices><triangles><triangle v1="0" v2="2" v3="1" pid="5" p1="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/><triangle v1="2" v2="0" v3="3"/></triangles>';
+	const model = `<?xml version="1.0"?><!-- a > b --><model unit="centimeter" xmlns="x"><resources><basematerials id="5"><base name="a" displaycolor="#FF0000"/><base name="b" displaycolor="#00FF0080"/></basematerials><object id="1" name="Tip" pid="5" pindex="0"><mesh>${tetra}</mesh></object><object id="2"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 5 0 0"/><component objectid="1"/></components></object><object id="3"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="0" y="0" z="8"/></vertices><triangles/><b:beamlattice radius="1" xmlns:b="y"><b:beams><b:beam v1="0" v2="1"/></b:beams></b:beamlattice></mesh></object></resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 20 0"/><item objectid="3"/></build></model>`;
+	for (const packed of [true, false]) {
+		const m = await readModel(threemf, zipOf({ '_rels/.rels': '<Relationships><Relationship Target="/3D/a.model" Type="http://x/3dmodel"/></Relationships>', '3D/a.model': model }, packed));
+		assert.deepEqual([m.meshes.length, m.up, m.meters], [3, 'z', 0.01]);
+		assert.equal(m.meshes[0]!.geometry, m.meshes[1]!.geometry, 'an object used twice is one geometry');
+		const c = m.meshes[0]!.geometry.colors!;
+		near([...c.subarray(0, 4), ...c.subarray(12, 16)], [0, 1, 0, 128 / 255, 1, 0, 0, 1], 'colors of a face of its own, and of the object');
+		near(boxOf({ ...m, meshes: m.meshes.slice(0, 2) }), [0, 20, 0, 15, 30, 10], 'places');
+		near(boxOf({ ...m, meshes: m.meshes.slice(2) }), [-1, -1, -1, 1, 1, 9], 'a beam with round ends');
+	}
+	await assert.rejects(() => readModel(threemf, 'PK nothing of the kind, and long enough'), /not a zip archive/);
+	const amfText = '<amf unit="inch"><material id="2"><color><r>0</r><g>0</g><b>1</b></color></material><object id="0"><mesh><vertices><vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex><vertex><coordinates><x>1</x><y>0</y><z>0</z></coordinates></vertex><vertex><coordinates><x>0</x><y>1</y><z>0</z></coordinates></vertex></vertices><volume materialid="2"><triangle><v1>0</v1><v2>1</v2><v3>2</v3></triangle></volume></mesh></object><constellation id="1"><instance objectid="0"><deltax>5</deltax><deltay>0</deltay><deltaz>0</deltaz><rz>90</rz></instance></constellation></amf>';
+	for (const file of [amfText, zipOf({ 'a.amf': amfText })]) {
+		const m = await readModel(amf, file);
+		near(boxOf(m), [4, 0, 0, 5, 1, 0], 'an instance, turned');
+		assert.deepEqual([[...m.meshes[0]!.geometry.colors!.subarray(0, 4)], m.meters], [[0, 0, 1, 1], 0.0254]);
+	}
+});
+
+// The same model in FBX's two forms, from one description: a strip with two bones, a blend shape, a material with a
+// picture in the file, and a clip.
+type FBXEntry = readonly [name: string, props: readonly (number | string | bigint | readonly number[] | Uint8Array)[], ...kids: (readonly unknown[])[]];
+const FBX: FBXEntry[] = (() => {
+	const p = (name: string, ...v: (number | string)[]): FBXEntry => ['P', [name, '', '', '', ...v]], props = (...all: FBXEntry[]): FBXEntry => ['Properties70', [], ...all], identity = (y = 0): number[] => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, y, 0, 1];
+	const layer = (kind: string, by: string, values: FBXEntry, index?: FBXEntry): FBXEntry => [`LayerElement${kind}`, [0], ['MappingInformationType', [by]], ['ReferenceInformationType', [index ? 'IndexToDirect' : 'Direct']], values, ...(index ? [index] : [])];
+	const second = 46186158000n, curve = (id: number, values: number[]): FBXEntry => ['AnimationCurve', [id, 'AnimCurve::', ''], ['KeyTime', [[0, Number(second)]]], ['KeyValueFloat', [values]], ['KeyAttrFlags', [[4]]], ['KeyAttrDataFloat', [[0, 0, 0, 0]]], ['KeyAttrRefCount', [[2]]]];
+	const cluster = (id: number, points: number[], y: number): FBXEntry => ['Deformer', [id, 'SubDeformer::', 'Cluster'], ['Indexes', [points]], ['Weights', [points.map(() => 1)]], ['Transform', [identity(-y)]], ['TransformLink', [identity(y)]]];
+	return [
+		['FBXHeaderExtension', [], ['FBXVersion', [7400]]],
+		['GlobalSettings', [], props(p('UpAxis', 1), p('UnitScaleFactor', 100))],
+		['Objects', [],
+			['Geometry', [10, 'Geometry::', 'Mesh'], ['Vertices', [[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 2, 0, 1, 2, 0]]], ['PolygonVertexIndex', [[0, 1, 3, -3, 2, 3, 5, -5]]],
+				layer('Normal', 'ByPolygonVertex', ['Normals', [Array.from({ length: 24 }, (_, i) => +(i % 3 === 2))]]), layer('UV', 'ByPolygonVertex', ['UV', [[0, 0, 1, 0, 1, 1, 0, 1]]], ['UVIndex', [[0, 1, 2, 3, 0, 1, 2, 3]]])],
+			['Geometry', [11, 'Geometry::Wide', 'Shape'], ['Indexes', [[1, 3]]], ['Vertices', [[2, 0, 0, 2, 0, 0]]]],
+			['Model', [20, 'Model::Strip', 'Mesh'], props(p('Lcl Translation', 0, 0, 0))],
+			['Model', [21, 'Model::Low', 'LimbNode'], props(p('Lcl Translation', 0, 0, 0))],
+			['Model', [22, 'Model::High', 'LimbNode'], props(p('RotationActive', 1), p('PreRotation', 0, 0, 0), p('Lcl Translation', 0, 1, 0))],
+			['Deformer', [30, 'Deformer::', 'Skin']], cluster(31, [0, 1, 2, 3], 0), cluster(32, [4, 5], 1),
+			['Deformer', [33, 'Deformer::', 'BlendShape']], ['Deformer', [34, 'SubDeformer::Wide', 'BlendShapeChannel'], props(p('DeformPercent', 50))],
+			['Material', [40, 'Material::Paint', ''], ['ShadingModel', ['phong']], props(p('DiffuseColor', 0.5, 0.5, 0.5), p('ShininessExponent', 98), p('Opacity', 0.5))],
+			['Texture', [41, 'Texture::', ''], ['RelativeFilename', ['tex\\w.png']]], ['Video', [42, 'Video::', 'Clip'], ['Content', [new Uint8Array([1, 2, 3])]]],
+			['AnimationStack', [50, 'AnimStack::Bend', '']], ['AnimationLayer', [51, 'AnimLayer::', '']], ['AnimationCurveNode', [52, 'AnimCurveNode::R', '']], curve(53, [0, 90]), ['AnimationCurveNode', [54, 'AnimCurveNode::DeformPercent', '']], curve(55, [0, 100])],
+		['Connections', [], ...([['OO', 20, 0], ['OO', 21, 0], ['OO', 22, 21], ['OO', 10, 20], ['OO', 40, 20], ['OO', 30, 10], ['OO', 31, 30], ['OO', 32, 30], ['OO', 21, 31], ['OO', 22, 32], ['OO', 33, 10], ['OO', 34, 33], ['OO', 11, 34], ['OP', 41, 40, 'DiffuseColor'], ['OO', 42, 41], ['OO', 51, 50], ['OO', 52, 51], ['OP', 52, 22, 'Lcl Rotation'], ['OP', 53, 52, 'd|Z'], ['OO', 54, 51], ['OP', 54, 34, 'DeformPercent'], ['OP', 55, 54, 'd|DeformPercent']] as const).map((c): FBXEntry => ['C', c])],
+	];
+})();
+const fbxText = (entries: readonly FBXEntry[]): string => entries.map(([name, props, ...kids]) => {
+	const list = Array.isArray(props[0]) ? (props[0] as number[]) : undefined, said = list ? `*${list.length} {\na: ${list.join(',')}\n}` : props.map((v) => (v instanceof Uint8Array ? `"${btoa(String.fromCharCode(...v))}"` : typeof v === 'string' ? `"${v}"` : v)).join(', ');
+	return `${name}: ${said}${kids.length || (!list && !props.length) ? ` {\n${fbxText(kids as unknown as FBXEntry[])}}` : ''}\n`;
+}).join('');
+const fbxBinary = (entries: readonly FBXEntry[], version: number): Uint8Array => {
+	const wide = version >= 7500, head = (...n: number[]): Uint8Array => packBytes([wide ? 'i64' : 'u32', ...n]);
+	const write = (list: readonly FBXEntry[], at: number): Uint8Array => {
+		const out: Uint8Array[] = [];
+		for (const [name, props, ...kids] of list) {
+			const said = packBytes(...props.map((v) => {
+				if (v instanceof Uint8Array) return packBytes('R', ['u32', v.length], v);
+				if (typeof v === 'string') { const s = v.includes('::') ? `${v.split('::')[1]}\0\x01${v.split('::')[0]}` : v; return packBytes('S', ['u32', s.length], s); }
+				if (typeof v === 'number' || typeof v === 'bigint') return Number.isInteger(Number(v)) ? packBytes(name === 'P' ? 'I' : 'L', [name === 'P' ? 'i32' : 'i64', Number(v)]) : packBytes('D', ['f64', v as number]);
+				const kind = name === 'KeyTime' ? 'l' : v.every(Number.isInteger) && !/Vert|Norm|UV$|Tran|Weig|Float/.test(name) ? 'i' : 'd', raw = packBytes([kind === 'l' ? 'i64' : kind === 'i' ? 'i32' : 'f64', ...v]), packed = v.length > 8 ? deflateSync(raw) : raw;
+				return packBytes(kind, ['u32', v.length, +(v.length > 8), packed.length], packed);
+			}));
+			const start = (wide ? 24 : 12) + 1 + name.length, body = kids.length ? write(kids as unknown as FBXEntry[], at + start + said.length) : new Uint8Array(), one = packBytes(head(at + start + said.length + body.length, props.length, said.length), ['u8', name.length], name, said, body);
+			out.push(one);
+			at += one.length;
+		}
+		return packBytes(...out, new Uint8Array(wide ? 25 : 13));
+	};
+	return packBytes('Kaydara FBX Binary  \0', ['u8', 26, 0], ['u32', version], write(entries, 27), new Uint8Array(176));
+};
+
+test('FBX: text and binary, with skins, blend shapes, materials and clips', async () => {
+	const forms = [fbxText(FBX), fbxBinary(FBX, 7400), fbxBinary(FBX, 7500)];
+	for (const file of forms) {
+		const m = await readModel(fbx, file), { node, geometry, skin, material, morphWeights } = m.meshes[0]!;
+		assert.deepEqual([m.said, m.up, m.meters, node.name, geometry.indices.length, m.meshes.length], [[], 'y', 1, 'Strip', 12, 1]);
+		assert.deepEqual(skin!.joints.map((j) => j.name), ['Low', 'High', 'Strip']);
+		assert.deepEqual([[...morphWeights!], geometry.morphTargets![0]!.name], [[0.5], 'Wide']);
+		assert.deepEqual([material!.name, material!.maps!.baseColorTexture!.file, [...material!.maps!.baseColorTexture!.bytes!], material!.data.baseColor, material!.data.alphaMode], ['Paint', 'tex\\w.png', [1, 2, 3], [1, 1, 1, 0.5], 'blend']);
+		near([material!.data.roughness!], [Math.sqrt(0.02)], 'roughness');
+		near(geometry.uvs!.subarray(0, 4), [0, 1, 1, 1], 'V runs down');
+		assert.deepEqual([m.animations!.length, m.animations![0]!.name, m.animations![0]!.duration, m.animations![0]!.tracks.map((t) => t.path)], [1, 'Bend', 1, ['rotation', 'weights']]);
+		// Posed at the end of the clip: the top edge, bent a quarter to the left about the middle, and as wide as can be.
+		node.attachment = { kind: 'mesh', geometry: { value: geometry }, material: { value: {} }, skin, morphWeights } as unknown as MeshAttachment;
+		const mixer = new AnimationMixer();
+		mixer.clipAction(m.animations![0]!).play();
+		mixer.update(0.999999);
+		const posed = (posedCopy(m.root).node.children[0]!.attachment as MeshAttachment).geometry.value.positions, at = (x: number, y: number): number[] => { for (let i = 0; i < geometry.positions.length; i += 3) if (geometry.positions[i] === x && geometry.positions[i + 1] === y) return [...posed.subarray(i, i + 3)]; return []; };
+		near(at(0, 2), [-1, 1, 0], 'the top left', 1e-3);
+		near(at(1, 2), [-1, 2, 0], 'the top right', 1e-3);
+		near(at(1, 0), [3, 0, 0], 'the bottom right, widened', 1e-3);
+	}
+	await assert.rejects(() => readModel(fbx, 'FBXHeaderExtension: {\nFBXVersion: 5800\n}'), /version 5.8/);
+	await assert.rejects(() => readModel(fbx, 'hello'), /not an FBX file/);
+});
+
+test('Collada and KMZ: places by steps, shared ids, skins, morph targets, clips along curves', async () => {
+	const source = (id: string, values: string, stride = 1, tag = 'float_array') => `<source id="${id}"><${tag} id="${id}-array">${values}</${tag}><technique_common><accessor stride="${stride}"/></technique_common></source>`, identity = '1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1';
+	const dae = `<?xml version="1.0"?><COLLADA><asset><unit meter="0.5"/><up_axis>Z_UP</up_axis></asset>
+<library_images><image id="img"><init_from>tex/a%20b.png</init_from></image></library_images>
+<library_effects><effect id="Strip"><profile_COMMON><newparam sid="s"><surface type="2D"><init_from>img</init_from></surface></newparam><newparam sid="p"><sampler2D><source>s</source></sampler2D></newparam><technique><phong><diffuse><texture texture="p" texcoord="UV"/></diffuse><shininess><float>98</float></shininess><transparency><float>0.25</float></transparency></phong></technique></profile_COMMON></effect></library_effects>
+<library_materials><material id="mat" name="Cloth"><instance_effect url="#Strip"/></material></library_materials>
+<library_geometries><geometry id="Strip" name="Strip"><mesh>${source('pos', '0 0 0 1 0 0 0 1 0 1 1 0', 3)}${source('uv', '0 0 1 0 1 1 0 1', 2)}<vertices id="v"><input semantic="POSITION" source="#pos"/></vertices><polylist count="1" material="M"><input semantic="VERTEX" source="#v" offset="0"/><input semantic="TEXCOORD" source="#uv" offset="1" set="0"/><vcount>4</vcount><p>0 0 1 1 3 2 2 3</p></polylist></mesh></geometry>
+<geometry id="Tall"><mesh>${source('pos2', '0 0 0 1 0 0 0 3 0 1 3 0', 3)}<vertices id="v2"><input semantic="POSITION" source="#pos2"/></vertices></mesh></geometry></library_geometries>
+<library_controllers><controller id="mor"><morph source="#Strip" method="NORMALIZED">${source('names', 'Tall', 1, 'IDREF_array')}${source('much', '0.5')}<targets><input semantic="MORPH_TARGET" source="#names"/><input semantic="MORPH_WEIGHT" source="#much"/></targets></morph></controller>
+<controller id="ski"><skin source="#mor"><bind_shape_matrix>${identity}</bind_shape_matrix>${source('jn', 'bone', 1, 'Name_array')}${source('jb', identity, 16)}${source('jw', '1')}<joints><input semantic="JOINT" source="#jn"/><input semantic="INV_BIND_MATRIX" source="#jb"/></joints><vertex_weights count="4"><input semantic="JOINT" source="#jn" offset="0"/><input semantic="WEIGHT" source="#jw" offset="1"/><vcount>1 1 1 1</vcount><v>0 0 0 0 0 0 0 0</v></vertex_weights></skin></controller></library_controllers>
+<library_animations><animation id="an">${source('t', '0 1')}${source('o', '0 10')}${source('i', 'BEZIER BEZIER', 1, 'Name_array')}${source('in', '-0.5 0 0.5 10', 2)}${source('out', '0.5 0 1.5 10', 2)}<sampler id="sa"><input semantic="INPUT" source="#t"/><input semantic="OUTPUT" source="#o"/><input semantic="INTERPOLATION" source="#i"/><input semantic="IN_TANGENT" source="#in"/><input semantic="OUT_TANGENT" source="#out"/></sampler><channel source="#sa" target="bone1/move.X"/></animation></library_animations>
+<library_visual_scenes><visual_scene id="scene"><node id="bone1" sid="bone"><translate sid="move">0 0 0</translate><rotate sid="turn">0 0 1 90</rotate></node><node id="Strip" name="Holder"><instance_controller url="#ski"><skeleton>#bone1</skeleton><bind_material><technique_common><instance_material symbol="M" target="#mat"/></technique_common></bind_material></instance_controller></node></visual_scene></library_visual_scenes><scene><instance_visual_scene url="#scene"/></scene></COLLADA>`;
+	const m = await readModel(collada, dae), { node, geometry, skin, material, morphWeights } = m.meshes[0]!;
+	assert.deepEqual([m.said, m.up, m.meters, node.name, geometry.indices.length], [[], 'z', 0.5, 'Holder', 6]);
+	assert.deepEqual([material!.name, material!.maps!.baseColorTexture!.file, material!.data.baseColor, [...morphWeights!]], ['Cloth', 'tex/a%20b.png', [1, 1, 1, 0.25], [0.5]]);
+	assert.deepEqual(skin!.joints.map((j) => j.name), ['bone1', 'Holder']);
+	near([...geometry.morphTargets![0]!.positions!].filter((_, i) => i % 3 === 1).sort(), [0, 0, 2, 2], 'how far each point is from the target');
+	near(skin!.joints[0]!.quaternion, [0, 0, Math.SQRT1_2, Math.SQRT1_2], 'turned');
+	const track = m.animations![0]!.tracks.find((t) => t.path === 'translation')!, at = (time: number): number => track.values[[...track.times].findIndex((t) => Math.abs(t - time) < 1e-6) * 3]!;
+	// Slow, fast, slow: half way at half time, and behind before it.
+	near([at(0), at(0.5), at(1)], [0, 5, 10], 'the curve', 1e-3);
+	assert.ok(at(0.2) < 1.5 && at(0.2) > 0.3, `${at(0.2)}`);
+	const zipped = await readModel(kmz, zipOf({ 'doc.kml': '<kml><Placemark><Model><Link><href>models/a.dae</href></Link></Model></Placemark></kml>', 'models/a.dae': dae, 'models/tex/a b.png': 'picture' }));
+	assert.equal(new TextDecoder().decode(await zipped.read!('tex/a%20b.png')), 'picture');
+	await assert.rejects(() => readModel(collada, '<html></html>'), /not a Collada file/);
+});
+
+test('USD: text, compact and zipped, with variants, skins, clips and layers in other files', async () => {
+	const compact = inflateSync(Uint8Array.from(atob(USDC), (c) => c.charCodeAt(0)));
+	const zipped = zipOf({ 'a.usdc': compact, 'tex/w.png': 'picture' }, false), over = '#usda 1.0\n(\n    defaultPrim = "Mine"\n    metersPerUnit = 0.1\n    upAxis = "Z"\n)\ndef Xform "Mine" (\n    prepend references = @lib/f.usdc@\n    variants = {\n        string size = "small"\n    }\n)\n{\n}\n';
+	for (const [file, size, name] of [[USDA, 4, 'World'], [new Uint8Array(compact), 4, 'World'], [zipped, 4, 'World'], [over, 1, 'Mine']] as const) {
+		const m = await readModel(usd, file, { 'lib/f.usdc': new Uint8Array(compact) });
+		assert.deepEqual([m.said, m.up, m.meters, m.root.children[0]!.name, m.meshes.length], [[], 'z', 0.1, name, 2]);
+		const box = m.meshes.find((x) => x.node.name === 'Box')!, strip = m.meshes.find((x) => x.node.name === 'Strip')!;
+		near([...box.geometry.bounds.min, ...box.geometry.bounds.max], [-1, -1, -1, 1, 1, 1].map((s) => (s * size) / 2), 'the chosen size');
+		// A mesh that doesn't say otherwise is the cage of a smooth one, by USD's rule: each of its faces is cut into 16.
+		assert.deepEqual([strip.geometry.indices.length, [...strip.geometry.colors!.subarray(0, 4)]], [36 * 16, [1, 0, 0, 1]]);
+		assert.deepEqual([strip.material!.maps!.baseColorTexture, strip.material!.data.roughness, strip.material!.data.metallic], [{ file: name === 'Mine' ? 'lib/tex/w.png' : 'tex/w.png', clamp: true, transform: undefined }, 0.25, 1]);
+		assert.deepEqual(strip.skin!.joints.map((j) => j.name), ['root', 'tip']);
+		strip.node.attachment = { kind: 'mesh', geometry: { value: strip.geometry }, material: { value: {} }, skin: strip.skin } as unknown as MeshAttachment;
+		const mixer = new AnimationMixer();
+		mixer.clipAction(m.animations![0]!).play();
+		mixer.update(0.999999);
+		if (size === 4) near(box.node.position, [0, 0, 7], 'the box has moved', 1e-3);
+		const p = strip.geometry.positions, posed = (posedCopy(strip.node).node.children[0]!.attachment as MeshAttachment).geometry.value.positions;
+		// The end of the strip, 3 above its bone, is 3 to the left of it, now that the bone lies on its side.
+		for (let i = 0; i < p.length; i += 3) if (p[i] === 0 && p[i + 1] === 6) near(posed.subarray(i, i + 3), [-3, 3, 0], 'the bent end', 1e-3);
+		if (file === zipped) assert.equal(new TextDecoder().decode(await m.read!('tex/w.png')), 'picture');
+	}
+	await assert.rejects(() => readModel(usd, 'nothing'), /not a USD file/);
+});
+
+test('loadModel(): files next to the model, pictures once, a scene as it was after dispose()', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0)), asked: string[] = [];
+	const look = (file: string, more = {}) => ({ name: file, data: { roughness: 0.5 }, maps: { baseColorTexture: { file, ...more } } }), shape = parsePLY('ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_index\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n');
+	const format: ModelReader = () => {
+		const root = new SceneNode(), add = (material?: ReturnType<typeof look>) => { const node = new SceneNode(); root.add(node); return { node, geometry: shape, material }; };
+		return { root, up: 'z', meters: 0.01, meshes: [add(look('tex\\w.png')), add(look('tex\\w.png', { clamp: true })), add(look('C:\\Users\\me\\x#1.png')), add(look('gone/y.png')), add(look('lost.png')), add()] };
+	};
+	const loadUri = async (uri: string) => {
+		asked.push(uri.replace('https://example.com/', ''));
+		if (/tex\/w|x%231|models\/y/.test(uri)) return png;
+		if (uri.endsWith('.any')) return new Uint8Array();
+		throw new Error('404');
+	};
+	const said: string[] = [], model = await loadModel('https://example.com/models/my%20chair.any', format, scene, renderer, { loadUri, onWarning: (w) => said.push(w) });
+	assert.deepEqual(asked.sort(), ['models/gone/y.png', 'models/lost.png', 'models/my%20chair.any', 'models/tex/w.png', 'models/textures/lost.png', 'models/x%231.png', 'models/y.png']);
+	assert.deepEqual([said.length, model.warnings.length, model.root.name], [1, 1, 'my chair.any']);
+	assert.match(said[0]!, /without lost\.png/);
+	near([...model.root.quaternion, ...model.root.scale], [-Math.SQRT1_2, 0, 0, Math.SQRT1_2, 0.01, 0.01, 0.01], 'stood up, in meters');
+	const at = model.root.children.map((n) => n.attachment as MeshAttachment);
+	assert.equal(new Set(at.map((a) => a.geometry)).size, 1, 'one geometry for all');
+	assert.deepEqual(at.map((a) => a.material.value.baseColorTexture?.value.wrapS), ['repeat', 'clamp-to-edge', 'repeat', 'repeat', undefined, undefined]);
+	model.dispose();
+	assert.equal(scene.registry.liveCount, 0);
+	const asIs = await buildModel(new Uint8Array(), 'a.any', format, scene, renderer, { asIs: true, castShadow: false, loadUri, onWarning: () => {} });
+	assert.deepEqual([[...asIs.root.scale], (asIs.root.children[0]!.attachment as MeshAttachment).castShadow], [[1, 1, 1], false]);
+	asIs.dispose();
+	const stop = new AbortController();
+	stop.abort(new Error('stopped'));
+	await assert.rejects(() => buildModel(new Uint8Array(), 'a.any', format, scene, renderer, { signal: stop.signal, loadUri }), /stopped/);
+	assert.equal(scene.registry.liveCount, 0);
+});
+
+test('exportSTL(), exportPLY(), exportOBJ(), exportUSDZ(): what is written reads back the same', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const pixels = new Uint8Array(16).fill(200), box = createBoxGeometry(1), map = uploadTexture(scene, renderer, 'map', { width: 2, height: 2, format: 'rgba8unorm-srgb', data: pixels, wrapS: 'clamp-to-edge' });
+	const turn = { offset: [0.25, 0.1], scale: [2, 3], rotation: 0.5 } as const, cloth = registerMaterial(scene, 'cloth', pbrMaterial({ baseColor: [1, 1, 1, 1], roughness: 0.4, baseColorTexture: map, textureTransforms: { baseColor: turn } })), red = registerMaterial(scene, 'red', pbrMaterial({ baseColor: [1, 0, 0, 0.5], alphaMode: 'blend', metallic: 1, doubleSided: true }));
+	const add = (material: typeof red, node: SceneNode, more: object = {}): SceneNode => (scene.root.add(node), node.attach({ kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'box', box), material, castShadow: true, receiveShadow: true, ...more }));
+	add(cloth, new SceneNode({ name: '1 box', position: [5, 0, 0], scale: [-1, 2, 1] }));
+	const instances = new Float32Array(32);
+	[0, 3].forEach((x, i) => instances.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1], i * 16));
+	add(red, new SceneNode({ name: 'many', position: [0, 0, 7] }), { instances });
+	add(red, new SceneNode({ position: [99, 0, 0], visible: false }));
+	const want = [-0.5, -1, -0.5, 5.5, 1, 7.5];
+	/** All triangles face away from the middle of their box: none turned inside out by the mirrored one. */
+	const outward = (p: ArrayLike<number>, indices: ArrayLike<number>): void => {
+		for (let i = 0; i < indices.length; i += 3) {
+			const [a, b, c] = [0, 1, 2].map((k) => [0, 1, 2].map((x) => p[indices[i + k]! * 3 + x]!)) as [number[], number[], number[]], middle = [a[2]! > 5 ? (a[0]! + b[0]! + c[0]! > 4.5 ? 3 : 0) : 5, 0, a[2]! > 5 ? 7 : 0];
+			const n = [0, 1, 2].map((k) => (b[(k + 1) % 3]! - a[(k + 1) % 3]!) * (c[(k + 2) % 3]! - a[(k + 2) % 3]!) - (b[(k + 2) % 3]! - a[(k + 2) % 3]!) * (c[(k + 1) % 3]! - a[(k + 1) % 3]!));
+			assert.ok(n.reduce((s, x, k) => s + x * (a[k]! - middle[k]!), 0) > 0, 'faces outward');
+		}
+	};
+	const stl = parseSTL(exportSTL(scene.root)), mesh = parsePLY(exportPLY(scene.root)), files = await exportOBJ(scene.root, { name: 'two', onWarning: () => {} }), obj = parseOBJ(new TextDecoder().decode(files.get('two.obj')));
+	for (const g of [stl, mesh, ...[obj.meshes]].flat() as (GeometryData | (typeof obj.meshes)[number])[]) {
+		const own = 'geometry' in g ? g.geometry : g;
+		outward(own.positions, own.indices);
+	}
+	for (const g of [stl, mesh]) near([...g.bounds.min, ...g.bounds.max], want, 'where it is');
+	assert.deepEqual([stl.indices.length, mesh.indices.length, obj.meshes.reduce((n, m) => n + m.geometry.indices.length, 0)], [108, 108, 108]);
+	near(mesh.colors!.subarray(mesh.colors!.length - 4), [1, 0, 0, 128 / 255], 'a plain color', 0.01);
+	assert.deepEqual([...files.keys()], ['two.obj', 'two.mtl', 'two-0.png']);
+	const mtl = parseMTL(new TextDecoder().decode(files.get('two.mtl')));
+	assert.deepEqual([mtl.get('material0')!.maps.baseColorTexture!.file, mtl.get('material1')!.material.baseColor, mtl.get('material1')!.material.metallic], ['two-0.png', [1, 0, 0, 0.5], 1]);
+	near([...mtl.get('material0')!.maps.baseColorTexture!.transform!.offset!, ...mtl.get('material0')!.maps.baseColorTexture!.transform!.scale!], [0.25, 0.1, 2, 3], 'the picture\'s place');
+
+	const said: string[] = [], usdz = await exportUSDZ(scene.root, { onWarning: (w) => said.push(w) });
+	// AR Quick Look reads files where they lie: not packed, each at a multiple of 64 bytes.
+	const view = new DataView(usdz.buffer);
+	for (let o = 0; view.getUint32(o, true) === 0x04034b50; ) {
+		const start = o + 30 + view.getUint16(o + 26, true) + view.getUint16(o + 28, true);
+		assert.deepEqual([start % 64, view.getUint16(o + 8, true)], [0, 0]);
+		o = start + view.getUint32(o + 18, true);
+	}
+	const m = await readModel(usd, usdz);
+	assert.deepEqual([said, m.said, m.up, m.meters, m.meshes.length], [[], [], 'y', 1, 3]);
+	near(boxOf(m), want, 'USDZ');
+	const [first, second] = m.meshes;
+	assert.deepEqual([second!.material!.data.baseColor, second!.material!.data.alphaMode, second!.material!.data.metallic, second!.material!.data.doubleSided, first!.material!.maps!.baseColorTexture!.clamp], [[1, 0, 0, 0.5], 'blend', 1, true, true]);
+	const [c, s] = [Math.cos(turn.rotation), Math.sin(turn.rotation)];
+	near(first!.material!.maps!.baseColorTexture!.transform!.matrix!, [c * 2, -s * 2, s * 3, c * 3, 0.25, 0.1], 'the picture turns the same');
+	near(first!.geometry.uvs!, box.uvs!, 'UVs');
+	assert.equal((await unzip(usdz).get('textures/0.png')!()).length > 50, true);
+});
+
+/** One of the small files made for these tests. */
+const fixture = (name: string): Uint8Array => new Uint8Array(inflateSync(Uint8Array.from(atob(FILES[name]!), (c) => c.charCodeAt(0))));
+const near2 = (got: ArrayLike<number>, want: readonly number[], what: string, far = 1e-4): void => {
+	assert.equal(got.length, want.length, `${what}: how many`);
+	want.forEach((x, i) => assert.ok(Math.abs(got[i]! - x) <= far, `${what}: ${Array.from(got).slice(0, 16)} is not ${want.slice(0, 16)}`));
+};
+/** A box, around all points of a mesh where its geometry has them. */
+const reach = (m: ModelMesh): number[] => { const p = m.geometry.positions; return [0, 1, 2].flatMap((k) => { const c = p.filter((_, i) => i % 3 === k); return [Math.min(...c), Math.max(...c)]; }); };
+const nodeOf = (m: { root: SceneNode }, name: string): SceneNode => { const find = (n: SceneNode): SceneNode | undefined => (n.name === name ? n : n.children.map(find).find(Boolean)); return find(m.root) ?? assert.fail(`no node "${name}"`); };
+/** Which way a mesh's faces turn, by its normals: 1 when all agree. */
+const facing = ({ geometry: { positions: p, normals: n, indices } }: ModelMesh): number => {
+	let same = 0, all = 0;
+	for (let i = 0; i < indices.length; i += 3) {
+		const [a, b, c] = [0, 1, 2].map((k) => [0, 1, 2].map((x) => p[indices[i + k]! * 3 + x]!)) as [number[], number[], number[]], cross = [0, 1, 2].map((k) => (b[(k + 1) % 3]! - a[(k + 1) % 3]!) * (c[(k + 2) % 3]! - a[(k + 2) % 3]!) - (b[(k + 2) % 3]! - a[(k + 2) % 3]!) * (c[(k + 1) % 3]! - a[(k + 1) % 3]!));
+		if (Math.hypot(...cross) > 1e-9) all++, (same += +(cross.reduce((s, x, k) => s + x * n[indices[i]! * 3 + k]!, 0) > 0));
+	}
+	return same / all;
+};
+
+test('off, vtk: polygons, colors, and the binary, packed and grid forms', async () => {
+	const solid = await readModel(off, fixture('a.off'));
+	assert.deepEqual([solid.meshes[0]!.geometry.indices.length, facing(solid.meshes[0]!), !!solid.meshes[0]!.geometry.colors], [18, 1, true]);
+	for (const name of ['bin.vtk', 'v5.vtk', 'zip.vtp', 'raw.vtp']) {
+		const m = await readModel(vtk, fixture(name));
+		assert.deepEqual([m.said, m.meshes.length, m.meshes[0]!.geometry.indices.length, facing(m.meshes[0]!)], [[], 1, 18, 1], name);
+		near2(reach(m.meshes[0]!), [0, 1, 0, 1, 0, 1], name);
+	}
+	// Two cells side by side: the wall between them doesn't show.
+	const grid = await readModel(vtk, fixture('grid.vtk'));
+	assert.deepEqual([grid.meshes[0]!.geometry.indices.length / 3, facing(grid.meshes[0]!)], [20, 1]);
+	await assert.rejects(async () => readModel(off, 'nothing'), /not/);
+});
+
+test('lwo: layers, pictures by UVs, smoothing, subdivision; Z is turned to run the other way', async () => {
+	const m = await readModel(lwo, fixture('a.lwo')), [pic, red, round] = m.meshes;
+	assert.deepEqual([m.said, m.meshes.length, facing(pic!), facing(red!), facing(round!), pic!.material!.maps!.baseColorTexture!.file], [[], 3, 1, 1, 1, 'E:/crate.gif']);
+	assert.deepEqual([red!.material!.data.baseColor!.map((x) => +x.toFixed(4)), red!.material!.data.doubleSided], [[0.8, 0, 0, 0.75], true]);
+	assert.deepEqual([...nodeOf(m, 'two').position], [3, 0, 0]);
+	assert.ok(round!.geometry.indices.length === 6 * 16 * 2 * 3 && Math.max(...round!.geometry.positions) < 0.99, 'a cube turns round');
+	const at = [...pic!.geometry.positions].findIndex((_, i, p) => i % 3 === 0 && p[i] === -1 && p[i + 1] === 1 && p[i + 2] === 1) / 3;
+	near2(pic!.geometry.uvs!.slice(at * 2, at * 2 + 2), [0, 0], 'a corner with a UV of its own in one face');
+});
+
+test('vrml, x3d, tds: shapes, prototypes, routes as clips, lights and cameras', async () => {
+	const m = await readModel(x3d, fixture('a.x3d')), [box, flat] = m.meshes, [track] = m.animations![0]!.tracks;
+	near2(reach(box!), [-0.5, 0.5, -1, 1, -1.5, 1.5], 'Box');
+	assert.deepEqual([facing(box!), flat!.material!.data.doubleSided, !!flat!.geometry.colors, track!.path, track!.times.length, m.animations![0]!.duration], [1, true, true, 'rotation', 2, 2]);
+	near2(track!.values, [0, 0, 0, 1, 0, Math.SQRT1_2, 0, Math.SQRT1_2], 'turns a quarter');
+	const balls = await readModel(vrml, fixture('a.x3dv'));
+	near2(balls.meshes.map((b) => reach(b)[1]!), [0.5, 1], 'a prototype, with a size of its own and as it is', 0.01);
+	assert.deepEqual(balls.meshes[0]!.material!.data.baseColor, [0, 0, 1, 1]);
+	const old = await readModel(vrml, '#VRML V2.0 utf8\nDEF A Transform { translation 1 2 3 children [ Shape { geometry Cone { height 4 bottomRadius 1 } } USE L ] }\nDEF L PointLight { location 0 1 0 }');
+	near2(reach(old.meshes[0]!).slice(2, 4), [-2, 2], 'Cone');
+	const lights = await readModel(tds, fixture('a.3ds')), of = (n: string): { kind: string } => nodeOf(lights, n).attachment as { kind: string };
+	assert.deepEqual([of('Lamp').kind, of('Spot').kind, of('Cam').kind, (of('Lamp') as unknown as { color: number[] }).color, (of('Spot') as unknown as { direction: number[] }).direction, lights.root.children.length], ['point-light', 'spot-light', 'camera', [1, 0, 0], [0, 0, -1], 3]);
+	near2(nodeOf(lights, 'Cam').quaternion, [Math.SQRT1_2, 0, 0, Math.SQRT1_2], 'looks along +Y, its top at +Z');
+});
+
+test('ldraw, md2, gcode, pdb: what each makes of a small file', async () => {
+	const main = '0 FILE car.ldr\n0 Car\n1 4 0 -24 0 1 0 0 0 1 0 0 0 1 wing.dat\n1 1 40 0 0 -1 0 0 0 1 0 0 0 1 wing.dat\n0 FILE wing.dat\n0 BFC CERTIFY CCW\n4 16 0 0 0 20 0 0 20 0 20 0 0 20\n2 24 0 0 0 20 0 0\n', car = await readModel(ldraw, main, {});
+	const solid = car.meshes.filter((x) => x.geometry.topology !== 'lines');
+	assert.equal(solid.reduce((n, x) => n + x.geometry.indices.length / 3 * (x.instances ? x.instances.length / 16 : 1), 0), 4);
+	assert.deepEqual([new Set(solid.map((x) => x.material?.data.baseColor?.join())).size, car.said.length], [2, 1], 'each has a color of its own');
+	const frame = (x: number, name: string): Uint8Array => packBytes(['f32', 1, 1, 1, x, 0, 0], name.padEnd(16, '\0'), ['u8', 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 10, 0]), head = (sizes: number[]): Uint8Array => packBytes('IDP2', ['i32', 8, 64, 64, 52, ...sizes]);
+	const model = await readModel(md2, packBytes(head([0, 3, 3, 1, 0, 2, 68, 68, 80, 92, 196, 196]), ['u16', 0, 0, 64, 0, 0, 64], ['u16', 0, 1, 2, 0, 1, 2], frame(0, 'run1'), frame(5, 'run2')));
+	assert.deepEqual([model.meshes[0]!.geometry.indices.length, model.animations!.map((c) => c.name), model.meshes[0]!.geometry.morphTargets!.length > 0], [3, ['run'], true]);
+	const print = await readModel(gcode, 'G21\nG90\nG1 X10 Y0 Z0.2 F900\nG1 X10 Y10 E1\nG1 X0 Y10 E2\nG0 X0 Y0\nG2 X10 Y0 I5 J0 E3\n');
+	assert.ok(print.meshes.length >= 1 && print.meshes.every((x) => x.geometry.topology === 'lines'), 'lines');
+	near2([Math.max(...print.meshes.map((x) => Math.max(...x.geometry.positions)))], [10], 'as far as it went', 0.01);
+	const water = 'HETATM    1  O   HOH A   1       0.000   0.000   0.000  1.00  0.00           O\nHETATM    2  H   HOH A   1       0.960   0.000   0.000  1.00  0.00           H\nHETATM    3  H   HOH A   1      -0.240   0.930   0.000  1.00  0.00           H\nCONECT    1    2    3\nEND\n', molecule = parsePDB(water);
+	assert.deepEqual([molecule.atoms.length, molecule.bonds.length], [3, 2]);
+	assert.ok((await readModel(pdb, water)).meshes.some((x) => x.instances), 'balls and sticks, many at once');
+});
+
+test('rhino: meshes, curves, blocks, names, colors and materials, from versions 4 and 7', async () => {
+	for (const name of ['v4.3dm', 'v7.3dm']) {
+		const m = await readModel(rhino, fixture(name)), of = (n: string): ModelMesh => m.meshes.find((x) => x.node.name === n) ?? assert.fail(`${name}: no "${n}"`);
+		const pyramid = of('pyramid');
+		assert.deepEqual([pyramid.geometry.indices.length, facing(pyramid) > 0.6, pyramid.material!.maps!.baseColorTexture!.file.split('/').at(-1), m.up, m.meters], [18, true, 'crate.gif', 'z', 0.001], name);
+		near2(reach(of('line')), [0, 20, 0, 0, 0, 0], `${name}: line`);
+		const arc = of('arc').geometry.positions;
+		for (let i = 0; i < arc.length; i += 3) assert.ok(Math.abs(Math.hypot(arc[i]!, arc[i + 1]!) - 5) < 0.02, `${name}: arc`);
+		assert.deepEqual(of('arc').material!.data.baseColor!.slice(0, 3), [1, 0, 0], `${name}: a color of its own`);
+		const inner = m.meshes.filter((x) => x.node.name === 'inner');
+		assert.equal(inner.length, 1, `${name}: the block's mesh shows where the block is, and only there`);
+		m.root.updateWorldMatrices();
+		near2(inner[0]!.node.worldMatrix.slice(12, 15), [0, 50, 0], `${name}: block`);
+		assert.deepEqual([inner[0]!.material!.data.alphaMode, inner[0]!.material!.data.baseColor![3]], ['blend', 0.5], `${name}: glass`);
+	}
+});
+
+test('fbx of version 6, and what USD files have besides meshes', async () => {
+	const six = await readModel(fbx, fixture('six.fbx'), { 'white.jpg': new Uint8Array() });
+	assert.deepEqual([six.meshes.length, six.meshes.map((x) => x.material!.name), six.meshes[1]!.material!.maps!.baseColorTexture!.file, six.meters], [2, ['Red', 'Pic'], 'white.jpg', 0.01]);
+	assert.equal((nodeOf(six, 'Bulb').attachment as { kind: string }).kind, 'spot-light');
+	const move = six.animations![0]!.tracks.find((t) => t.path === 'translation')!;
+	near2([move.values[0]!, move.values.at(-3)!], [100, 300], 'its keys');
+	const m = await readModel(usd, fixture('all.usda'), { 'sub.usda': fixture('sub.usda'), 'anim.usda': fixture('anim.usda') }), kind = (n: string): string => (nodeOf(m, n).attachment as { kind: string }).kind;
+	assert.deepEqual(['Bulb', 'Sun', 'Panel', 'Sky', 'Cam'].map(kind), ['point-light', 'directional-light', 'rect-area-light', 'ambient-light', 'camera']);
+	const cage = m.meshes.find((x) => x.node.name === 'Cage')!, top = [...cage.geometry.positions].filter((_, i) => i % 3 === 1);
+	assert.ok(cage.geometry.indices.length === 576 && Math.max(...top) === 1 && Math.min(...top) > -0.9, 'a creased edge stays, the rest turns round');
+	near2(cage.material!.data.baseColor!, [0.25, 0.3, 0.7, 1], 'a MaterialX color, multiplied');
+	const bowl = m.meshes.find((x) => x.node.name === 'Bowl')!.geometry.positions;
+	for (let i = 0; i < bowl.length; i += 3) assert.ok(Math.abs(Math.hypot(bowl[i]! + 2, bowl[i + 1]!) - 1) < 1e-3, 'a quarter of a pipe');
+	assert.deepEqual(m.meshes.filter((x) => x.geometry.topology === 'lines').map((x) => x.node.name), ['Hair', 'Loop']);
+});
+
+test('materialx: a surface with what it mixes, as a material by name', async () => {
+	const m = await readModel(materialx, `<?xml version="1.0"?><materialx version="1.38"><standard_surface name="S" type="surfaceshader"><input name="base" type="float" value="1"/><input name="base_color" type="color3" nodename="mul"/><input name="specular_roughness" type="float" value="0.3"/><input name="metalness" type="float" value="1"/></standard_surface><multiply name="mul" type="color3"><input name="in1" type="color3" value="0.5, 1, 1"/><input name="in2" type="float" value="0.5"/></multiply><surfacematerial name="Copper" type="material"><input name="surfaceshader" type="surfaceshader" nodename="S"/></surfacematerial></materialx>`);
+	assert.deepEqual([m.meshes.length, m.materials!.map((x) => x.name), m.materials![0]!.data.metallic, m.materials![0]!.data.roughness], [0, ['Copper'], 1, 0.3]);
+	near2(m.materials![0]!.data.baseColor!, [0.25, 0.5, 0.5, 1], 'its color');
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const loaded = await buildModel(new TextEncoder().encode('<materialx version="1.38"><open_pbr_surface name="S" type="surfaceshader"><input name="coat_weight" type="float" value="1"/></open_pbr_surface><surfacematerial name="M" type="material"><input name="surfaceshader" type="surfaceshader" nodename="S"/></surfacematerial></materialx>'), 'https://example.com/m.mtlx', materialx, scene, renderer, { physical: physicalMaterial });
+	assert.deepEqual([loaded.materials.get('M')!.value.shading, loaded.materials.get('M')!.value.clearcoat], ['physical', 1]);
+	loaded.dispose();
+});
+
+test('svg: paths, holes, lines, styles, transforms and uses', async () => {
+	const said: string[] = [], shapes = parseSVG(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><style>.b{fill:#00f;stroke:none} #big{stroke-width:4}</style><defs><rect id="r" width="10" height="10"/></defs>
+		<path id="ring" fill-rule="evenodd" d="M0 0h20v20h-20zM5 5h10v10h-10z"/><g transform="translate(50 0) scale(2)" class="b"><use href="#r" x="5"/></g>
+		<circle id="big" cx="50" cy="50" r="10" fill="none" stroke="rgb(255,0,0)" stroke-opacity=".5"/><path id="arc" d="M10 80a10 10 0 0120 0"/><text>hi</text><rect width="5" height="5" display="none"/></svg>`, (w) => said.push(w));
+	assert.deepEqual([shapes.map((s) => s.name), said.length], [['ring', 'r', 'big', 'arc'], 1]);
+	const [ring, box, circle, arc] = shapes as [typeof shapes[0], typeof shapes[0], typeof shapes[0], typeof shapes[0]], cover = (p: readonly (readonly number[])[]): number => { let sum = 0; for (let i = 0; i < p.length; i += 3) sum += Math.abs((p[i + 1]![0]! - p[i]![0]!) * (p[i + 2]![1]! - p[i]![1]!) - (p[i + 2]![0]! - p[i]![0]!) * (p[i + 1]![1]! - p[i]![1]!)) / 2; return sum; };
+	assert.deepEqual([ring.areas.length, ring.areas[0]!.holes.length, box.fillColor], [1, 1, [0, 0, 1, 1]]);
+	assert.deepEqual([Math.min(...box.areas[0]!.outline.map((p) => p[0])), Math.max(...box.areas[0]!.outline.map((p) => p[0]))], [60, 80]);
+	near2([cover(circle.stroke)], [2 * Math.PI * 10 * 4], 'a ring as wide as its line, with nothing twice', 1);
+	assert.deepEqual(circle.strokeColor, [1, 0, 0, 0.5]);
+	near2([Math.min(...arc.areas[0]!.outline.map((p) => p[1]))], [70], 'an arc whose flags run together', 0.01);
+	const { geometry } = { geometry: extrudeSVG(ring, { depth: 3 })[0]! };
+	near2([geometry.bounds.max[1], geometry.bounds.min[1]], [0, -20], 'stands up');
+	const m = await readModel(svg, '<svg><rect width="4" height="4" fill="red"/><path d="M0 0L4 4" stroke="#fff"/></svg>');
+	assert.deepEqual([m.meshes.length, facing(m.meshes[0]!), m.meshes[1]!.node.position[2] > m.meshes[0]!.node.position[2]], [2, 1, true]);
+});
+
+test('applyMDD(): a baked simulation as blend shapes, for a mesh whose vertices were split', () => {
+	const mesh = createBoxGeometry(2), corners = [[-1, -1, -1], [1, -1, -1], [-1, 1, -1], [1, 1, -1], [-1, -1, 1], [1, -1, 1], [-1, 1, 1], [1, 1, 1]], view = new DataView(new ArrayBuffer(8 + 8 + 2 * 8 * 12));
+	view.setInt32(0, 2), view.setInt32(4, 8), view.setFloat32(12, 1.5);
+	[0, 1].forEach((f) => corners.forEach((p, i) => p.forEach((x, k) => view.setFloat32(16 + (f * 8 + i) * 12 + k * 4, x + (f && k === 1 ? 3 + i : 0)))));
+	const { geometry, clipFor } = applyMDD(mesh, view.buffer), clip = clipFor(new SceneNode()), moved = geometry.morphTargets![1]!.positions!;
+	assert.deepEqual([geometry.morphTargets!.length, clip.duration, [...clip.tracks[0]!.values], Math.max(...geometry.morphTargets![0]!.positions!.map(Math.abs))], [2, 1.5, [1, 0, 0, 1], 0]);
+	for (let i = 0; i < moved.length; i += 3) near2(moved.slice(i, i + 3), [0, 3 + corners.findIndex((c) => c.every((x, k) => x === mesh.positions[i + k])), 0], 'each vertex goes with its point');
+	assert.throws(() => applyMDD(mesh, new Uint8Array(12)), /MDD/);
+});
+
+test('exportUSDZ(): skins, blend shapes and an animation read back as they move', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const plain = createBoxGeometry(1), count = plain.positions.length / 3, joints = new Uint16Array(count * 4), weights = new Float32Array(count * 4), up = new Float32Array(count * 3);
+	// Weights that don't add up to 1, which USD would take as they are.
+	for (let i = 0; i < count; i++) (joints[i * 4 + 1] = 1), (weights[i * 4 + +(plain.positions[i * 3 + 1]! > 0)] = 1.5), (up[i * 3] = plain.positions[i * 3 + 1]! > 0 ? 1 : 0);
+	const look = registerMaterial(scene, 'm', pbrMaterial({})), top = new SceneNode({ name: 'top', scale: [0.01, 0.01, 0.01], position: [1, 0, 0] }), hip = new SceneNode({ name: 'bone', position: [0, -50, 0] }), knee = new SceneNode({ name: 'bone', position: [0, 50, 0] });
+	const inverse = new Float32Array(32);
+	[-50, 0].forEach((y, i) => inverse.set([100, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 0, -y, 0, 1], i * 16));
+	const body = new SceneNode({ name: 'body' }), face = new SceneNode({ name: 'face', position: [500, 0, 0], scale: [100, 100, 100] });
+	scene.add(top), top.add(hip), hip.add(knee), top.add(body), top.add(face);
+	const rigged = { ...plain, joints, weights }, soft = { ...plain, morphTargets: [{ name: 'lean', positions: up }] };
+	body.attach({ kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'a', rigged), material: look, castShadow: true, receiveShadow: true, skin: { joints: [hip, knee], inverseBindMatrices: inverse } });
+	face.attach({ kind: 'mesh', geometry: uploadGeometry(scene, renderer, 'b', soft), material: look, castShadow: true, receiveShadow: true, morphWeights: new Float32Array(1) });
+	const clip: AnimationClip = { name: 'go', duration: 2, tracks: [
+		{ target: knee, path: 'rotation', interpolation: 'LINEAR', times: new Float32Array([0, 2]), values: new Float32Array([0, 0, 0, 1, 0, 0, 1, 0]) },
+		{ target: face, path: 'weights', interpolation: 'STEP', times: new Float32Array([0, 1]), values: new Float32Array([0, 1]) },
+		{ target: top, path: 'translation', interpolation: 'CUBICSPLINE', times: new Float32Array([0, 2]), values: new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0]) },
+	] };
+	const said: string[] = [], file = await exportUSDZ(scene.root, { animation: clip, onWarning: (w) => said.push(w) });
+	using scene2 = new SceneGraph();
+	const back = await buildModel(file, 'https://example.com/a.usdz', usd, scene2, renderer, { onWarning: (w) => said.push(w) });
+	assert.deepEqual([said, back.animations.length, back.animations[0]!.duration], [[], 1, 2]);
+	const mixers = [new AnimationMixer(), new AnimationMixer()];
+	mixers[0]!.clipAction(clip).play(), mixers[1]!.clipAction(back.animations[0]!).play();
+	/** Where every vertex of a scene is, in some order that both have. */
+	const points = (s: SceneGraph): string[] => {
+		const out: string[] = [], visit = (n: SceneNode): void => { const a = n.attachment, m = n.worldMatrix; if (a?.kind === 'mesh') { const p = a.geometry.value.positions; for (let i = 0; i < p.length; i += 3) out.push([0, 1, 2].map((k) => (Math.round((m[k]! * p[i]! + m[4 + k]! * p[i + 1]! + m[8 + k]! * p[i + 2]! + m[12 + k]!) * 200) / 200 + 0).toFixed(3)).join()); } n.children.forEach(visit); };
+		visit(posedCopy(s.root).node);
+		return out.sort();
+	};
+	const seen = new Set<string>();
+	for (const t of [0, 0.7, 1.31, 1.99]) {
+		mixers.forEach((m) => m.setTime(t));
+		const want = points(scene), got = points(scene2), far = want.map((w, i) => Math.max(...w.split(',').map((x, k) => Math.abs(+x - +got[i]!.split(',')[k]!))));
+		assert.ok(got.length === want.length && Math.max(...far) <= 0.0101, `at ${t}: off by ${Math.max(...far)}`);
+		seen.add(want.join());
+	}
+	assert.equal(seen.size, 4, 'it moves');
+	const text = new TextDecoder().decode(await unzip(file).get('model.usda')!());
+	assert.ok(text.includes('SkelRoot') && !/jointWeights = \[[^\]]*1\.5/.test(text));
+});
+
+test('splats: every format gives the same cloud', async () => {
+	const read = async (name: string): Promise<SplatData> => (name.endsWith('ksplat') ? ksplat : name.endsWith('spz') ? spz : splatPLY)(fixture(name)), want = await read('d0.ply'), sides = await read('d3.ply');
+	assert.deepEqual([want.count, want.degree, sides.degree, want.down], [40, 0, 3, true]);
+	/** A splat of `b` for each of `a`: KSPLAT files keep them by place. */
+	const match = (a: SplatData, b: SplatData): number[] => Array.from({ length: a.count }, (_, i) => { let best = 0, least = Infinity; for (let j = 0; j < b.count; j++) { const d = Math.hypot(...[0, 1, 2].map((k) => a.positions[i * 3 + k]! - b.positions[j * 3 + k]!)); if (d < least) (least = d), (best = j); } return best; });
+	for (const [name, place, size, color, side] of [['d3.ply', 0, 0, 0, 0], ['k0.ksplat', 0, 1e-9, 1, 0], ['k1.ksplat', 1e-4, 1e-7, 1, 2], ['k2.ksplat', 1e-4, 1e-7, 1, 3], ['p2.compressed.ply', 5e-4, 5e-6, 3, 5], ['v1.spz', 4e-4, 2e-5, 6, 0], ['v2.spz', 3e-4, 2e-5, 6, 2]] as const) {
+		const got = await read(name), to = match(want, got), degree = got.degree!;
+		assert.equal(got.count, 40, name);
+		to.forEach((j, i) => {
+			near2(got.positions.slice(j * 3, j * 3 + 3), [...want.positions.slice(i * 3, i * 3 + 3)], `${name}: place`, place);
+			near2(got.shapes.slice(j * 6, j * 6 + 6), [...want.shapes.slice(i * 6, i * 6 + 6)], `${name}: shape`, size);
+			near2(got.colors.slice(j * 4, j * 4 + 4), [...want.colors.slice(i * 4, i * 4 + 4)], `${name}: color`, color);
+			const n = [0, 9, 24, 45][degree]!;
+			if (n) near2(got.harmonics!.slice(j * degree * 16, j * degree * 16 + n), [...sides.harmonics!.slice(i * 48, i * 48 + n)], `${name}: sides`, side);
+		});
+	}
+	assert.deepEqual([(await read('v2.spz')).down, (await read('v2.spz')).antialiased], [false, false]);
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const cloud = createSplats(scene, renderer, sides);
+	assert.ok(cloud.count === 40 && scene.root.children.includes(cloud.node));
+	cloud.dispose();
+	assert.deepEqual([scene.root.children.length, scene.registry.liveCount], [0, 0]);
+	await assert.rejects(async () => splat(new Uint8Array(33)), /\.splat/);
+	await assert.rejects(async () => splatPLY(new TextEncoder().encode('ply\nformat ascii 1.0\nend_header\n')), /binary/);
+});
+
+/** How much surface meshes have, and what they enclose. */
+const bulk = (meshes: readonly ModelMesh[], place: (m: ModelMesh) => ArrayLike<number> = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]): [area: number, volume: number] => {
+	let area = 0, volume = 0;
+	for (const mesh of meshes) {
+		const { positions: p, indices } = mesh.geometry, w = place(mesh), at = (i: number): number[] => [0, 1, 2].map((k) => w[k]! * p[i * 3]! + w[4 + k]! * p[i * 3 + 1]! + w[8 + k]! * p[i * 3 + 2]! + w[12 + k]!);
+		for (let i = 0; i < indices.length; i += 3) {
+			const [a, b, c] = [at(indices[i]!), at(indices[i + 1]!), at(indices[i + 2]!)] as [number[], number[], number[]], u = b.map((x, k) => x - a[k]!), v = c.map((x, k) => x - a[k]!), n = [u[1]! * v[2]! - u[2]! * v[1]!, u[2]! * v[0]! - u[0]! * v[2]!, u[0]! * v[1]! - u[1]! * v[0]!];
+			(area += Math.hypot(...n) / 2), (volume += n.reduce((s, x, k) => s + x * a[k]!, 0) / 6);
+		}
+	}
+	return [area, volume];
+};
+const about = (got: number, want: number, what: string, share = 0.01): void => assert.ok(Math.abs(got - want) <= Math.abs(want) * share, `${what}: ${got} is not about ${want}`);
+const worldOf = (m: { root: SceneNode }) => (m.root.updateWorldMatrices(), (x: ModelMesh): ArrayLike<number> => x.node.worldMatrix);
+
+test('step: a solid with curved faces, its units, name and color', async () => {
+	const m = await readModel(step, `ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(0.,0.,5.));#3=CARTESIAN_POINT('',(2.,0.,0.));#4=CARTESIAN_POINT('',(2.,0.,5.));
+#5=DIRECTION('',(0.,0.,1.));#6=DIRECTION('',(1.,0.,0.));#7=AXIS2_PLACEMENT_3D('',#1,#5,#6);#8=AXIS2_PLACEMENT_3D('',#2,#5,#6);
+#9=VERTEX_POINT('',#3);#10=VERTEX_POINT('',#4);#11=CIRCLE('',#7,2.);#12=CIRCLE('',#8,2.);#13=VECTOR('',#5,1.);#14=LINE('',#3,#13);
+#15=EDGE_CURVE('',#9,#9,#11,.T.);#16=EDGE_CURVE('',#10,#10,#12,.T.);#17=EDGE_CURVE('',#9,#10,#14,.T.);
+#18=ORIENTED_EDGE('',*,*,#15,.T.);#19=ORIENTED_EDGE('',*,*,#17,.T.);#20=ORIENTED_EDGE('',*,*,#16,.F.);#21=ORIENTED_EDGE('',*,*,#17,.F.);
+#22=EDGE_LOOP('',(#18,#19,#20,#21));#23=FACE_OUTER_BOUND('',#22,.T.);#24=CYLINDRICAL_SURFACE('',#7,2.);#25=ADVANCED_FACE('',(#23),#24,.T.);
+#26=ORIENTED_EDGE('',*,*,#16,.T.);#27=EDGE_LOOP('',(#26));#28=FACE_OUTER_BOUND('',#27,.T.);#29=PLANE('',#8);#30=ADVANCED_FACE('',(#28),#29,.T.);
+#31=ORIENTED_EDGE('',*,*,#15,.F.);#32=EDGE_LOOP('',(#31));#33=FACE_OUTER_BOUND('',#32,.T.);#34=PLANE('',#7);#35=ADVANCED_FACE('',(#33),#34,.F.);
+#36=CLOSED_SHELL('',(#25,#30,#35));#37=MANIFOLD_SOLID_BREP('pin',#36);
+#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#41=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));#42=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#43=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#40,#41,#42))REPRESENTATION_CONTEXT('',''));
+#44=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#7,#37),#43);#45=APPLICATION_CONTEXT('');#46=PRODUCT_CONTEXT('',#45,'');#47=PRODUCT('Pin','Pin','',(#46));
+#48=PRODUCT_DEFINITION_FORMATION('','',#47);#49=PRODUCT_DEFINITION_CONTEXT('',#45,'');#50=PRODUCT_DEFINITION('','',#48,#49);#51=PRODUCT_DEFINITION_SHAPE('','',#50);#52=SHAPE_DEFINITION_REPRESENTATION(#51,#44);
+#60=COLOUR_RGB('',1.,0.,0.);#61=FILL_AREA_STYLE_COLOUR('',#60);#62=FILL_AREA_STYLE('',(#61));#63=SURFACE_STYLE_FILL_AREA(#62);#64=SURFACE_SIDE_STYLE('',(#63));#65=SURFACE_STYLE_USAGE(.BOTH.,#64);#66=PRESENTATION_STYLE_ASSIGNMENT((#65));#67=STYLED_ITEM('',(#66),#37);
+#68=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#67),#43);
+ENDSEC;END-ISO-10303-21;`, {}), [area, volume] = bulk(m.meshes, worldOf(m));
+	assert.deepEqual([m.said, m.up, m.meters, m.meshes[0]!.material!.data.baseColor!.slice(0, 3)], [[], 'z', 0.001, [1, 0, 0]]);
+	about(area, 28 * Math.PI, 'surface'), about(volume, 20 * Math.PI, 'volume', 0.02);
+	assert.ok(m.meshes.every((x) => facing(x) === 1), 'normals and faces agree');
+	assert.ok(nodeOf(m, 'Pin'));
+});
+
+test('iges: a surface cut by a curve, from lines of 80 letters', async () => {
+	// A sheet of 4 by 4 (a NURBS surface), of which a circle of radius 1 is left out.
+	const parts: [type: number, data: string, form?: number][] = [
+		[128, '128,1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,0.,0.,0.,4.,0.,0.,0.,4.,0.,4.,4.,0.,0.,1.,0.,1.;'],
+		[102, '102,4,5,7,9,11;'], [110, '110,0.,0.,0.,4.,0.,0.;'], [110, '110,4.,0.,0.,4.,4.,0.;'], [110, '110,4.,4.,0.,0.,4.,0.;'], [110, '110,0.,4.,0.,0.,0.,0.;'],
+		[142, '142,0,1,0,3,2;'], [100, '100,0.,2.,2.,3.,2.,3.,2.;'], [142, '142,0,1,0,15,2;'], [144, '144,1,1,1,13,17;'],
+	];
+	const line = (text: string, kind: string, n: number): string => `${text.padEnd(72)}${kind}${`${n}`.padStart(7)}`, eight = (...n: (number | string)[]): string => n.map((x) => `${x}`.padStart(8)).join('');
+	const rows: string[] = [], where = parts.map(([, data], i) => { const from = rows.length + 1; for (let o = 0; o < data.length; o += 64) rows.push(line(`${data.slice(o, o + 64).padEnd(64)}${`${i * 2 + 1}`.padStart(8)}`, 'P', rows.length + 1)); return [from, rows.length + 1 - from]; });
+	const file = [line('', 'S', 1), line('1H,,1H;,,,,,32,38,6,308,15,,1.,2,2HMM,1,0.01,,0.001,4.;', 'G', 1), ...parts.flatMap(([type, , form = 0], i) => [line(eight(type, where[i]![0]!, 0, 0, 0, 0, 0, 0, i === parts.length - 1 ? '00000000' : '00010000'), 'D', i * 2 + 1), line(eight(type, 0, 0, where[i]![1]!, form, '', '', '', 0), 'D', i * 2 + 2)]), ...rows, line(`S${'1'.padStart(7)}G${'1'.padStart(7)}D${`${parts.length * 2}`.padStart(7)}P${`${rows.length}`.padStart(7)}`, 'T', 1)].join('\n');
+	const m = await readModel(iges, file, {});
+	assert.deepEqual([m.said, m.meters], [[], 0.001]);
+	about(bulk(m.meshes)[0], 16 - Math.PI, 'surface');
+});
+
+test('ifc: a wall with an opening in it, on its storey, with its color', async () => {
+	const m = await readModel(ifc, `ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);#4=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#5=IFCUNITASSIGNMENT((#4));
+#6=IFCPROJECT('a',$,'House',$,$,$,$,(#3),#5);#7=IFCCARTESIANPOINT((0.,0.,3000.));#8=IFCAXIS2PLACEMENT3D(#7,$,$);#9=IFCLOCALPLACEMENT($,#8);#10=IFCBUILDINGSTOREY('b',$,'First',$,$,#9,$,$,.ELEMENT.,3000.);
+#11=IFCRELAGGREGATES('c',$,$,$,#6,(#10));#12=IFCLOCALPLACEMENT(#9,#2);#13=IFCDIRECTION((0.,0.,1.));
+#14=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4000.,200.);#15=IFCEXTRUDEDAREASOLID(#14,#2,#13,3000.);#16=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#15));#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));#18=IFCWALL('d',$,'Wall',$,$,#12,#17,$,$);
+#19=IFCRELCONTAINEDINSPATIALSTRUCTURE('e',$,$,$,(#18),#10);
+#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1000.,600.);#21=IFCCARTESIANPOINT((0.,0.,1000.));#22=IFCAXIS2PLACEMENT3D(#21,$,$);#23=IFCLOCALPLACEMENT(#12,#22);#24=IFCEXTRUDEDAREASOLID(#20,#2,#13,1000.);#25=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#24));#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+#27=IFCOPENINGELEMENT('f',$,'Hole',$,$,#23,#26,$,.OPENING.);#28=IFCRELVOIDSELEMENT('g',$,$,$,#18,#27);
+#30=IFCCOLOURRGB($,0.,0.,1.);#31=IFCSURFACESTYLERENDERING(#30,0.5,$,$,$,$,$,$,.FLAT.);#32=IFCSURFACESTYLE($,.BOTH.,(#31));#33=IFCSTYLEDITEM(#15,(#32),$);
+ENDSEC;END-ISO-10303-21;`, {}), [, volume] = bulk(m.meshes, worldOf(m));
+	assert.deepEqual([m.said, m.meshes.length, m.meshes[0]!.material!.data.baseColor], [[], 1, [0, 0, 1, 0.5]]);
+	about(volume * m.meters! ** 3, 4 * 0.2 * 3 - 0.2, 'what is left of the wall', 1e-5);
+	let up: SceneNode | null = m.meshes[0]!.node;
+	const over: string[] = [];
+	for (; up; up = up.parent) over.push(up.name);
+	assert.ok(over.indexOf('Wall') < over.indexOf('First') && over.includes('Wall'), over.join());
+	about(Math.max(...m.meshes[0]!.geometry.positions.filter((_, i) => i % 3 === 2)) * m.meters! + m.meshes[0]!.node.worldMatrix[14]! * m.meters!, 6, 'on its storey', 1e-5);
+});
+
+test('nrrd: numbers in every form, the surface in a volume and slices of it', async () => {
+	const head = (type: string, encoding: string, size = 2): string => `NRRD0004\n# made for this\ntype: ${type}\ndimension: 3\nsizes: ${size} ${size} ${size}\nspacings: 1 1 2\nendian: big\nencoding: ${encoding}\n\n`, bytes = (a: string, b: Uint8Array): Uint8Array => { const t = new TextEncoder().encode(a), out = new Uint8Array(t.length + b.length); out.set(t), out.set(b, t.length); return out; };
+	const big = new Uint8Array(16);
+	[1, -2, 3, 4, 5, 6, 7, 300].forEach((x, i) => new DataView(big.buffer).setInt16(i * 2, x));
+	for (const file of [bytes(head('short', 'raw'), big), bytes(head('int16', 'gzip'), new Uint8Array(gzipSync(big))), bytes(head('short', 'bzip2'), Uint8Array.from(atob('QlpoOTFBWSZTWQUyJHIAAABQAO+AAAQAAaAAMQAwIAbUIvNQmc6PF3JFOFCQBTIkcg=='), (c) => c.charCodeAt(0))), bytes(head('short', 'ascii'), new TextEncoder().encode('1 -2 3 4\n5 6 7 300\n')), bytes(head('short', 'hex'), new TextEncoder().encode([...big].map((x) => x.toString(16).padStart(2, '0')).join('')))]) assert.deepEqual(Array.from((await parseNRRD(file)).data), [1, -2, 3, 4, 5, 6, 7, 300]);
+	const n = 21, ball = Uint8Array.from({ length: n ** 3 }, (_, i) => Math.max(0, 200 - 14 * Math.hypot((i % n) - 10, (Math.floor(i / n) % n) - 10, Math.floor(i / n / n) - 10))), volume = await parseNRRD(bytes(head('uchar', 'raw', n), ball)), surface = volumeSurface(volume, 102);
+	const [, inside] = bulk([{ geometry: surface } as ModelMesh]);
+	about(inside, (4 / 3) * Math.PI * 7 ** 3, 'a ball of radius 7, in steps', 0.03);
+	near2([volume.matrix[0]!, volume.matrix[5]!, volume.matrix[10]!], [1, 1, 2], 'and how long those are');
+	const slice = volumeSlice(volume, 'z', 10);
+	assert.deepEqual([slice.width, slice.height], [n, n]);
+	assert.equal((await readModel(nrrd, bytes(head('uchar', 'raw', n), ball))).meshes.length, 1);
+});
+
+test('rhino: solids without a mesh for them', async () => {
+	const m = await readModel(rhino, fixture('solid.3dm')), of = (n: string): [number, number] => bulk(m.meshes.filter((x) => x.node.name === n));
+	assert.deepEqual(m.said, []);
+	about(of('ball')[0], 100 * Math.PI, 'surface of the ball', 0.015), about(of('ball')[1], (500 / 3) * Math.PI, 'the ball', 0.02);
+	about(of('plate')[1], (80 - 4 * Math.PI) * 5, 'the plate with a hole');
+});
+
+test('rhino: SubDs without a mesh for them', async () => {
+	const m = await readModel(rhino, fixture('subd.3dm')), [area, volume] = bulk(m.meshes);
+	assert.deepEqual([m.said, m.meshes.length], [[], 1]);
+	// As Rhino's own code has it.
+	about(area, 210.8, 'surface', 1e-3), about(volume, 292.96, 'volume', 1e-3);
+	assert.ok(m.meshes.every((x) => facing(x) === 1));
+});
+
+/** IGES: each part's type, form, numbers, and how it is used and moved. */
+const igesOf = (parts: readonly (readonly [type: number, form: number, values: readonly (number | string)[], how?: { readonly use?: string; readonly move?: number }])[]): string => {
+	const eight = (...n: (number | string)[]): string => n.map((x) => `${x}`.padStart(8)).join(''), rows: string[] = [], where: string[] = [];
+	parts.forEach(([type, form, values, { use = '00000000', move = 0 } = {}], i) => {
+		const lines = `${[type, ...values].join()};`.match(/.{1,64}/g)!, of = i * 2 + 1;
+		where.push(`${eight(type, rows.length + 1, 0, 0, 0, 0, move, 0)}${use}D${`${of}`.padStart(7)}`, `${eight(type, 0, 0, lines.length, form, '', '', '', 0)}D${`${of + 1}`.padStart(7)}`);
+		for (const text of lines) rows.push(`${text.padEnd(64)}${eight(of)}P${`${rows.length + 1}`.padStart(7)}`);
+	});
+	return [`${''.padEnd(72)}S      1`, `${'1H,,1H;,,,,,32,38,6,308,15,,1.,2,2HMM,1,0.01,,0.001,40.;'.padEnd(72)}G      1`, ...where, ...rows, `${`S      1G      1D${`${where.length}`.padStart(7)}P${`${rows.length}`.padStart(7)}`.padEnd(72)}T      1`].join('\n');
+};
+const PART = { use: '00010000' };
+
+test('iges: solids made of blocks, balls and what is turned or pulled, joined and cut', async () => {
+	const PI = Math.PI;
+	for (const [name, want, parts] of [
+		['a wedge', 15, [[152, 0, [4, 2, 3, 1]]]],
+		['a pipe', PI * 20, [[154, 0, [5, 2, 1, 0, 0, 1, 0, 0]]]],
+		['a cone', PI * 7, [[156, 0, [3, 2, 1, 0, 0, 0, 0, 0, 1]]]],
+		['an ellipsoid', PI * 8, [[168, 0, [1, 2, 3, 1, 0, 0]]]],
+		['a turned circle', 2 * PI * PI * 3, [[100, 0, [0, 3, 0, 4, 0, 4, 0], PART], [162, 1, [1, 1, 0, 0, 0, 0, 1, 0]]]],
+		['a block with a hole', 64 - PI * 4, [[150, 0, [4, 4, 4], PART], [154, 0, [4, 1, 2, 2, 0, 0, 0, 1], PART], [180, 0, [3, -1, -3, 3]]]],
+		['a wall on a foot, flush, and a peg through both', 8 + 8 + 4 + PI * 0.25, [[150, 0, [4, 2, 1], PART], [150, 0, [1, 2, 5], PART], [150, 0, [2, 2, 1, 4], PART], [150, 0, [2, 2, 1, 4], PART], [154, 0, [2, 0.5, 2, 1, 0], PART], [180, 0, [9, -1, -3, 1, -5, 1, -7, 1, -9, 1]]]],
+		['one in another place', PI * (32 / 3), [[158, 0, [1], PART], [308, 0, [0, '3Hsub', 1, 1], { use: '00000200' }], [408, 0, [3, 30, 0, 0, 2]]]],
+	] as const) {
+		const m = await readModel(iges, igesOf(parts)), [, volume] = bulk(m.meshes, worldOf(m));
+		assert.deepEqual(m.said, [], name);
+		about(volume, want, name, 0.02);
+		if (want === PI * (32 / 3)) about(worldOf(m)(m.meshes[0]!)[12]!, 30, 'and there it is', 1e-5);
+	}
+});
+
+const TINY_FONT = (): Font => parseFont(new Uint8Array(inflateSync(Uint8Array.from(atob(TINY), (c) => c.charCodeAt(0)))));
+const withFont = async (format: ModelReader, file: string, font?: Font): Promise<Model & { said: string[] }> => { const said: string[] = []; return { ...(await format(new TextEncoder().encode(file), { read: async () => assert.fail(), warn: (m) => void said.push(m), subdivide: 1, ...(font ? { font } : {}) })), said }; };
+
+const PLAIN_LETTERS = 'there are no fonts here, so the words are drawn in plain lines: give loadModel() a font for them';
+/** As on a computer with these fonts, or none: Node's way to its files is another meanwhile. */
+const withFonts = async <T>(fonts: Readonly<Record<string, () => Uint8Array>> | undefined, run: () => Promise<T>): Promise<T> => {
+	const host = (globalThis as unknown as { process: { getBuiltinModule: unknown } }).process, had = host.getBuiltinModule;
+	host.getBuiltinModule = fonts && ((name: string) => name === 'node:fs' && { readdirSync: (dir: string) => (dir === '/usr/share/fonts' ? Object.keys(fonts) : assert.fail()), readFileSync: (path: string) => fonts[path.slice('/usr/share/fonts/'.length)]!() });
+	try { return await run(); } finally { host.getBuiltinModule = had; }
+};
+
+test('words without a browser: in the fonts of the computer, or else in plain lines', async () => {
+	const drawing = '<svg viewBox="0 0 100 100"><text y="50" font-size="20" font-family="Arial">H</text></svg>', tiny = (): Uint8Array => new Uint8Array(inflateSync(Uint8Array.from(atob(TINY), (c) => c.charCodeAt(0))));
+	const plain = await withFonts(undefined, () => withFont(svg, drawing)), [x0, x1, y0, y1] = reach(plain.meshes[0]!) as [number, number, number, number];
+	assert.deepEqual([plain.said, plain.meshes.length], [[PLAIN_LETTERS], 1]);
+	assert.ok(x0 >= 0 && x1 > 5 && x1 < 20 && Math.abs(y0 + 50) < 2 && y1 > -40 && y1 < -30, `an H on its line: ${[x0, x1, y0, y1]}`);
+	const given = await withFont(svg, drawing.replace('>H<', '>ab<'), TINY_FONT()), found = await withFonts({ 'truetype/Arial.ttf': tiny, 'broken/Helvetica.ttf': () => new Uint8Array(9) }, () => withFont(svg, drawing.replace('>H<', '>ab<').replace('Arial', 'Helvetica, serif')));
+	assert.deepEqual([found.said, reach(found.meshes[0]!)], [[], reach(given.meshes[0]!)], 'as if it were given');
+	assert.deepEqual((await withFonts({}, () => withFont(svg, drawing))).said, [PLAIN_LETTERS], 'a computer without fonts');
+});
+
+test('iges, step: dimensions and notes, with the letters of a font', async () => {
+	const file = igesOf([[150, 0, [4, 2, 1]], [212, 0, [1, 2, 2, 1, 1, Math.PI / 2, 0, 0, 0, 1, -2, 0, '2Hab'], { use: '00010100' }], [214, 2, [1, 0.3, 0.1, 0, 0, -1.5, 4, -1.5], { use: '00010100' }], [216, 0, [3, 5, 5, 0, 0], { use: '00000100' }]]);
+	for (const font of [undefined, TINY_FONT()]) {
+		const m = await withFonts(undefined, () => withFont(iges, file, font)), notes = m.meshes.filter((x) => x.node.name === 'dimensions and notes');
+		assert.deepEqual([m.said, notes.map((x) => x.geometry.topology ?? 'faces')], [font ? [] : [PLAIN_LETTERS], ['faces', 'lines']]);
+		if (font) { const [x0, x1, y0, y1, z0, z1] = reach(notes[0]!); near2([x0!, y0!, z0!, z1!], [1, -2, 0, 0], 'words where they go', 0.01); assert.ok(x1! > 1.4 && x1! <= 3 && y1! > -1.5 && y1! <= -1, 'within their box'); }
+		const lines = reach(notes.at(-1)!);
+		near2([lines[0]!, lines[1]!], [0, 4], 'its line and arrow', 1e-5);
+	}
+	const pin = (more: string): string => `ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','',(''),(''),'','','');FILE_SCHEMA(('AP242'));ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(1.,2.,3.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(0.,1.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#6=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#5))REPRESENTATION_CONTEXT('',''));
+#7=SHAPE_REPRESENTATION('',(#4),#6);#8=APPLICATION_CONTEXT('');#9=PRODUCT_CONTEXT('',#8,'');#10=PRODUCT('Pin','Pin','',(#9));#11=PRODUCT_DEFINITION_FORMATION('','',#10);#12=PRODUCT_DEFINITION_CONTEXT('',#8,'');#13=PRODUCT_DEFINITION('','',#11,#12);#14=PRODUCT_DEFINITION_SHAPE('','',#13);#15=SHAPE_DEFINITION_REPRESENTATION(#14,#7);
+#20=COLOUR_RGB('',0.,1.,0.);#21=CURVE_STYLE('',$,$,#20);#22=PRESENTATION_STYLE_ASSIGNMENT((#21));#23=CARTESIAN_POINT('',(0.,0.,0.));#24=CARTESIAN_POINT('',(7.,0.,0.));#25=POLYLINE('',(#23,#24));#26=GEOMETRIC_CURVE_SET('',(#25));#27=ANNOTATION_CURVE_OCCURRENCE('',(#22),#26);
+${more}
+ENDSEC;END-ISO-10303-21;`;
+	const words = `#30=EXTERNALLY_DEFINED_TEXT_FONT(IDENTIFIER('x'),$);#31=TEXT_LITERAL('','ab',#4,'baseline left',.RIGHT.,#30);#32=ANNOTATION_TEXT_OCCURRENCE('',(#22),#31);#40=DRAUGHTING_MODEL('',(#27,#32),#6);#41=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('','',#40,#7);`;
+	const m = await withFont(step, pin(words), TINY_FONT()), notes = m.meshes.filter((x) => x.node.name === 'dimensions and notes'), at = worldOf(m);
+	assert.deepEqual([m.said, notes.map((x) => x.geometry.topology ?? 'faces').sort(), nodeOf(m, 'dimensions and notes').parent!.name], [[], ['faces', 'lines'], 'Pin']);
+	const letters = notes.find((x) => !x.geometry.topology)!, [x0, , y0, , z0] = reach(letters), w = at(letters);
+	near2([x0! + w[12]!, y0! + w[13]!, z0! + w[14]!], [1 - 0.5 * (3 / 0.7), 2, 3], 'words run along Y there', 0.06);
+	assert.deepEqual((await withFonts(undefined, () => withFont(step, pin(words)))).said, [PLAIN_LETTERS]);
+});
+
+test('svg: words along a path, and all that takes painting, without a browser', async () => {
+	const m = await withFont(svg, '<svg viewBox="0 0 100 100"><path id="up" d="M50 90V10" fill="none"/><text font-size="20"><textPath href="#up" startOffset="25%">a</textPath></text></svg>', TINY_FONT());
+	assert.deepEqual(m.said, []);
+	// The letter is a box, half as high as its size, and stands to the left of a line that goes up.
+	const [x0, x1, y0, y1] = reach(m.meshes[0]!);
+	near2([x0!, x1!, y0!, y1!], [40, 50, -70, -68], 'on the path', 0.3);
+	const said: string[] = [], paint = async (inner: string): Promise<(x: number, y: number) => number[]> => {
+		const { meshes } = await svg(new TextEncoder().encode(`<svg viewBox="0 0 40 40">${inner}</svg>`), { read: async (name) => (assert.equal(name, 'two.png'), new Uint8Array([1])), warn: (w) => said.push(w), subdivide: 0, decode: async () => ({ width: 2, height: 1, format: 'rgba8unorm', data: new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]) }) });
+		assert.equal(meshes.length, 1, inner);
+		const [l, r, b, t] = reach(meshes[0]!) as [number, number, number, number], { width, height, data } = meshes[0]!.material!.maps!.baseColorTexture!.pixels as TextureData;
+		/** The color of a spot in the drawing; clear outside the picture. */
+		return (x, y) => { const u = Math.floor(((x - l) / (r - l)) * width), v = Math.floor(((y + t) / (t - b)) * height), o = (v * width + u) * 4; return u < 0 || v < 0 || u >= width || v >= height || !data[o + 3] ? [0, 0, 0, 0] : [...(data as Uint8Array).slice(o, o + 4)]; };
+	};
+	const dots = await paint('<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="5" fill="tomato"/></pattern><rect width="40" height="40" fill="url(#p)"/>');
+	assert.deepEqual([dots(12, 32), dots(17, 32), dots(12, 37)], [[255, 99, 71, 255], [0, 0, 0, 0], [0, 0, 0, 0]], 'tiles, in a color by its name');
+	const star = await paint('<clipPath id="c"><path clip-rule="evenodd" d="M0 0H30V30H0zM10 10H20V20H10z"/></clipPath><rect width="40" height="40" fill="hsl(120 100% 50%)" clip-path="url(#c)"/>');
+	assert.deepEqual([star(5, 5), star(15, 15), star(35, 5)], [[0, 255, 0, 255], [0, 0, 0, 0], [0, 0, 0, 0]], 'a clip with a hole');
+	const faded = await paint('<linearGradient id="g"><stop stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient><mask id="m"><rect width="40" height="40" fill="url(#g)"/></mask><rect width="40" height="40" fill="#00f" mask="url(#m)" opacity=".5"/>');
+	near2([faded(10, 20)[3]!, faded(30, 20)[3]!, faded(10, 20)[2]!], [255 * 0.375, 255 * 0.125, 255], 'a mask that fades', 2);
+	const soft = await paint('<filter id="f" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="2"/></filter><g filter="url(#f)"><rect x="15" y="0" width="10" height="40" fill="red"/></g>');
+	near2([15, 25, 13, 20].map((x) => soft(x, 20)[3]! / 255), [0.5, 0.5, 0.159, 0.988], 'as soft as a bell curve', 0.02);
+	const shade = await paint('<filter id="f" x="0" y="0" width="2" height="2"><feOffset in="SourceAlpha" dx="10" dy="10" result="o"/><feFlood flood-color="lime"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><rect width="20" height="20" fill="red" filter="url(#f)"/>');
+	assert.deepEqual([shade(5, 5), shade(15, 15), shade(25, 25), shade(25, 5)], [[255, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 0, 0]], 'a shadow of its own');
+	const arrow = await paint('<marker id="a" markerWidth="4" markerHeight="4" refX="0" refY="2" orient="auto"><rect width="4" height="4" fill="blue"/></marker><path d="M20 30V10" fill="none" stroke="red" stroke-width="2" marker-end="url(#a)"/>');
+	assert.deepEqual([arrow(20, 20), arrow(20, 5), arrow(17, 5), arrow(20, 1), arrow(14, 9)], [[255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255], [0, 0, 0, 0], [0, 0, 0, 0]], 'an end that points on');
+	const image = await paint('<image href="two.png" y="10" width="40" height="20"/>'), inner = await paint(`<image width="20" height="20" href="data:image/svg+xml,${encodeURIComponent('<svg viewBox="0 0 2 2"><circle cx="1" cy="1" r="1" fill="gold"/></svg>')}"/>`);
+	assert.deepEqual([image(4, 20), image(36, 20), image(20, 5), inner(10, 10), inner(1, 1), said], [[255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0], [255, 215, 0, 255], [0, 0, 0, 0], []], 'pictures, of pixels and of shapes');
+	const filled = await paint('<filter id="f" x="0" y="0" width="1" height="1"><feImage href="two.png" preserveAspectRatio="none"/></filter><rect width="40" height="40" fill="lime" filter="url(#f)"/>'), drawn = await paint('<defs><rect id="r" width="10" height="10" fill="blue"/></defs><filter id="f" x="0" y="0" width="1" height="1"><feImage href="#r" result="i"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="i"/></feMerge></filter><rect width="40" height="40" fill="lime" filter="url(#f)"/>');
+	assert.deepEqual([filled(4, 4), filled(36, 36), drawn(5, 5), drawn(20, 20), said], [[255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255], [0, 255, 0, 255], []], 'pictures and shapes in filters');
+});
+
+test('iges: every conic, and drawing sheets with views of the model', async () => {
+	// x² − y² = 1, y = x², and an ellipse leaning over.
+	for (const [name, form, [a, b, c, d, e, f], from, to] of [
+		['a hyperbola', 2, [1, 0, -1, 0, 0, -1], [Math.SQRT2, -1], [Math.sqrt(5), 2]], ['a parabola', 3, [1, 0, 0, 0, -1, 0], [-1, 1], [2, 4]], ['a leaning ellipse, most of the way round', 1, [1, 1, 1, 0, 0, -1], [0, 1], [1, 0]],
+	] as [string, number, [number, number, number, number, number, number], [number, number], [number, number]][]) {
+		const m = await readModel(iges, igesOf([[104, form, [a, b, c, d, e, f, 0, ...from, ...to]]])), [curve] = m.meshes, p = curve!.geometry.positions;
+		assert.deepEqual([m.said, p.length > 24], [[], true], name);
+		near2([p[0]!, p[1]!, p.at(-3)!, p.at(-2)!], [...from, ...to], `${name}: its ends`, 1e-3);
+		for (let i = 0; i < p.length; i += 3) { const [x, y] = [p[i]!, p[i + 1]!]; assert.ok(Math.abs(a * x * x + b * x * y + c * y * y + d * x + e * y + f) < 1e-3, `${name} at ${x}, ${y}`); }
+	}
+	// A block seen from above at half its size, and from the front, cut at X = 3; a line of the sheet's own.
+	const file = igesOf([[150, 0, [4, 2, 1]], [124, 0, [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0]], [108, 0, [1, 0, 0, 3, 0, 0, 0, 0, 0]], [410, 0, [1, 0.5]], [410, 0, [2, 1, 0, 0, 5], { move: 3 }], [110, 0, [0, 0, 0, 20, 0, 0], PART], [406, 15, [1, '5HFront'], PART], [406, 16, [2, 20, 10], PART], [404, 0, [2, 7, 1, 1, 9, 10, 5, 1, 11, 0, 2, 13, 15], { use: '00000100' }]]), m = await readModel(iges, file);
+	const sheet = nodeOf(m, 'sheet Front'), [lines] = m.meshes.filter((x) => x.node === sheet), all = m.meshes.filter((x) => x.node === sheet).flatMap(({ geometry: { positions: p } }) => Array.from({ length: p.length / 6 }, (_, i) => [...p.slice(i * 6, i * 6 + 6)]));
+	assert.deepEqual([m.said, sheet.visible, lines!.geometry.topology], [[], false, 'lines']);
+	const box = (keep: (l: number[]) => boolean): number[] => { const some = all.filter(keep).flatMap((l) => [[l[0]!, l[1]!], [l[3]!, l[4]!]]); return [Math.min(...some.map((p) => p[0]!)), Math.max(...some.map((p) => p[0]!)), Math.min(...some.map((p) => p[1]!)), Math.max(...some.map((p) => p[1]!))]; };
+	near2(box((l) => l[1]! > 0.5 && l[1]! < 4 && l[4]! > 0.5 && l[4]! < 4 && l[0]! < 9), [1, 3, 1, 2], 'from above, at half its size');
+	near2(box((l) => l[1]! > 4 && l[4]! > 4 && l[1]! < 9 && l[4]! < 9 && l[0]! > 5 && l[0]! < 19), [10, 13, 5, 6], 'from the front, cut');
+	near2(box(() => true), [0, 20, 0, 10], 'its own size');
+	// A block with a hole cut through it, from above: its sides and the round of the hole, and nothing between the pieces of its flat top.
+	const holed = await readModel(iges, igesOf([[150, 0, [4, 4, 1], PART], [154, 0, [4, 1, 2, 2, -1, 0, 0, 1], PART], [180, 0, [3, -1, -3, 3]], [410, 0, [1, 1]], [404, 0, [1, 7, 0, 0, 0], { use: '00000100' }]])), rims = holed.meshes.filter((x) => /^sheet/.test(x.node.name ?? '')).flatMap(({ geometry: { positions: p } }) => Array.from({ length: p.length / 6 }, (_, i) => [(p[i * 6]! + p[i * 6 + 3]!) / 2, (p[i * 6 + 1]! + p[i * 6 + 4]!) / 2] as const));
+	assert.ok(rims.length > 20 && rims.every(([x, y]) => Math.min(x, y, 4 - x, 4 - y) < 1e-3 || Math.abs(Math.hypot(x - 2, y - 2) - 1) < 0.01), 'only edges');
+	// The block from above again, where a smaller one below it can't be seen; then both from 10 above the middle of the upper one's top, onto a plane 5 below the eye.
+	const views = igesOf([[150, 0, [4, 2, 1, 0, 0, 5]], [150, 0, [1, 1, 1, 1, 0.5, 0]], [410, 0, [1, 1]], [410, 1, [2, 1, 0, 0, 1, 2, 1, 6, 2, 1, 11, 0, 1, 0, 0, -9, 9, -9, 9, 0]], [404, 0, [2, 5, 0, 0, 7, 50, 0, 0, 0], { use: '00000100' }]]), v = await readModel(iges, views);
+	const drawn = v.meshes.filter((x) => /^sheet/.test(x.node.name ?? '')).flatMap(({ geometry: { positions: p } }) => Array.from({ length: p.length / 6 }, (_, i) => [...p.slice(i * 6, i * 6 + 6)])), long = (l: number[]): boolean => Math.hypot(l[3]! - l[0]!, l[4]! - l[1]!) > 1e-3, spread = (l: number[][]): number[] => { const at = l.flatMap((x) => [[x[0]!, x[1]!], [x[3]!, x[4]!]]); return [0, 1].flatMap((k) => [Math.min(...at.map((p) => p[k]!)), Math.max(...at.map((p) => p[k]!))]); };
+	const [above, near3] = [drawn.filter((l) => l[0]! < 20 && long(l)), drawn.filter((l) => l[0]! > 20 && long(l))];
+	assert.deepEqual(v.said, []);
+	near2(spread(above), [0, 4, 0, 2], 'the upper one');
+	assert.ok(above.every((l) => [0, 4].includes(+l[0]!.toFixed(3)) || [0, 2].includes(+l[1]!.toFixed(3))), 'the lower one is hidden');
+	// Its top is 5 from the eye, which the plane is too: as big as it is.
+	near2(spread(near3), [48, 52, -1, 1], 'in perspective');
+	assert.ok(near3.every((l) => Math.abs(Math.abs(l[0]! - 50) - 2) < 0.01 || Math.abs(Math.abs(l[1]!) - 1) < 0.01), 'its sides are behind its top');
+});
+
+test('lwo: pictures thrown onto a surface, flat, round, from a point and on a box', async () => {
+	const join = (...parts: Uint8Array[]): Uint8Array => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); parts.reduce((o, p) => (out.set(p, o), o + p.length), 0); return out; }, big = (kind: 'setUint16' | 'setUint32' | 'setFloat32', size: number, ...n: number[]): Uint8Array => { const out = new Uint8Array(n.length * size); n.forEach((x, i) => new DataView(out.buffer)[kind](i * size, x)); return out; };
+	const u16 = (...n: number[]): Uint8Array => big('setUint16', 2, ...n), u32 = (...n: number[]): Uint8Array => big('setUint32', 4, ...n), f32 = (...n: number[]): Uint8Array => big('setFloat32', 4, ...n), text = (s: string): Uint8Array => packBytes(s + (s.length % 2 ? '\0' : '\0\0'));
+	const chunk = (id: string, ...parts: Uint8Array[]): Uint8Array => { const body = join(...parts); return join(packBytes(id), u32(body.length), body, new Uint8Array(body.length % 2)); }, small = (id: string, ...parts: Uint8Array[]): Uint8Array => { const body = join(...parts); return join(packBytes(id), u16(body.length), body); };
+	// A square in front, one at the right and one behind, 2 from the middle; the front is where Z is less.
+	const points = f32(-1, -1, -2, 1, -1, -2, 1, 1, -2, -1, 1, -2, 2, -1, -1, 2, -1, 1, 2, 1, 1, 2, 1, -1, 1, -1, 2, -1, -1, 2, -1, 1, 2, 1, 1, 2), faces = [[0, 3, 2, 1], [4, 7, 6, 5], [8, 11, 10, 9]];
+	const file = (how: number, axis: number, ...more: Uint8Array[]): Uint8Array => chunk('FORM', packBytes('LWO2'), chunk('TAGS', text('All')), chunk('LAYR', u16(0, 0), f32(0, 0, 0), text('')), chunk('PNTS', points), chunk('POLS', packBytes('FACE'), ...faces.map((f) => u16(4, ...f))), chunk('PTAG', packBytes('SURF'), ...faces.map((_, i) => u16(i, 0))), chunk('CLIP', u32(1), small('STIL', text('p.png'))),
+		chunk('SURF', text('All'), text(''), small('BLOK', small('IMAP', u16(0x8000), small('CHAN', packBytes('COLR'))), small('TMAP', small('CNTR', f32(0, 0, 0), u16(0)), small('SIZE', f32(4, 4, 4), u16(0)), ...more), small('PROJ', u16(how)), small('AXIS', u16(axis)), small('IMAG', u16(1)), small('WRAP', u16(1, 1)))));
+	const uvOf = async (bytes: Uint8Array): Promise<(x: number, y: number, z: number) => number[]> => { const m = await readModel(lwo, bytes), [mesh] = m.meshes; assert.deepEqual([m.said, mesh!.material!.maps!.baseColorTexture!.file, facing(mesh!)], [[], 'p.png', 1]); const { positions: p, uvs, indices } = mesh!.geometry; assert.equal(indices.length, 18); return (x, y, z) => { for (let i = 0; i < p.length; i += 3) if (p[i] === x && p[i + 1] === y && p[i + 2] === -z) return [uvs![(i / 3) * 2]!, 1 - uvs![(i / 3) * 2 + 1]!]; return assert.fail(); }; };
+	const flat = await uvOf(file(0, 2)), side = Math.atan2(1, 2) / (2 * Math.PI);
+	near2([...flat(-1, -1, -2), ...flat(1, 1, -2)], [0.25, 0.25, 0.75, 0.75], 'flat');
+	const turned = await uvOf(file(0, 2, small('ROTA', f32(0, 0, Math.PI / 2), u16(0))));
+	near2(turned(1, 1, -2), [0.75, 0.25], 'and turned');
+	const round = await uvOf(file(1, 1));
+	near2([...round(-1, -1, -2), ...round(1, 1, -2), ...round(2, 1, -1)], [0.5 - side, 0.25, 0.5 + side, 0.75, 0.75 - side, 0.75], 'round');
+	near2([Math.abs(round(1, 1, 2)[0]! - round(-1, 1, 2)[0]!)], [2 * side], 'a face over the seam goes on');
+	near2((await uvOf(file(2, 1)))(1, 1, -2), [0.5 + side, 0.5 + Math.atan2(1, Math.sqrt(5)) / Math.PI], 'from a point');
+	const cube = await uvOf(file(3, 0));
+	near2([...cube(1, 1, -2), ...cube(2, 1, 1)], [0.75, 0.75, 0.75, 0.75], 'on a box');
+	// Before version 6.
+	const old = chunk('FORM', packBytes('LWOB'), chunk('PNTS', points), chunk('SRFS', text('All')), chunk('POLS', ...faces.map((f) => u16(4, ...f, 1))), chunk('SURF', text('All'), small('CTEX', text('Cylindrical Image Map')), small('TFLG', u16(2)), small('TSIZ', f32(4, 4, 4)), small('TCTR', f32(0, 0, 0)), small('TIMG', text('p.png'))));
+	near2((await uvOf(old))(1, 1, -2), [0.5 + side, 0.75], 'as the old ones say it');
+	// From a camera, whose view it fills: as deep faces need, they are divided.
+	assert.deepEqual((await readModel(lwo, file(4, 0))).said, ['LightWave pictures thrown from the camera are left out: give loadModel() a camera for them']);
+	const eye = new SceneNode({ position: [0, 0, 6], attachment: { kind: 'camera', fovRad: Math.PI / 2, near: 0.1, far: 100, reverseZ: true } }), said: string[] = [];
+	new SceneNode({ position: [0, 1, 0] }).add(eye);
+	const { meshes: [seen] } = await lwo(file(4, 0), { read: async () => assert.fail(), warn: (w) => said.push(w), subdivide: 0, camera: { node: eye, aspect: 2 } }), { positions: p, uvs, normals, indices } = seen!.geometry, plain = (await readModel(lwo, file(0, 2))).meshes[0]!;
+	assert.deepEqual([said, facing(seen!), indices.length > 18, normals.length], [[], 1, true, p.length]);
+	const area = ({ positions: p, indices }: GeometryData): number => { let sum = 0; for (let i = 0; i < indices.length; i += 3) { const [a, b, c] = [0, 1, 2].map((k) => [...p.slice(indices[i + k]! * 3, indices[i + k]! * 3 + 3)]) as [number[], number[], number[]], u = b.map((x, k) => x - a[k]!), v = c.map((x, k) => x - a[k]!); sum += Math.hypot(u[1]! * v[2]! - u[2]! * v[1]!, u[2]! * v[0]! - u[0]! * v[2]!, u[0]! * v[1]! - u[1]! * v[0]!) / 2; } return sum; };
+	about(area(seen!.geometry), area(plain.geometry), 'the same faces', 1e-4);
+	let worst = 0;
+	const at = (x: number, y: number, z: number): [number, number] => [0.5 + x / (6 - z) / 4, 0.5 - (y - 1) / (6 - z) / 2];
+	for (let i = 0; i < indices.length; i += 3) { const mid = (l: Float32Array, n: number, k: number): number => [0, 1, 2].reduce((sum, c) => sum + l[indices[i + c]! * n + k]! / 3, 0), [u, v] = at(mid(p, 3, 0), mid(p, 3, 1), mid(p, 3, 2)); worst = Math.max(worst, Math.hypot(u - mid(uvs!, 2, 0), v - mid(uvs!, 2, 1))); }
+	assert.ok(worst < 2e-3, `off by ${worst} within a face`);
+});
+
+test('buildModel(): several meshes on one node are all drawn', async () => {
+	using renderer = new Renderer({ backend: new HeadlessMockBackend() });
+	await renderer.init();
+	using scene = new SceneGraph();
+	const part = new SceneNode({ name: 'part' }), root = new SceneNode().add(part), geometry = createBoxGeometry(1), model = await buildModel(new Uint8Array(), 'a.any', () => ({ root, meshes: ['red', 'blue'].map((name) => ({ node: part, geometry, material: { name, data: {} } })) }), scene, renderer);
+	const drawn: string[] = [];
+	const visit = (n: SceneNode): void => { if (n.attachment?.kind === 'mesh') drawn.push(n.name); n.children.forEach(visit); };
+	visit(model.root);
+	assert.equal(drawn.length, 2);
+	model.dispose();
+	assert.equal(scene.registry.liveCount, 0);
+});
+
+test('3ds: a mesh that turns into another', async () => {
+	const join = (...parts: Uint8Array[]): Uint8Array => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); parts.reduce((o, p) => (out.set(p, o), o + p.length), 0); return out; }, chunk = (id: number, ...parts: Uint8Array[]): Uint8Array => { const body = join(...parts); return join(packBytes(['u16', id], ['u32', body.length + 6]), body); };
+	const mesh = (name: string, high: number, ...more: Uint8Array[]): Uint8Array => chunk(0x4000, packBytes(`${name}\0`), chunk(0x4100, chunk(0x4110, packBytes(['u16', 3], ['f32', 5, 0, 0, 6, 0, 0, 5, 1, high])), chunk(0x4160, packBytes(['f32', 1, 0, 0, 0, 1, 0, 0, 0, 1, 5, 0, 0])), chunk(0x4120, packBytes(['u16', 1, 0, 1, 2, 0]))), ...more);
+	const turns = chunk(0xb026, packBytes(['u16', 0], ['u32', 0, 0, 3]), ...[[0, 'Low'], [10, 'High'], [30, 'Low']].map(([frame, name]) => packBytes(['u32', frame as number], ['u16', 0], `${name}\0`)));
+	const keys = chunk(0xb000, chunk(0xb008, packBytes(['u32', 0, 30])), chunk(0xb002, chunk(0xb030, packBytes(['u16', 0])), chunk(0xb010, packBytes('Low\0', ['u16', 0, 0, 0xffff])), turns));
+	const m = await readModel(tds, chunk(0x4d4d, chunk(0x3d3d, mesh('Low', 0), mesh('High', 1, chunk(0x4010))), keys)), [low] = m.meshes, [track] = m.animations![0]!.tracks;
+	assert.deepEqual([m.said, m.meshes.length, low!.geometry.morphTargets!.map((t) => t.name), [...low!.morphWeights!]], [[], 1, ['Low', 'High'], [1, 0]]);
+	const at = (time: number): number[] => { const out = new Float32Array(2); evaluateTrack(track!, time, out); return [...out]; };
+	near2(at(1 / 3), [0, 1], 'the other'), near2(at(1), [1, 0], 'and back');
+	about(at(0.7)[0]! + at(0.7)[1]!, 1, 'always one in all', 1e-5);
+	const p = low!.geometry.positions, moved = low!.geometry.morphTargets![1]!, far = [0, 1, 2].findIndex((i) => p[i * 3 + 1]! > 0.5);
+	near2(Array.from(moved.positions!), [0, 1, 2].flatMap((i) => [0, 0, i === far ? 1 : 0]), 'one corner goes up');
+	near2([0, 1, 2].map((k) => low!.geometry.normals[k]! + moved.normals![k]!), [0, -Math.SQRT1_2, Math.SQRT1_2], 'and its light goes along', 1e-4);
+});
+
+test('svg: gradients as pictures, and text by its outlines', async () => {
+	const said: string[] = [], drawing = '<svg viewBox="0 0 10 10"><linearGradient id="a"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity=".5"/></linearGradient><linearGradient id="b" href="#a" x1="0" y1="0" x2="0" y2="1"/><radialGradient id="c" href="#a" gradientUnits="userSpaceOnUse" cx="5" cy="5" r="2" spreadMethod="reflect"/><g transform="translate(1 2)"><rect width="4" height="2" fill="url(#b)"/></g><circle cx="5" cy="5" r="3" fill="none" stroke="url(#c)"/><text x="1" y="2">a<tspan>b</tspan> c</text></svg>';
+	const [box, ring] = parseSVG(drawing, (w) => said.push(w));
+	const { matrix: g, stops, radial } = box!.fillGradient!;
+	near2([g[0] * 3 + g[2] * 3 + g[4]], [0.5], 'half way down');
+	assert.deepEqual([radial, stops.map((s) => s.at), stops[1]!.color, box!.fillColor![3], ring!.strokeGradient!.spread, ring!.strokeGradient!.radial, said.length], [false, [0, 1], [0, 0, 1, 0.5], 0.75, 'reflect', true, 1]);
+	const m = await withFonts(undefined, () => readModel(svg, drawing, {})), { material, geometry } = m.meshes[0]!, { clamp, ...map } = material!.maps!.baseColorTexture!, pixels = map.pixels as TextureData;
+	assert.deepEqual([clamp, material!.data.alphaMode, pixels!.height, [...(pixels!.data as Uint8Array).slice(0, 4)], [...(pixels!.data as Uint8Array).slice(-4)]], [true, 'blend', 1, [255, 0, 0, 255], [0, 0, 255, 128]]);
+	near2([Math.min(...geometry.uvs!.filter((_, i) => !(i % 2))), Math.max(...geometry.uvs!.filter((_, i) => !(i % 2)))], [0, 1], 'from end to end');
+	assert.deepEqual(m.said, [PLAIN_LETTERS]);
+	// A canvas that draws a box for each word.
+	const had = (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+	(globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = class {
+		constructor(public width: number, public height: number) {}
+		getContext(): object {
+			let from = 0, wide = 0, paint = '';
+			return {
+				// As canvases do, it tells colors by numbers.
+				get fillStyle() { return paint; },
+				set fillStyle(c: string) { paint = ({ black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008000', blue: '#0000ff', gray: '#808080' } as Record<string, string>)[c] ?? c; },
+				measureText: (t: string) => ({ width: t.length * 64, actualBoundingBoxLeft: 0, actualBoundingBoxRight: t.length * 64, actualBoundingBoxAscent: 128, actualBoundingBoxDescent: 0 }),
+				fillText: (t: string, x: number) => void ((from = x), (wide = t.length * 64)),
+				getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: Uint8Array.from({ length: w * h * 4 }, (_, i) => { const x = (i >> 2) % w, y = Math.floor((i >> 2) / w); return x >= from && x < from + wide && y >= h - 8 - 128 && y < h - 8 ? 255 : 0; }) }),
+			};
+		}
+	};
+	try {
+		const words = await readModel(svg, '<svg viewBox="0 0 100 100"><text x="50" y="40" font-size="16" text-anchor="middle">ab<tspan fill="red">cd</tspan></text><rect width="1" height="1"/></svg>', {});
+		assert.deepEqual([words.said, words.meshes.length], [[], 3]);
+		near2([reach(words.meshes[0]!)[0]!, reach(words.meshes[0]!)[1]!, reach(words.meshes[1]!)[0]!, reach(words.meshes[1]!)[1]!], [34, 50, 50, 66], 'around the middle, one after another', 0.2);
+		near2(reach(words.meshes[0]!).slice(2, 4), [-40, -24], 'on its line', 0.2);
+	} finally {
+		(globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = had;
+	}
+});
+
+test('3ds: keys move objects on others, instances, cameras and their targets', async () => {
+	const join = (...parts: Uint8Array[]): Uint8Array => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); parts.reduce((o, p) => (out.set(p, o), o + p.length), 0); return out; }, chunk = (id: number, ...parts: Uint8Array[]): Uint8Array => { const body = join(...parts); return join(packBytes(['u16', id], ['u32', body.length + 6]), body); };
+	const track = (id: number, ...keys: [frame: number, ...values: number[]][]): Uint8Array => chunk(id, packBytes(['u16', 0], ['u32', 0, 0, keys.length]), ...keys.map(([frame, ...values]) => packBytes(['u32', frame], ['u16', 0], ['f32', ...values])));
+	const item = (kind: number, id: number, name: string, up: number, ...more: Uint8Array[]): Uint8Array => chunk(kind, chunk(0xb030, packBytes(['u16', id])), chunk(0xb010, packBytes(`${name}\0`, ['u16', 0, 0, up])), ...more);
+	// A triangle, 5 along X in the world, whose own origin is there too.
+	const mesh = chunk(0x4000, packBytes('Tri\0'), chunk(0x4100, chunk(0x4110, packBytes(['u16', 3], ['f32', 5, 0, 0, 6, 0, 0, 5, 1, 0])), chunk(0x4160, packBytes(['f32', 1, 0, 0, 0, 1, 0, 0, 0, 1, 5, 0, 0])), chunk(0x4120, packBytes(['u16', 1, 0, 1, 2, 0]))));
+	const eye = chunk(0x4000, packBytes('Eye\0'), chunk(0x4700, packBytes(['f32', 0, -10, 0, 0, 0, 0, 0, 2400 / 45])));
+	const keys = chunk(0xb000, chunk(0xb008, packBytes(['u32', 0, 30])),
+		item(0xb002, 0, 'Tri', 0xffff, track(0xb020, [0, 5, 0, 0], [30, 5, 0, 2]), track(0xb021, [0, 0, 0, 0, 1], [30, -Math.PI * 1.5, 0, 0, 1]), track(0xb022, [0, 1, 1, 1])),
+		item(0xb002, 1, 'Tri', 0, chunk(0xb011, packBytes('Second\0')), track(0xb020, [0, 0, 3, 0])),
+		item(0xb003, 2, 'Eye', 0xffff, track(0xb020, [0, 0, -10, 0]), track(0xb023, [0, 45], [30, 90])), item(0xb004, 3, 'Eye', 0xffff, track(0xb020, [0, 0, 0, 0], [30, 10, -10, 0])));
+	const m = await readModel(tds, chunk(0x4d4d, chunk(0x3d3d, mesh, eye), keys)), [clip] = m.animations!, at = (node: SceneNode, path: string, time: number): number[] => { const t = clip!.tracks.find((x) => x.target === node && x.path === path)!, out = new Float32Array(4); evaluateTrack(t, time, out); return [...out]; };
+	const tri = nodeOf(m, 'Tri'), second = nodeOf(m, 'Second'), cam = nodeOf(m, 'Eye');
+	assert.deepEqual([m.said, m.meshes.length, clip!.duration, second.parent === tri, m.meshes.map((x) => reach(x).slice(0, 2))], [[], 2, 1, true, [[0, 1], [0, 1]]]);
+	near2(tri.position, [5, 0, 0], 'starts where it was');
+	near2(second.position, [0, 3, 0], 'on the other');
+	near2(at(tri, 'translation', 1).slice(0, 3), [5, 0, 2], 'ends');
+	// Three quarters of a turn, the long way round.
+	near2(at(tri, 'rotation', 0.5), [0, 0, Math.sin((Math.PI * 1.5) / 4), Math.cos((Math.PI * 1.5) / 4)], 'half way', 1e-3);
+	const turnedTo = at(cam, 'rotation', 1), [x, y, z, w] = turnedTo as [number, number, number, number];
+	near2([-2 * (x * z + w * y), -2 * (y * z - w * x), -(1 - 2 * (x * x + y * y))], [1, 0, 0], 'looks at what it follows', 1e-3);
+	const lens = clip!.tracks.find((t) => t.path === 'property')!;
+	near2([lens.values[0]!, lens.values.at(-1)!], [2 * Math.atan(0.75 * Math.tan(Math.PI / 8)), 2 * Math.atan(0.75)], 'zooms out');
+	about((cam.attachment as unknown as { fovRad: number }).fovRad, 2 * Math.atan(0.75 * Math.tan(Math.PI / 8)), 'as wide as the lens says', 1e-4);
+});
+
+test('lwo: surfaces of LightWave 2018, which nodes make', async () => {
+	const join = (...parts: Uint8Array[]): Uint8Array => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); parts.reduce((o, p) => (out.set(p, o), o + p.length), 0); return out; }, big = (kind: 'setUint16' | 'setUint32' | 'setFloat32' | 'setFloat64', size: number, ...n: number[]): Uint8Array => { const out = new Uint8Array(n.length * size); n.forEach((x, i) => new DataView(out.buffer)[kind](i * size, x)); return out; };
+	const u16 = (...n: number[]): Uint8Array => big('setUint16', 2, ...n), u32 = (...n: number[]): Uint8Array => big('setUint32', 4, ...n), f32 = (...n: number[]): Uint8Array => big('setFloat32', 4, ...n), text = (s: string): Uint8Array => packBytes(s + (s.length % 2 ? '\0' : '\0\0'));
+	const chunk = (id: string, ...parts: Uint8Array[]): Uint8Array => { const body = join(...parts); return join(packBytes(id), u32(body.length), body, new Uint8Array(body.length % 2)); }, form = (id: string, ...parts: Uint8Array[]): Uint8Array => chunk('FORM', packBytes(id), ...parts);
+	const entry = (name: string, ...n: number[]): Uint8Array => form('ENTR', chunk('NAME', text(name)), form('VALU', chunk('    ', text(n.length > 1 ? 'vparam3' : 'vparam')), form('VALU', chunk('    ', u32(n.length), big('setFloat64', 8, ...n), u32(0)))));
+	const node = (kind: string, name: string, ...data: Uint8Array[]): Uint8Array => form('NTAG', chunk('NRNM', text(kind)), chunk('NNME', text(name)), form('NDTA', ...data)), link = (to: string, input: string, from: string): Uint8Array[] => [chunk('INME', text(to)), chunk('IINM', text(input)), chunk('IINN', text(from)), chunk('IONM', text('Color'))];
+	const values = (...entries: Uint8Array[]): Uint8Array => form('ATTR', form('META', form('ADAT', ...entries))), surface = (name: string, nodes: Uint8Array[], links: Uint8Array[]): Uint8Array => form('SURF', chunk('    ', text(name), text('')), form('NODS', form('NNDS', ...nodes), form('NCON', ...links)), chunk('SMAN', f32(1.5)));
+	const picture = form('IIMG', form('CLIP', form('STIL', chunk('    ', text('Images/paint.png')))));
+	const file = form('LWO3', chunk('TAGS', text('Metal'), text('Plain')), chunk('LAYR', u16(0, 0), f32(0, 0, 0), text('')), chunk('PNTS', f32(0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0)), chunk('VMAP', packBytes('TXUV'), u16(2), text('Skin'), ...[[0, 0, 0], [1, 1, 0], [2, 0, 1], [3, 1, 1]].flatMap(([p, u, v]) => [u16(p!), f32(u!, v!)])), chunk('POLS', packBytes('FACE'), u16(3, 0, 1, 2), u16(3, 1, 3, 2)), chunk('PTAG', packBytes('SURF'), u16(0, 0, 1, 1)),
+		surface('Metal', [node('Surface', 'Surface'), node('Principled BSDF', 'BSDF (1)', values(entry('Color', 1, 0, 0), entry('Roughness', 0.25), entry('Specular', 0.5), entry('Metallic', 0.75), entry('Clearcoat', 1), entry('Clearcoat Gloss', 0.9))), node('Image', 'Image (1)', picture, chunk('IMAP', u32(5)), chunk('IUVI', text('Skin')), chunk('IUTL', u32(3)))], [...link('Surface', 'Material', 'BSDF (1)'), ...link('BSDF (1)', 'Color', 'Image (1)')]),
+		surface('Plain', [node('Standard', 'Standard (1)', values(entry('Color', 0, 1, 0), entry('Diffuse', 0.5), entry('Transparency', 0.25), entry('Glossiness', 0.4)))], link('Surface', 'Material', 'Standard (1)')));
+	const m = await readModel(lwo, file), [metal, plain] = ['Metal', 'Plain'].map((n) => m.meshes.find((x) => x.node.name === n)!) as [ModelMesh, ModelMesh];
+	assert.deepEqual([m.said, metal.material!.maps!.baseColorTexture, metal.material!.physical, plain.material!.data.baseColor, plain.material!.data.alphaMode], [[], { file: 'Images/paint.png', clamp: true }, true, [0, 0.5, 0, 0.75], 'blend']);
+	const { roughness, metallic, clearcoat, clearcoatRoughness } = metal.material!.data as Record<string, number>;
+	near2([roughness!, metallic!, clearcoat!, clearcoatRoughness!], [0.25, 0.75, 1, 0.1], 'values');
+	assert.deepEqual([0, 1, 2].map((i) => metal.geometry.uvs!.slice(i * 2, i * 2 + 2).join()).sort(), ['0,0', '0,1', '1,1']);
+	// A picture thrown from the front, behind another node; a color of its own node; a mix of materials.
+	const given = (id: string, ...n: number[]): Uint8Array => form(id, form('VPRM', chunk('    ', u32(3, 0)), form('VPVL', chunk('    ', f32(...n), u16(0))))), bsdf = node('Principled BSDF', 'BSDF (1)', values(entry('Color', 1, 0, 0), entry('Roughness', 0.25)));
+	const more = form('LWO3', chunk('TAGS', text('Metal'), text('Plain')), chunk('LAYR', u16(0, 0), f32(0, 0, 0), text('')), chunk('PNTS', f32(0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0)), chunk('POLS', packBytes('FACE'), u16(3, 0, 2, 1), u16(3, 1, 2, 3)), chunk('PTAG', packBytes('SURF'), u16(0, 0, 1, 1)),
+		surface('Metal', [bsdf, node('Gamma', 'Gamma (1)'), node('Image', 'Image (1)', picture, chunk('IMAP', u32(0)), chunk('IAXS', u32(2)), given('ISCL', 2, 4, 1), given('IPOS', 0.5, 0, 0))], [...link('Surface', 'Material', 'BSDF (1)'), ...link('BSDF (1)', 'Color', 'Gamma (1)'), ...link('Gamma (1)', 'Color', 'Image (1)')]),
+		surface('Plain', [bsdf, node('Mix Materials', 'Mix (1)'), node('Color', 'Color (1)', given('COLR', 0, 1, 1))], [...link('Surface', 'Material', 'Mix (1)'), ...link('Mix (1)', 'A', 'BSDF (1)'), ...link('BSDF (1)', 'Color', 'Color (1)')]));
+	const n = await readModel(lwo, more), [thrown, mixed] = ['Metal', 'Plain'].map((k) => n.meshes.find((x) => x.node.name === k)!) as [ModelMesh, ModelMesh];
+	assert.deepEqual([n.said, thrown.material!.maps!.baseColorTexture!.file, mixed.material!.data.baseColor, facing(thrown)], [['a LightWave node says nothing of how strong it is, and changes nothing', 'the Mix Materials of a LightWave surface is left out: it looks like the first of its materials'], 'Gamma of Images/paint.png', [0, 1, 1, 1], 1]);
+	assert.deepEqual([0, 1, 2].map((i) => [thrown.geometry.uvs![i * 2], 1 - thrown.geometry.uvs![i * 2 + 1]!].join()).sort(), ['0.25,0.5', '0.25,0.75', '0.75,0.5']);
+	// What is between a picture and its surface is worked out for each spot, and so are mixes.
+	const paint: TextureData = { width: 2, height: 1, format: 'rgba8unorm', data: new Uint8Array([188, 0, 255, 255, 64, 64, 64, 255]) }, bake = async (map: ModelMap | undefined): Promise<number[]> => { const made = await (map!.pixels as (open: (m: ModelMap) => Promise<TextureData>) => Promise<TextureData>)(async function open(m): Promise<TextureData> { return typeof m.pixels === 'function' ? m.pixels(open) : paint; }); return [...(made.data as Uint8Array)]; };
+	const lookOf = async (nodes: Uint8Array[], links: Uint8Array[]): Promise<ModelMesh['material'] & { said: string[] }> => { const m = await readModel(lwo, form('LWO3', chunk('TAGS', text('All')), chunk('LAYR', u16(0, 0), f32(0, 0, 0), text('')), chunk('PNTS', f32(0, 0, 0, 1, 0, 0, 0, 1, 0)), chunk('POLS', packBytes('FACE'), u16(3, 0, 2, 1)), chunk('PTAG', packBytes('SURF'), u16(0, 0)), surface('All', nodes, links))); return { ...m.meshes[0]!.material!, said: m.said }; };
+	const image = node('Image', 'Image (1)', picture, chunk('IMAP', u32(0)), chunk('IAXS', u32(2)), given('ISCL', 1, 1, 1)), to = link('Surface', 'Material', 'BSDF (1)');
+	const inverted = await lookOf([bsdf, node('Invert', 'Invert (1)'), image], [...to, ...link('BSDF (1)', 'Color', 'Invert (1)'), ...link('Invert (1)', 'In', 'Image (1)')]);
+	assert.deepEqual([inverted.said, await bake(inverted.maps!.baseColorTexture), inverted.data.baseColor], [[], [187, 255, 0, 255, 249, 249, 249, 255], [1, 1, 1, 1]]);
+	const strong = await lookOf([bsdf, node('Gamma', 'Gamma (1)', values(entry('Gamma', 2))), image], [...to, ...link('BSDF (1)', 'Roughness', 'Gamma (1)'), ...link('Gamma (1)', 'In', 'Image (1)')]);
+	assert.deepEqual([strong.said, await bake(strong.maps!.roughnessTexture), strong.data.roughness], [[], [219, 0, 255, 255, 128, 128, 128, 255], 1]);
+	const blended = await lookOf([bsdf, node('Mixer', 'Mixer (1)', values(entry('Bg Color', 1, 1, 1), entry('Blending', 3), entry('Opacity', 0.5))), image], [...to, ...link('BSDF (1)', 'Color', 'Mixer (1)'), ...link('Mixer (1)', 'Fg Color', 'Image (1)')]);
+	assert.deepEqual([blended.said, (await bake(blended.maps!.baseColorTexture)).slice(0, 4)], [[], [225, 188, 255, 255]]);
+	const sum = await lookOf([bsdf, node('Add', 'Add (1)', given('AAAA', 0.25), given('BBBB', 0.5))], [...to, ...link('BSDF (1)', 'Metallic', 'Add (1)')]);
+	assert.deepEqual([sum.said, sum.data.metallic, sum.maps], [[], 0.75, {}]);
+	const other = node('Principled BSDF', 'BSDF (2)', values(entry('Color', 0, 0, 1), entry('Roughness', 0.75), entry('Metallic', 1))), pair = [...link('Surface', 'Material', 'Mix (1)'), ...link('Mix (1)', 'Material A', 'BSDF (1)'), ...link('Mix (1)', 'Material B', 'BSDF (2)')];
+	const half = await lookOf([bsdf, other, node('Material Mixer', 'Mix (1)', values(entry('Alpha', 0.25)))], pair);
+	assert.deepEqual([half.said, half.maps], [[], {}]);
+	near2([...half.data.baseColor!, half.data.roughness!, half.data.metallic!], [0.75, 0, 0.25, 1, 0.375, 0.25], 'a quarter of the second');
+	const worn = await lookOf([bsdf, other, node('Material Mixer', 'Mix (1)'), image], [...pair, ...link('Mix (1)', 'Alpha', 'Image (1)'), ...link('BSDF (1)', 'Color', 'Image (1)')]);
+	// More that nodes work out; and patterns, which depend on where a spot is, painted onto the surface laid flat.
+	for (const [kind, x, y] of [['Sine', 0.5, Math.sin(0.5)], ['Arc Cosine', 0.5, Math.acos(0.5)], ['Floor', 1.5, 1], ['Bias', 0.3, 0.3], ['Fraction', 1.25, 0.25]] as const) { const one = await lookOf([bsdf, node(kind, 'N', values(entry('In', x)))], [...to, ...link('BSDF (1)', 'Clearcoat', 'N')]); assert.deepEqual(one.said, [], kind); near2([(one.data as Record<string, number>)['clearcoat']!], [y], kind, 1e-6); }
+	const checks = node('Checkerboard', 'T', values(entry('Bg Color', 0, 0, 0), entry('Fg Color', 1, 0, 0), entry('Scale', 0.5, 0.5, 0.5))), tiled = await readModel(lwo, form('LWO3', chunk('TAGS', text('All')), chunk('LAYR', u16(0, 0), f32(0, 0, 0), text('')), chunk('PNTS', f32(0, 0, 0.25, 1, 0, 0.25, 0, 1, 0.25, 1, 1, 0.25)), chunk('POLS', packBytes('FACE'), u16(3, 0, 2, 1), u16(3, 1, 2, 3)), chunk('PTAG', packBytes('SURF'), u16(0, 0, 1, 0)), surface('All', [bsdf, checks], [...to, ...link('BSDF (1)', 'Color', 'T')]))), [square] = tiled.meshes, map = square!.material!.maps!.baseColorTexture!;
+	const flat = await (map.pixels as (open: () => Promise<TextureData>) => Promise<TextureData>)(async () => assert.fail()), { positions, uvs } = square!.geometry;
+	assert.deepEqual([tiled.said, map.clamp, square!.geometry.indices.length], [["the Checkerboard of a LightWave surface is drawn with a pattern that looks like it, but isn't the same"], true, 6]);
+	// From where a spot is to its place in the picture: along the edges at the corner in the middle of the axes.
+	const corner = (x: number, y: number): number[] => { const i = Array.from({ length: positions.length / 3 }, (_, k) => k).find((k) => Math.abs(positions[k * 3]! - x) + Math.abs(positions[k * 3 + 1]! - y) < 1e-5)!; return [uvs![i * 2]!, uvs![i * 2 + 1]!]; }, [o, a, b] = [corner(0, 0), corner(1, 0), corner(0, 1)] as [number[], number[], number[]];
+	const seen = (x: number, y: number): number => { const [u, w] = [0, 1].map((k) => o[k]! + (a[k]! - o[k]!) * x + (b[k]! - o[k]!) * y) as [number, number]; return (flat.data as Uint8Array)[(Math.floor(w * flat.height) * flat.width + Math.floor(u * flat.width)) * 4]!; };
+	assert.deepEqual([seen(0.25, 0.25), seen(0.75, 0.25), seen(0.25, 0.75), seen(0.75, 0.75), seen(0.45, 0.45), seen(0.55, 0.45)], [0, 255, 255, 0, 0, 255], 'checks half a meter wide');
+	assert.deepEqual([worn.said, Object.keys(worn.maps!).sort(), worn.data.roughness, (await bake(worn.maps!.metalnessTexture)).slice(4)], [[], ['baseColorTexture', 'metalnessTexture', 'roughnessTexture'], 0.75, [64, 64, 64, 255]]);
 });

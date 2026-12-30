@@ -1,6 +1,6 @@
 {
   "name": "ather3d",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
   "type": "module",
   "sideEffects": false,
@@ -63,6 +63,14 @@
       "types": "./dist/lib/stl/index.d.ts",
       "import": "./dist/lib/stl/index.js"
     },
+    "./formats": {
+      "types": "./dist/lib/formats/index.d.ts",
+      "import": "./dist/lib/formats/index.js"
+    },
+    "./splats": {
+      "types": "./dist/lib/splats/index.d.ts",
+      "import": "./dist/lib/splats/index.js"
+    },
     "./shapes": {
       "types": "./dist/lib/shapes/index.d.ts",
       "import": "./dist/lib/shapes/index.js"
@@ -82,6 +90,14 @@
     "./primitives": {
       "types": "./dist/lib/primitives/index.d.ts",
       "import": "./dist/lib/primitives/index.js"
+    },
+    "./particles": {
+      "types": "./dist/lib/particles/index.d.ts",
+      "import": "./dist/lib/particles/index.js"
+    },
+    "./text": {
+      "types": "./dist/lib/text/index.d.ts",
+      "import": "./dist/lib/text/index.js"
     },
     "./postprocessing": {
       "types": "./dist/lib/postprocessing/index.d.ts",

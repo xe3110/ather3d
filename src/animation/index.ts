@@ -2,6 +2,8 @@ import { createMat4, invertMat4, multiplyMat4, type Mat4 } from '../math/index.t
 import type { GeometryData, SceneNode, SkeletonData } from '../core/index.ts';
 import { registerMeshDeformer, type ColorMorpher } from '../renderer/index.ts';
 import { createGpuMeshDeformer, jointInfluences } from './gpu-deform.ts';
+
+export { posedCopy, type PosedCopy } from './posed.ts';
 export { jointInfluences } from './gpu-deform.ts';
 export { bezierInterpolant } from './bezier.ts';
 export { booleanProperty, textProperty, textTrack, type BooleanKeys, type StringKeys, type TextBindingTarget } from './discrete.ts';

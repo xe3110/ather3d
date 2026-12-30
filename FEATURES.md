@@ -5,7 +5,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 - [Demos](#demos)
 - [Highlights](#highlights)
 - [Rendering in a browser](#rendering-in-a-browser) · [Cameras](#cameras)
-- [Loading glTF](#loading-gltf) · [Loading OBJ and STL](#loading-obj-and-stl) · [Instancing](#instancing) · [Large scenes](#large-scenes) · [Materials](#materials) · [Lights and shadows](#lights-and-shadows) · [Animation](#animation) · [Basic shapes](#basic-shapes) · [Controls](#controls) · [Lines, points and sprites](#lines-points-and-sprites) · [Raycasting](#raycasting) · [Shader graphs](#shader-graphs)
+- [Loading glTF](#loading-gltf) · [Saving as GLB](#saving-as-glb) · [Loading OBJ and STL](#loading-obj-and-stl) · [Other formats](#loading-other-formats) · [Gaussian splats](#gaussian-splats) · [Instancing](#instancing) · [Large scenes](#large-scenes) · [Materials](#materials) · [Lights and shadows](#lights-and-shadows) · [Animation](#animation) · [Basic shapes](#basic-shapes) · [Controls](#controls) · [Lines, points and sprites](#lines-points-and-sprites) · [Particles](#particles) · [Text and labels](#text-and-labels) · [Raycasting](#raycasting) · [Shader graphs](#shader-graphs)
 - [Fog, clipping planes, tone mapping, render targets, post-processing and WebXR](#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr)
 - [Importing a Three.js scene](#importing-a-threejs-scene)
 - [Tree-shaking](#tree-shaking) · [Modules](#modules) · [Performance](#performance) · [Not supported yet](#not-supported-yet)
@@ -13,7 +13,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 
 ## Demos
 
-The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, as do [basic shapes and controls](https://xe3110.github.io/ather3d/shapes/) (shapes to drag about or edit with handles, your own OBJ and STL files, and an orbiting, map or walking camera), [large scenes](https://xe3110.github.io/ather3d/large-scenes/) (a town of 10,000 objects, batched or one by one, with levels of detail), [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
+The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, as do [file formats](https://xe3110.github.io/ather3d/file-formats/) (STEP, IGES, IFC, SVG, LightWave and PDB samples, or your own files in any format, saved again as GLB, USDZ, OBJ, STL or PLY), [particles](https://xe3110.github.io/ather3d/particles/) (fire and smoke, 100,000 snowflakes, balls that pile up, bouncing sparks), [solid letters and extrusions](https://xe3110.github.io/ather3d/letters/), [Gaussian splats](https://xe3110.github.io/ather3d/splats/) (two made by code, or your own captures), [basic shapes and controls](https://xe3110.github.io/ather3d/shapes/) (shapes to drag about or edit with handles, your own OBJ and STL files, and an orbiting, map or walking camera), [large scenes](https://xe3110.github.io/ather3d/large-scenes/) (a town of 10,000 objects, batched or one by one, with levels of detail), [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
 [Three.js import](https://xe3110.github.io/ather3d/animation/three-import/) (skins, morph targets, clips, textures, perspective and orthographic cameras, Euler rotations, true/false and text tracks, Bezier and custom interpolants) ·
 [object group](https://xe3110.github.io/ather3d/animation/object-group/) ·
 [subclip](https://xe3110.github.io/ather3d/animation/subclip/) ·
@@ -37,7 +37,7 @@ The people, animals, plants and places are in `assets/`, and load only on the pa
 - **Shared draw setup.** Opaque meshes draw grouped by shader and material, so each material is set once a frame however many meshes use it. Share materials between meshes where you can.
 - **Skinning, morph targets and animation.** glTF skins, morph targets (positions, normals and vertex colors) and animation clips load and play through an `AnimationMixer` with step, linear and cubic-spline keyframes. Apps that never animate don't bundle any of it.
 - **Explicit backends.** You choose `webgpu`, `webgl2` or `headless`. There are no silent fallbacks. Both GPU backends rebuild their resources automatically after a device or context loss.
-- **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`. They read lights, the common material extensions, quantized and meshopt-compressed meshes, and Draco meshes and KTX2 / Basis Universal textures, with built-in decoders that load on demand and can run in Web Workers. It works in Node too, PNG, JPEG, WebP and AVIF textures included.
+- **glTF 2.0 loading.** `loadGLB` / `loadGLTF` build a ref-counted scene with PBR materials and textures, and can be cancelled with an `AbortSignal`. They read lights, cameras, the common material extensions, quantized and meshopt-compressed meshes, and Draco meshes and KTX2 / Basis Universal textures, with built-in decoders that load on demand and can run in Web Workers. It works in Node too, PNG, JPEG, WebP and AVIF textures included.
 
 ## Cameras
 
@@ -146,6 +146,35 @@ video.update(time);
 - `mipmaps`: a file that holds mip levels uses them. For others, `mipmaps: true` makes them each frame, with the frames as uncompressed RGBA (4 times the GPU memory).
 - `worker: true` decodes in a Web Worker, so the page doesn't stall; a frame then shows a moment after `update()` asks for it.
 
+## Saving as GLB
+
+```ts
+import { exportGLB } from 'ather3d/gltf';
+
+const bytes = await exportGLB(scene.root, { animations: clips }); // or any node, for it and what is under it
+const url = URL.createObjectURL(new Blob([bytes], { type: 'model/gltf-binary' }));
+```
+
+- **What is written:** meshes with their skins, morph targets, vertex colors, UV sets and instances, lines, points, PBR, unlit and physical materials, 8-bit textures (as PNG), directional, point and spot lights, cameras and animation clips. Meshes that share geometry share it in the file. It works in Node too.
+- **What isn't:** hidden nodes, sprites, other kinds of lights, compressed and HDR textures, colors of instances, and tracks of material properties. Lambert, Phong and other shading models are written as rough PBR ones, and blend modes as plain blending. `onWarning` hears of each (default `console.warn`).
+- `loadGLB()` reads everything back. Its `cameras` list holds the file's cameras, ready for `renderer.render(scene, model.cameras[0], aspect)`.
+
+## Saving in other formats
+
+```ts
+import { exportOBJ, exportPLY, exportSTL, exportUSDZ } from 'ather3d/formats';
+
+const room = await exportUSDZ(scene.root); // for AR Quick Look on iPhones, and Reality Composer
+const dancer = await exportUSDZ(model.root, { animation: model.animations[0] }); // it moves there too
+const print = exportSTL(node, { scale: 1000 }); // printing programs take STL's numbers for millimeters
+const scan = exportPLY(node);
+const files = await exportOBJ(node, { name: 'chair' }); // a Map: chair.obj, chair.mtl and its pictures
+```
+
+- **USDZ** keeps nodes, instances, materials, textures, vertex colors, skeletons, blend shapes and one animation, as a USDZ file has one timeline. **OBJ** has materials, textures, lines and points; **PLY** one mesh with colors and UVs, or a cloud of points; **STL** only shapes.
+- OBJ, PLY and STL have skinned and morphed meshes as they rest. For the pose they have now, pass `posedCopy(node).node` (from `ather3d/animation`).
+- Lights and hidden nodes are left out; `onWarning` hears of what else is (default `console.warn`).
+
 ## Loading OBJ and STL
 
 ```ts
@@ -160,6 +189,78 @@ using part = uploadGeometry(scene, renderer, 'Part', await loadSTL('part.stl'));
 - **MTL** becomes PBR: shininess turns into roughness, and `Pr` and `Pm` are read as they are. It reads color, normal, bump, opacity, emissive, roughness and metalness maps with their scale and offset.
 - **STL:** binary and text, with flat faces, and the colors that Magics stores. Many files are Z-up and in millimeters, so turn and scale the node to suit.
 - **Files already in hand** (dropped on the page, say) go through `buildOBJ(text, base, scene, renderer)`, or `parseOBJ()`, `parseMTL()` and `parseSTL()`, which need no renderer.
+
+## Loading other formats
+
+```ts
+import { fbx, loadModel, usd } from 'ather3d/formats';
+
+using robot = await loadModel('robot.fbx', fbx, scene, renderer); // robot.root is in the scene
+mixer.clipAction(robot.animations[0]).play(); // an AnimationMixer, as for glTF
+using shoe = await loadModel('shoe.usdz', usd, scene, renderer);
+```
+
+You name the format, so an app holds only those it names.
+
+| Format | What is read |
+| --- | --- |
+| `fbx` | Binary and text files of version 6 (2006) and later: skins with up to 8 bones a vertex, blend shapes, every clip with its curves and layers, materials, and pictures in the file or next to it; lights, cameras, NURBS and subdivision surfaces |
+| `usd` | `.usdz`, `.usd`, `.usdc` and `.usda`: files that refer to others, layers with their shifts in time, chosen variants, skins, blend shapes, animation, instances, ready-made shapes, points, curves, lights, cameras, subdivision surfaces, and `UsdPreviewSurface` and MaterialX materials |
+| `collada`, `kmz` | Skins, morph targets, clips, materials, pictures, lights and cameras |
+| `threemf`, `amf` | Parts, colors, and units; for 3MF also pictures, mixed materials, objects in files of their own and beam lattices |
+| `tds` (3DS) | Meshes with smoothing groups, materials, pictures, lights and cameras, and their motion as a clip: objects on others, instances, cameras that follow a target, and meshes that turn into others |
+| `step`, `iges` | What CAD programs exchange, by its exact faces: planes, cylinders, cones, balls, rings, splines, and curves pulled or spun; for IGES also solids made of blocks, balls and the like, joined and cut. Assemblies, colors and units, and the dimensions, notes and symbols, on nodes named `dimensions and notes`; for STEP also files that a file refers to. The drawing sheets of IGES files are nodes named `sheet …`, with their views of the model as lines, also in perspective, without the lines that its faces hide. They are hidden when the file also has a model; set `visible` to show one, and hide the node `model` |
+| `ifc` | Buildings, as a tree of storeys and what is in them: walls with their openings cut out, all kinds of profiles and solids, parts used many times, colors and units |
+| `nrrd` | Scanned volumes, also packed with gzip or bzip2: the surface of what is dense in them. `parseNRRD()` gives the numbers, `volumeSurface()` the surface at another level, and `volumeSlice()` a layer as a picture |
+| `vox` | MagicaVoxel's cubes, with faces of one color joined, its palette, and places of parts |
+| `ply` | Meshes and clouds of points, text and binary, with colors and UVs |
+| `pcd`, `xyz` | Clouds of points with their colors; PCD in all three of its ways |
+| `bvh` | Motion capture: bones and a clip |
+| `rhino` (3DM) | Rhino 3 and later: meshes, solids, surfaces and SubDs (also those saved without render meshes), curves, points, blocks, layers, names, colors, materials and pictures |
+| `lwo` (LightWave) | Layers, materials (LightWave 2018's nodes too), pictures by UVs or thrown onto the surface (flat, round, from a point, on a box, or from the camera), mixed materials, what nodes do to pictures and colors, vertex colors, smoothing and subdivision |
+| `materialx` | `.mtlx`: materials alone, by name in `materials`. Standard Surface, OpenPBR, glTF PBR and UsdPreviewSurface, with the math between their inputs worked out |
+| `vrml`, `x3d` | VRML 2 (and X3D in its text form) and X3D: shapes, prototypes, lights, viewpoints, and animation by interpolators as a clip |
+| `ldraw` | LEGO models, with their parts packed in or next to them, colors and edge lines. Parts used many times are instanced |
+| `md2` | Quake II's figures, with a clip for each of their moves |
+| `vtk`, `off` | Polygons with colors: VTK's old files (text and binary) and `.vtp`; the outside of grids of cells; `.off` |
+| `gcode` | The paths of a 3D printer, what it prints apart from where it only moves |
+| `pdb` | Molecules, as balls and sticks. `parsePDB()` gives the atoms and bonds |
+| `svg` | Flat shapes with fills, lines, gradients and text, also along a path, in the browser's fonts or one of yours. What has patterns, filters, masks, clips, markers or pictures becomes a picture that the browser paints, or in Node this library. `parseSVG()` gives the outlines, and `extrudeSVG(shape, { depth })` makes them solid |
+
+- **Size and way up:** models that say so are scaled to meters and stood Y up, as glTF is. `asIs: true` leaves them as they are.
+- **Pictures** are looked up where the file says, then next to the model. Paths of the computer it was made on (`C:\...`) are cut to the file's name. One that is missing is a warning, and the model loads without it.
+- **Pictures with cut-outs** (leaves, fences) are drawn cut out, as `alphaMode: 'mask'`.
+- **Lights and cameras** come along: `model.lights` and `model.cameras` list their nodes. The lights cast no shadows, and `lights: false` leaves them out. Rect area lights show once the app calls `useRectAreaLights()`.
+- **Subdivision surfaces** are smoothed by dividing each face twice; `subdivide` sets how often, and 0 shows their cage. USD meshes are such surfaces unless they say otherwise.
+- **Coats, glass, velvet and thin films** in USD and MaterialX files draw as they should with `physical: physicalMaterial`. Without it they are plain PBR, so that apps don't carry those shaders unasked.
+- **Words** in SVG, STEP and IGES files are drawn in the browser's fonts. In Node they are in the computer's own fonts, or in plain single lines (English letters, digits and common signs) where it has none, with a warning. Pass `font: parseFont(file)` (from `ather3d/text`) to choose one, and for the same letters on every computer.
+- **LightWave pictures thrown from the camera** need one: `loadModel(url, lwo, scene, renderer, { camera })`, with `aspect` if the view isn't as wide as the canvas. The picture fills that camera's view, and stays on the object when the camera moves later, as with LightWave's Fixed Projection. Large faces are divided, so that it doesn't bend.
+- **LightWave nodes** become pictures while the model loads: `Mixer` with its 14 ways to blend, `Invert`, `Gamma`, `Color Tool`, `Clamp`, `Smooth Step`, `Make Color`, adding, subtracting, multiplying, dividing, powers, the least and the most, sines and the like, rounding, `Bias`, `Gain`, `Wrap`, and lengths, dot and cross products of vectors. Materials can be mixed, switched or added, also by a picture.
+- **LightWave patterns** (`Checkerboard`, `Grid`, `Brick`, `Parquet`, `Honeycomb`, `Marble`, `Wood`, `Veins`, `Crust`, `Crumple`, `Dented`, `Ripples`, `Underwater`, `Turbulence`, `fBm` and other noises) depend on where a spot is. The surface is laid flat, and what each spot looks like is painted into pictures of 1024 × 1024. They look like LightWave's patterns, but aren't the same, and a warning says so.
+- **Baked motion:** `applyMDD(geometry, file)` gives a mesh the moves of an MDD file.
+- **Models with skins or blend shapes** need `AnimationMixer`, or a call to `useMeshDeformation()` when nothing moves them. Others don't pay for that code.
+- **Files already in hand** go through `buildModel(file, name, format, scene, renderer)`. `parsePLY()`, `parsePCD()`, `parseXYZ()` and `parseBVH()` need no renderer, and work in Node.
+- **Curved solids** (STEP, IGES, IFC, Rhino) become triangles that stray from the true face by about 1/2000 of the solid's size. Neighboring faces share the points of their edge, so there are no gaps.
+- **A format of your own** is a function from the file's bytes to a `Model`: nodes, meshes, materials and clips. `loadModel()` does the rest.
+- **What isn't read:** Rhino's texts and dimensions; spaces and structural analysis in IFC files, which are left out on purpose; VRML 1, and VRML's `Text` and `Inline`; what trims USD's surfaces; the pictures of USD's dome lights. LightWave nodes that depend on who looks or on the light, such as `Fresnel`, and those of plug-ins are skipped: the picture before them shows as it is, and of materials mixed by one, the first. A mix of several pictures in a MaterialX file is simplified. `onWarning` hears of most of these.
+
+## Gaussian splats
+
+```ts
+import { loadSplats, spz } from 'ather3d/splats';
+
+using garden = await loadSplats('garden.spz', spz, scene, renderer);
+garden.node.setPosition(0, 1, 0); // move, turn and scale it like any node
+```
+
+Captures of real places and things, on WebGPU and WebGL 2 alike.
+
+- **Formats**, each named by the app: `spz` (versions 1 to 4), `splatPLY` (as training writes it, and SuperSplat's packed files), `splat` and `ksplat`, with the colors that change with the side they are seen from (spherical harmonics up to degree 3). `createSplats()` takes a cloud of your own.
+- **Order:** they are sorted again as the camera turns, in a Web Worker. Only their numbers go to the GPU, 4 bytes a splat. An app that renders only when something changes can wait for `onSort`.
+- **With other things:** solid meshes hide them, and they are drawn over each other as see-through meshes are. They take no light, cast no shadows, and rays don't hit them.
+- **Way up:** all but SPZ files are turned over, as their Y runs down. `turnOver` decides it for files that differ.
+- **`antialiased: true`** is for captures trained that way (Mip-Splatting). SPZ files say so themselves.
+- **Through post-processing** soft edges come out brighter, as colors are mixed as light there, not as the capture was trained.
 
 ## Instancing
 
@@ -309,6 +410,16 @@ registerMaterial(scene, 'Brick', pbrMaterial({
 ```
 
 The material holds references to its textures, so you can release your own handles after `registerMaterial`. A custom shader can also be raw source, `{ kind: 'raw', key, wgsl, glslVertex, glslFragment }`. Raw shaders must declare the engine's uniform layout: the frame block is described by `FRAME_LAYOUT` in `ather3d/shading`, and it changes when the lighting model changes. New fields are appended at its end (most recently `cameraRight`, `cameraUp` and `probe`), so a shader that declares an older, shorter frame block still works.
+
+### Blend modes
+
+```ts
+import { additiveBlend } from 'ather3d/renderer';
+
+registerMaterial(scene, 'Glow', unlitMaterial({ baseColor: [1, 0.5, 0.1, 0.8], blend: additiveBlend }));
+```
+
+`blend` says how a material combines with what is behind it: `additiveBlend` (fire, glows), `multiplyBlend` (stains, shadows), `screenBlend`, `subtractiveBlend`, `premultipliedBlend` (textures whose colors are already multiplied by their alpha) and `maxBlend`, or factors of your own, as in WebGPU's `GPUBlendState`. Each mode is a constant of its own, under 0.1 KB. `multiplyBlend`, `screenBlend` and `maxBlend` go by color alone and ignore alpha. See-through surfaces drawn into a render target leave it as solid as it was, on both backends. Fog tints blended surfaces too, so glows in fog usually want `fog: false`.
 
 ### Refraction
 
@@ -672,6 +783,23 @@ using bowl = uploadGeometry(scene, renderer, 'Bowl', createLatheGeometry([[0, 0]
 - **Images** show upright on these shapes: UV `(0, 0)` is the top left, where a texture's first row is. The box and the sphere have V the other way up, as Three.js does; `textureTransforms: { baseColor: { offset: [0, 1], scale: [1, -1] } }` in the material sets an image on them upright.
 - **Turned profiles** keep corners sharper than `crease` as hard edges and smooth gentler bends. Close the outline (repeat its first point) for a ring or a wheel.
 
+### Extrusions, tubes and line drawings
+
+```ts
+import { bevelEdges, createExtrudeGeometry, createTubeGeometry, smoothPath } from 'ather3d/shapes';
+import { axesGeometry, edgesGeometry, gridGeometry, lineMaterial } from 'ather3d/primitives';
+
+createExtrudeGeometry([[0, 0], [4, 0], [4, 3], [0, 3]], { depth: 0.2, holes: [[[1, 1], [2, 1], [2, 2], [1, 2]]] }); // a wall with a window
+createExtrudeGeometry(outline, { depth: 0.5, bevel: bevelEdges(0.05) }); // rounded edges; bevelEdges(0.05, 1) cuts them off flat
+createTubeGeometry(smoothPath([[0, 0, 0], [1, 2, 0], [3, 2, 1]]), 0.05); // a cable through three points
+gridGeometry(10, 10); // lines, for lineMaterial(); so are axesGeometry(), boxEdgesGeometry() and edgesGeometry()
+```
+
+- **Extrusions** take an outline in either direction, and holes. `depth: 0` makes a flat shape. Corners sharper than `crease` stay hard.
+- **Bevels** go inward, so a shape keeps its size, and round the edges of holes too. One too big for the shape is made smaller, all round, so that it never folds over itself. `bevel` takes a function, so extrusions without one carry none of its code.
+- **Tubes** don't twist along the way, may change `radius` along it (a function), join up when `closed`, and have lids unless `openEnded`.
+- **`edgesGeometry(geometry, angle)`** draws the edges where faces meet at more than `angle` (default 30°); 0 gives every edge, a wireframe. `axesGeometry()` is colored, for a material with `vertexColors: true`.
+
 ## Controls
 
 ```ts
@@ -723,6 +851,79 @@ scene.add(new SceneNode({ name: 'Label', position: [0, 2, 0], scale: [2, 1, 1], 
 - **Shadows:** lines and points cast shadows of the size the camera draws them: a point's square and a line's width, in world units at their distance from the camera, laid out facing the light. Sprites cast none.
 - **Skins and morph targets** move lines of any width. Wide and dashed lines draw from a copy of their geometry with each segment's ends as its own two vertices (made once, joints, weights and morph targets included), so they deform as other meshes do, on the GPU unless `renderer.meshDeformation` is `'cpu'`. Their dashes keep their place on the line (the rest pose's distances). Their extra UV sets (`TEXCOORD_1` to `TEXCOORD_3`) take each segment's start.
 - **Instancing:** instanced points and lines draw every instance in one draw call. Instanced points and wide lines draw from a copy of their geometry with each quad's four corners as vertices (made once, the first time they are instanced), so the instance matrix can step an instance.
+
+## Particles
+
+```ts
+import { bounceAhead, bounceOff, bumpEachOther, createGPUParticles, createParticles, farthestFirst, glowTexture, meshCollider, movingCollider, planeCollider, sphereCollider } from 'ather3d/particles';
+
+const fire = createParticles(scene, renderer, {
+	rate: 80, life: [0.5, 1.2], speed: [1, 2], radius: 0.2, sizes: [0.6, 0.1], colors: [[1, 0.6, 0.1, 1], [1, 0.1, 0, 0]],
+	material: { baseColorTexture: uploadTexture(scene, renderer, 'Glow', glowTexture()), blend: additiveBlend },
+});
+fire.update(dt); // before each render; smoke.update(dt, farthestFirst(camera)) for particles that hide one another
+
+const leaves = createParticles(scene, renderer, {
+	origin: [0, 5, 0], radius: 2, gravity: [0, -2, 0], drag: 1, angle: [0, 6], spin: [-3, 3],
+	collide: bounceOff([planeCollider(), meshCollider(raycaster, house), movingCollider(car, meshCollider(raycaster, car))], { bounce: 0.2, friction: 0.5 }),
+});
+const snow = createGPUParticles(scene, renderer, { max: 100_000, rate: 10_000, life: 10, origin: [0, 20, 0], radius: 30, direction: [0, -1, 0], speed: [1, 3], collide: bounceAhead([planeCollider(), meshCollider(raycaster, house)], { bounce: 0 }) });
+```
+
+- One draw call for a whole system, of sprites that face the camera, or of any `geometry`. They live in their node's space, so they move with it.
+- `settings` can change as they fly: `fire.settings.rate = 0` lets it die down, and `emit(200)` makes a burst.
+- Motion follows from each particle's age, so it is the same at any frame rate: `speed`, `spread`, `gravity` and `drag`.
+- **Turning:** `angle` at birth and `spin`, in radians. Sprites turn in place, other shapes each about an axis of its own.
+- **Collisions:** `bounceOff()` makes particles bounce, slide and come to rest on planes, balls (`sphereCollider()`) and meshes, without passing through at low frame rates. They touch with their sides, half their size from the middle (`radius`). Planes and balls are in the space of the particles' node.
+- **Moving things:** `movingCollider(node, collider)` moves, turns and scales a collider with a node, and the particles with it: a lift carries them, a door pushes them, a bat strikes them, however far it goes in a frame. The collider is in the node's own space: `movingCollider(hand, sphereCollider([0, 0, 0], 0.1))` for a bone.
+- **Animated meshes:** `meshCollider()` and rays see a skinned or morphed mesh in its rest shape. `posedCopy(character)` from `ather3d/animation` has the shape it is in now: `meshCollider(raycaster, copy.node)`, with `copy.update()` when it has moved.
+- **One another:** `together: bumpEachOther()` makes particles push each other apart, so they pile up: about 1 ms a frame for 2,000 on a floor. In a deep heap, the lowest are squeezed into one another by about a tenth of their size, but not into the floor. `bumpEachOther({ rounds: 5 })` (default 3) keeps them farther apart, at more cost.
+- **`createGPUParticles()`** writes each particle only once, when it is born, and the vertex shader does the rest, on WebGPU and WebGL 2: 100,000 cost the CPU about 0.1 ms a frame, where `createParticles()` takes 1.2 ms for 10,000. It takes the same settings, `geometry` included, and rays and exports find its particles where they are drawn.
+  - `collide: bounceAhead(…)` takes the same colliders. Each particle's next hit is worked out when it is born and at each bounce, not every frame: 1.1 ms a frame for 100,000 over a floor, and a mesh costs a few raycasts a bounce. What moves goes in `movingCollider()`: it is held against every particle each frame, at 4 to 5 ms for 100,000 beside a ball or a mesh, and about 9 for a plane.
+  - `farthestFirst()` sorts them on the CPU, at about 30 ms for 100,000: fine for a few thousand. `additiveBlend` needs no order.
+  - `together: bumpEachOther()` works here too: 0.6 ms a frame for 2,000 on a floor, 7 for 20,000.
+
+## Text and labels
+
+```ts
+import { arabic, atStyle, createColumnGeometry, createLabels, createText, createTextGeometry, indic, joinedScripts, kerningOf, parseFont, readCFF, shaperOf, traceTextGeometry, unpackFont, upright, visualOrder } from 'ather3d/text';
+
+const sign = createText(scene, renderer, 'Hello, नमस्ते 👋', { size: 0.5, font: '700 Georgia, serif', maxWidth: 4 });
+sign.node.setPosition(0, 2, 0);
+sign.set('Other words');
+
+traceTextGeometry('नमस्ते', { font: '700 Georgia, serif', depth: 0.2, bevel: bevelEdges(0.02) }); // a mesh, from any font the browser has
+
+const font = parseFont(await (await fetch('/font.ttf')).arrayBuffer()); // parseFont(file, readCFF) for .otf, parseFont(await unpackFont(file)) for .woff and .woff2
+createTextGeometry(font, 'Solid', { size: 1, depth: 0.2, kern: kerningOf(font) }); // a mesh, in browsers and in Node
+createTextGeometry(font, 'नमस्ते', { shape: shaperOf(font, [arabic, indic]) }); // letters joined as the font says, in Node too
+createColumnGeometry(font, 'ᠮᠣᠩᠭᠣᠯ', { shape: shaperOf(font, [joinedScripts]) }); // lines from top to bottom
+createColumnGeometry(font, '縦書き', { upright }); // Chinese, Japanese and Korean stand upright in them
+parseFont(file, undefined, atStyle({ wght: 700 })); // a variable font, in bold
+
+const labels = createLabels(canvas.parentElement);
+labels.add(node, element); // any HTML element
+labels.update(camera); // after each render
+```
+
+- **`createText()`** draws words with the browser's own fonts into a texture, so any language, emoji and web font works. It lies on a flat card; `quad: spriteGeometry()` turns it to the camera. Raise `resolution` for text seen close up. It needs a canvas: a browser's, or one from a canvas package passed as `canvas`.
+- **`traceTextGeometry()`** makes solid letters (or flat ones, `depth: 0`) of any script and font: the browser draws the words, kerned, joined and in their right order, and it follows their edges. Raise `resolution` (default 128 pixels a line) for finer curves. It needs a canvas, as `createText()` does.
+- **`createTextGeometry()`** makes them from the outlines in a font file, so curves are exact and no browser is needed. Each reader is a function of its own: `readCFF` for `.otf` fonts with PostScript outlines, `unpackFont()` for `.woff` and `.woff2`, `kerningOf()` for the font's spacing of pairs, `visualOrder()` for right-to-left lines such as Hebrew.
+  - **`shaperOf(font, scripts)`** makes it follow the font's own rules (`GSUB` and `GPOS`): ligatures, kerning, accents in place, and right-to-left words turned round. Add-ons see to scripts with rules of their own; pass only those you need:
+    - `arabic` (Arabic, Persian, Urdu), `indic` (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam), `khmer`, `myanmar` (Burmese, Shan, Mon, Karen), `sinhala`, `tibetan`, `syriac`, and `thai` (Thai and Lao). Checked against HarfBuzz with 48 fonts and about 1,500 lines a script: the same glyphs in the same places in 99.8% of them. The rest are random letters that no word has, or accents stacked on accents.
+    - `otherScripts` has all others that are written in syllables, 75 of them: Balinese, Batak, Buginese, Chakma, Cham, Grantha, Javanese, Lepcha, Limbu, Meetei Mayek, Newa, Sundanese, Tagalog, Tai Tham, Tirhuta, Egyptian hieroglyphs and more. `joinedScripts` has those whose letters join as Arabic ones do: Mongolian, N'Ko, Adlam, Hanifi Rohingya, Phags-pa, Mandaic, Manichaean, Psalter Pahlavi, Sogdian, Old Uyghur and Chorasmian. Mongolian books run from top to bottom: see `createColumnGeometry()`.
+    - `hangul` puts together old Korean letters, as in texts from before 1933. A tone mark with no letters before it gets a dotted circle. Korean as it is written today needs no add-on.
+    - Checked against HarfBuzz with fonts of 81 of these 86 scripts, at least 500 lines each: the same glyphs in the same places in 99.8% of them. No free font was to be found for Garay, Gurung Khema, Ol Onal, Tai Yo and Tolong Siki, so a font was made for each, with all of its characters and rules for joining and stacking them: no difference in at least 1,500 lines each.
+    - A vowel letter with a sign that makes it look like another letter gets a dotted circle between them, as in other text engines.
+    - `appleRules` follows the rules of Mac fonts that have Apple's `morx`, `kerx` or `kern` tables, for all scripts at once. Checked against HarfBuzz with 44 fonts of macOS, and against macOS's own text engine where the two differ.
+    - `placeMarks` puts accents and vowel marks over or under their letters by the shape of both, in fonts without a `GPOS` table.
+  - Scripts without an add-on, such as Latin, Greek, Cyrillic, Hebrew, Ethiopic or Cherokee, need none: they get what their font has for them.
+  - `.woff2` files are unpacked by the runtime where its `DecompressionStream` knows Brotli. Elsewhere, a decoder of 2.3 KB loads on demand, and with it, only for files that use it, Brotli's dictionary (60 KB). Pass `brotli` to use a function of yours.
+  - Variable fonts are read as they are by default, or at any style with `atStyle()`: outlines, widths, kerning, places of marks, and glyphs that change with the style. It names the axes (`wght`, `wdth`, `opsz`, …), and works with both kinds of outlines.
+- **`createColumnGeometry()`** is `createTextGeometry()` with lines from top to bottom. Letters lie on their side, as Mongolian and Phags-pa do in books, and the next line goes to the right for these, or else to the left (`next` changes that). Sogdian and Old Uyghur turn the other way, as Unicode says.
+  - With `upright`, Chinese, Japanese and Korean stand, next to other letters that lie: brackets and dots take the form the font has for columns (`vert`), and letters the height it gives them. Checked against HarfBuzz with 6 fonts, about 900 characters each.
+  - For `createText()`, give the lines last first with `align: 'left'` and turn the node a quarter clockwise: `node.setQuaternion(0, 0, -Math.SQRT1_2, Math.SQRT1_2)`.
+- **`createLabels()`** keeps HTML elements over their nodes: sharp at any distance, selectable, styled with CSS. They hide behind the camera and with their node; pass a function to hide ones that something covers.
 
 ## Raycasting
 
@@ -870,7 +1071,7 @@ Cross-origin images need `crossOrigin = 'anonymous'` and CORS headers, or their 
 
 ## Tree-shaking
 
-The core bundle, a lit, shadowed PBR scene with orbit controls, is 29.1 KB gzipped. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
+A page with a lit, shadowed PBR scene and orbit controls downloads 35 KB gzipped with WebGL 2, or 36 KB with WebGPU. Everything else is added only when your app uses it: some features by importing them, some by one opt-in call, and some by loading on demand the first time they are used. The core holds only what every lit scene needs, plus small correctness fixes such as back-face normals and mirrored meshes.
 
 | Feature | How you get it | Adds (gzipped) |
 | --- | --- | ---: |
@@ -919,9 +1120,39 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 29.1 KB gzipp
 | Mesh simplification | `simplifyGeometry()` | 2.9 KB |
 | OBJ and MTL loading | `loadOBJ()` | 3.7 KB, or 1.4 KB for `parseOBJ()` alone |
 | STL loading | `loadSTL()` | 0.8 KB |
+| Loading other formats | `loadModel()`, with one or more of those below | 2.8 KB |
+| FBX | `fbx` | 8.3 KB, and on demand 1.9 KB for version 6, 1.9 KB for subdivision and 1.2 KB for NURBS |
+| USD and USDZ | `usd` | 9.5 KB, and on demand 2.5 KB for compact files, 1.7 KB for text, 4.0 KB for MaterialX, 1.9 KB for subdivision, and 0.7 to 1.2 KB each for ready-made shapes, lights, curves and NURBS |
+| Collada; KMZ too | `collada`; `kmz` | 7.8 KB; 8.5 KB for both |
+| 3MF | `threemf` | 4.2 KB, and 0.7 KB on demand for beam lattices |
+| AMF; VOX; PLY; 3DS | `amf`; `vox`; `ply`; `tds` | 3.5 KB; 3.0 KB; 2.7 KB; 3.1 KB, and 3.2 KB on demand for motion |
+| STEP; IGES | `step`; `iges` | 16.2 KB; 14.2 KB. On demand: 3.7 KB for dimensions and notes, 1.3 KB for their words, 3.8 KB for IGES solids made of blocks, and 3.9 KB for IGES drawing sheets. Only where there is no browser: 4.6 KB to find the computer's fonts, and 1.0 KB for plain letters if it has none |
+| IFC | `ifc` | 13.8 KB, and on demand 6.3 KB for curved faces and 1.2 KB for openings that need cutting |
+| NRRD | `nrrd` | 2.7 KB, and 1.0 KB on demand for bzip2; or 2.5 KB for `parseNRRD()`, `volumeSurface()` and `volumeSlice()` |
+| BVH; PCD; XYZ | `bvh`; `pcd`; `xyz` | 1.1 KB; 1.1 KB; 0.4 KB |
+| Rhino; VTK; LightWave; LDraw | `rhino`; `vtk`; `lwo`; `ldraw` | 5.5 KB, and on demand 11.1 KB for solids and 2.6 KB for SubDs without render meshes; 5.2 KB; 5.0 KB, and on demand 3.4 KB for LightWave 2018, 4.3 KB for its nodes, 3.1 KB for its patterns, 1.9 KB for subdivision, 1.1 KB for pictures thrown from the camera and 0.6 KB for others without UVs; 4.3 KB |
+| VRML 2; X3D too | `vrml`; `x3d` | 7.3 KB; 7.4 KB for both |
+| SVG | `svg` | 9.2 KB, and on demand 2.5 KB for text, 1.4 KB for what the browser paints and 0.7 KB for gradients; or 6.5 KB for `parseSVG()` alone. Only where there is no browser: 5.5 KB to paint, 5.2 KB for filters, 1.5 KB for the names of colors, 4.6 KB to find the computer's fonts and 1.0 KB for plain letters if it has none |
+| PDB; MD2; OFF; MaterialX; G-code | `pdb`; `md2`; `off`; `materialx`; `gcode` | 2.8 KB; 2.5 KB; 1.9 KB; 1.2 KB and 4.0 KB on demand; 1.0 KB |
+| MDD | `applyMDD()` | 0.4 KB |
+| All those formats together | | 86.4 KB, and 63.5 KB on demand |
+| Saving as USDZ; OBJ; PLY; STL | `exportUSDZ()`; `exportOBJ()`; `exportPLY()`; `exportSTL()` | 3.7 KB, and 3.2 KB on demand for what moves; 2.3 KB; 1.3 KB; 0.9 KB |
+| Gaussian splats | `createSplats()` | 3.8 KB |
+| Their files, with `loadSplats()` | `splat`; `ksplat`; `spz`; `splatPLY` | 0.6 KB; 1.1 KB; 1.3 KB, and 2.9 KB on demand for version 4; 1.7 KB |
 | Lines | `lineGeometry()` (or `topology: 'lines'`) | 0.3 KB |
 | Points and sprites (with points' shadows) | `pointsGeometry()`, `pointsMaterial()`, `spriteGeometry()`, `spriteMaterial()` (or `usePrimitives()`) | 2.1 KB |
 | Wide and dashed lines (with their shadows) | `lineMaterial({ lineWidth })`, `lineMaterial({ dashSize })` (or `useWideLines()`) | 3.1 KB |
+| Blend modes | `additiveBlend` and the others in `ather3d/renderer` | under 0.1 KB each, 0.2 KB for all |
+| Extrusions with holes | `createExtrudeGeometry()` | 1.4 KB; 0.5 KB more for `bevelEdges()` |
+| Tubes along a path | `createTubeGeometry()` | 0.8 KB, 1.0 KB with `smoothPath()` |
+| Grid, axes and boxes as lines | `gridGeometry()`, `axesGeometry()`, `boxEdgesGeometry()` | 0.5 KB |
+| Edges and wireframes | `edgesGeometry()` | 0.7 KB |
+| Particles | `createParticles()` | 3.8 KB, or 1.7 KB next to points and sprites; 0.3 KB more for `farthestFirst()` and `glowTexture()`, 0.7 KB for bounces off planes and balls, 0.7 KB more for `meshCollider()`, 0.6 KB for `movingCollider()`, 0.6 KB for `bumpEachOther()` |
+| GPU particles | `createGPUParticles()` | 5.5 KB, or 2.8 KB next to particles; 1.1 KB more for `bounceAhead()`, 0.9 KB for `movingCollider()`, 0.6 KB for `bumpEachOther()` |
+| Text | `createText()` | 1.3 KB |
+| Solid letters, traced | `traceTextGeometry()` | 2.9 KB |
+| Solid letters from a font file | `parseFont()`, `createTextGeometry()` | 3.7 KB, or 2.3 KB next to extrusions; 0.9 KB more for `kerningOf()`, 1.7 KB for `readCFF`, 1.6 KB for `unpackFont()`, 0.5 KB for `visualOrder()`, 1.8 KB for `atStyle()`, 5.8 KB for `shaperOf()`, with it 0.5 KB for `arabic`, 3.4 KB for `indic`, about 1.1 KB each for `khmer`, `myanmar`, `sinhala` and `tibetan`, 2.6 KB for `otherScripts`, 1.6 KB for `joinedScripts`, 0.1 KB for `thai`, 0.6 KB each for `syriac` and `hangul` (8.6 KB for all of these together), 0.7 KB for `placeMarks` and 2.3 KB for `appleRules`; 0.4 KB for `createColumnGeometry()`, 1.3 KB more for `upright` |
+| HTML labels | `createLabels()` | 0.6 KB |
 | Keyframe animation and skinned or morphed meshes | `AnimationMixer`, `useMeshDeformation()` | 10.6 KB |
 | True/false and text properties, Bezier curves | `booleanProperty()`, `textProperty()`, `textTrack()`, `bezierInterpolant()` | 0.7 KB, next to animation |
 | Clip tools | `subclip()`, `smoothTrack()`, `retargetClip()`, `groupClip()` | 1.4 KB, next to animation |
@@ -932,7 +1163,9 @@ The core bundle, a lit, shadowed PBR scene with orbit controls, is 29.1 KB gzipp
 | Three.js's old JSON animations | `clipJSONFromLegacy()` | 0.3 KB, next to `clipFromJSON()` |
 | Motion of its own for every body | `embody()` | 2.5 KB, next to animation |
 | Skeleton helper | `createSkeletonHelper()` | 1.1 KB, next to animation |
-| glTF loading | `loadGLB()`, `loadGLTF()` (decoders and the code for points and refraction load on demand) | 24.5 KB, and on demand 6.7 KB (Draco), 10.5 KB (KTX2), 2.8 KB (meshopt), 3.1 KB (transmission), 1.7 KB (points), 3.7 KB (PNG and JPEG outside the browser), 8.0 KB (WebP outside the browser) and 38.3 KB (AVIF outside the browser, plus 11.7 KB for files with layers or without a still picture, 8.0 KB for quantizer matrices, 4.8 KB for film grain or super-resolution and 1.9 KB for HDR and wide-gamut colors) |
+| Animated meshes as they stand, for rays and particles | `posedCopy()` | 0.2 KB, next to animation |
+| glTF loading | `loadGLB()`, `loadGLTF()` (decoders and the code for points and refraction load on demand) | 24.7 KB, and on demand 6.7 KB (Draco), 10.5 KB (KTX2), 2.8 KB (meshopt), 3.1 KB (transmission), 1.7 KB (points), 3.7 KB (PNG and JPEG outside the browser), 8.0 KB (WebP outside the browser) and 38.3 KB (AVIF outside the browser, plus 11.7 KB for files with layers or without a still picture, 8.0 KB for quantizer matrices, 4.8 KB for film grain or super-resolution and 1.9 KB for HDR and wide-gamut colors) |
+| Saving as GLB | `exportGLB()` | 5.0 KB, or 4.4 KB next to glTF loading |
 | KTX2 video | `createKTX2Video()` | 0.9 KB, next to glTF loading |
 | Draco and KTX2 decoding in Web Workers | `createDracoDecoder()`, `createBasisTranscoder()` | 2.3 KB, next to glTF loading |
 | Three.js scene import (including image-backed textures, cameras, skins, morph targets, lines, points and sprites) | `importThreeScene()` | 28.6 KB, and on demand 10.0 KB (rect area lights and their table), 3.1 KB (transmission) and 0.7 KB (video), including the map code, the point and wide-line code, and the fog, clipping and tone-mapping code it installs at once |
@@ -952,8 +1185,10 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/hal` | `GraphicsBackend` contract (including `compressedTextureFormats`), `WebGPUBackend`, `WebGL2Backend`, `HeadlessMockBackend` |
 | `ather3d/shading` | Typed `MaterialGraph` AST and custom-graph ops, `sampleTexture`, the Unlit / Lambert / Phong / Toon / Matcap / PBR / Physical / Skin shading models, `compileToWGSL`, `compileToGLSL300`, `FRAME_LAYOUT`, `useFog`, `useClippingPlanes`, `useToneMapping`, `useRectAreaLights`, `useCubeMaps`, `useExtraMaps` (optional: awaits the on-demand map code) |
 | `ather3d/spatial` | `MeshBVH`, `Raycaster` (triangles, lines, points and sprites), `raycastSprite` |
-| `ather3d/shapes` | `createPlaneGeometry`, `createDiscGeometry`, `createCylinderGeometry`, `createConeGeometry`, `createTorusGeometry`, `createCapsuleGeometry`, `createLatheGeometry` (`createBoxGeometry` and `createSphereGeometry` are in `ather3d/renderer`) |
-| `ather3d/primitives` | `lineGeometry`, `lineIndices`, `pointsGeometry`, `spriteGeometry`, `lineMaterial`, `pointsMaterial`, `spriteMaterial`, `usePrimitives`, `useWideLines` |
+| `ather3d/shapes` | `createPlaneGeometry`, `createDiscGeometry`, `createCylinderGeometry`, `createConeGeometry`, `createTorusGeometry`, `createCapsuleGeometry`, `createLatheGeometry`, `createExtrudeGeometry`, `bevelEdges`, `createTubeGeometry`, `smoothPath` (`createBoxGeometry` and `createSphereGeometry` are in `ather3d/renderer`) |
+| `ather3d/primitives` | `lineGeometry`, `lineIndices`, `pointsGeometry`, `spriteGeometry`, `lineMaterial`, `pointsMaterial`, `spriteMaterial`, `gridGeometry`, `axesGeometry`, `boxEdgesGeometry`, `edgesGeometry`, `usePrimitives`, `useWideLines` |
+| `ather3d/particles` | `createParticles`, `createGPUParticles`, `bounceOff`, `bounceAhead`, `bumpEachOther`, `planeCollider`, `sphereCollider`, `meshCollider`, `movingCollider`, `farthestFirst`, `glowTexture` |
+| `ather3d/text` | `createText`, `createLabels`, `traceTextGeometry`, `createTextGeometry`, `createColumnGeometry`, `upright`, `parseFont`, `readCFF`, `unpackFont`, `kerningOf`, `visualOrder`, `atStyle`, `shaperOf`, `arabic`, `indic`, `khmer`, `myanmar`, `sinhala`, `tibetan`, `otherScripts`, `joinedScripts`, `syriac`, `thai`, `hangul`, `placeMarks`, `appleRules` |
 | `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, any number of lights and shadows (optional `maxLights` and `maxShadowTiles` budgets), `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useShadowMapSizes` (per-light `shadow.mapSize`, with `packShadowTiles`), `useCascadedShadows` (`shadow.cascades`), `useDeferredLighting`, `useBackgroundTextures`, `useRefraction`, `createLiveTexture`, `createAnimatedAVIF`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
 | `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `ssaoPass`, `ssrPass`, `depthOfFieldPass`, `motionBlurPass`, `taaPass`, `outlinePass`, `bloomPass`, `toneMapPass`, `smaaPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `shaderPass`; `drawDepthQuad` for your own |
 | `ather3d/xr` | `WebXRManager` (stereo multi-view `renderXR`, session & input events, controller `SceneNode` pose sync), `xrProjectionToClipSpace` |
@@ -961,8 +1196,10 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/optimize` | `batchMeshes`, `LODs`, `addAutoLOD`, `simplifyGeometry` |
 | `ather3d/obj` | `loadOBJ`, `buildOBJ`, `parseOBJ`, `parseMTL` |
 | `ather3d/stl` | `loadSTL`, `parseSTL` |
-| `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `embody` (a body's own way of moving), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
-| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights and the extensions above, with `decodeDraco` / `transcodeBasis` hooks and the `createDracoDecoder` / `createBasisTranscoder` helpers that fill them), `createKTX2Video` and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
+| `ather3d/formats` | `loadModel`, `buildModel` and the formats `fbx`, `usd`, `collada`, `kmz`, `rhino`, `lwo`, `vrml`, `x3d`, `ldraw`, `threemf`, `amf`, `tds`, `vox`, `ply`, `vtk`, `off`, `pcd`, `xyz`, `md2`, `bvh`, `pdb`, `gcode`, `svg`, `materialx`, `step`, `iges`, `ifc`, `nrrd`; `parsePLY`, `parsePCD`, `parseXYZ`, `parseBVH`, `parsePDB`, `parseSVG`, `extrudeSVG`, `parseNRRD`, `volumeSurface`, `volumeSlice`, `applyMDD`; `exportUSDZ`, `exportOBJ`, `exportSTL`, `exportPLY` |
+| `ather3d/splats` | `loadSplats`, `createSplats` and the formats `spz`, `splatPLY`, `splat`, `ksplat` |
+| `ather3d/animation` | `AnimationMixer` (fades, crossfades, additive blending, `repetitions`, `setTime`, `uncacheClip`/`uncacheRoot`, `loop`/`finished` events, `mixer.timeScale`, `existingAction`), `AnimationAction` (`syncWith`, `halt`, `warp`, `setDuration`, effective weight and time scale), `scalarProperty`/`vectorProperty` arbitrary property tracks, `booleanProperty`/`textProperty`/`textTrack` true/false and text tracks, `Interpolant` (your own interpolation) and `bezierInterpolant`, `makeClipAdditive`, `subclip`, `smoothTrack` (smooth curves), `retargetClip` / `groupClip` (one clip on many copies), `embody` (a body's own way of moving), `optimizeClip` / `trimClip` / `validateClip` / `resetDuration` / `findClip` / `createMorphSequenceClip` / `createMorphSequenceClips`, `shiftClip` / `scaleClip` / `shiftTrack` / `scaleTrack`, `clipToJSON` / `clipFromJSON` (Three.js's clip JSON) and `clipJSONFromLegacy` (its old model format), `morphColors`, `createSkeletonHelper`, `posedCopy`, `useMeshDeformation` (GPU deformation with a CPU fallback), and `computeSkinMatrices` / `deformGeometry` |
+| `ather3d/gltf` | `loadGLB` / `loadGLTF` scene loaders (skins, morph targets, vertex colors, animations, lights, cameras and the extensions above, with `decodeDraco` / `transcodeBasis` hooks and the `createDracoDecoder` / `createBasisTranscoder` helpers that fill them), `createKTX2Video` and the low-level `parseGLB` container parser (all `AbortSignal`-aware) |
 | `ather3d/interop-three` | Opt-in, zero-copy import of any object *shaped like* a Three.js scene: meshes (`uv` to `uv3`), textures and `CubeTexture`s, from pixel data or from images (`<img>`, `ImageBitmap`, canvas or `VideoFrame`, read back through a 2D canvas, and playing `<video>`s; `await whenThreeImagesReady(scene)` first so they have loaded), honoring `flipY` and `anisotropy` (`importThreeTexture`; a custom `resolveTexture` returns images as decoded and the importer flips their UVs for `flipY`), the Basic / Lambert / Phong / Toon / Matcap / Standard / Physical materials (including `alphaMap`, `lightMap`, `bumpMap`, `displacementMap`, separate `roughnessMap`/`metalnessMap`, `specularMap`, `specularIntensityMap`/`specularColorMap`, `gradientMap`, `matcap`, `envMap`, physical maps, UV transforms (`offset`, `repeat`, `rotation`, `center`, or the explicit `matrix` Three.js's glTF loader sets) and `channel`s, `normalMapType`, and Basic / Lambert / Phong `combine`, `reflectivity`, `refractionRatio` and refraction-mapped `envMap`s; it installs the map shader code at once, so imported maps show from the first frame), `Scene.environment`, `Scene.background` (a color, a texture or a cube texture, with `backgroundIntensity`, `backgroundBlurriness`, `backgroundRotation`, and a screen image's UV transform and orientation), the five light kinds, a `SpotLight`'s `map` (`importThreeScene()`, installing `useLightCookies()`), `RectAreaLight`s (installing `useRectAreaLights()`), `LightProbe`s, perspective and orthographic cameras, vertex colors, skinned meshes (attached or detached) and morph targets (whole-shape or offset, with vertex colors and names), `Scene.fog` and materials' clipping and tone-mapping settings, and, through `importThreeAnimations()`, animation clips; `importThreeRendererSettings()` copies a `WebGLRenderer`'s tone mapping, exposure and clipping planes. It uses structural typing only and never imports `three`. |
 
 The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and works with any ESM bundler or with Node ≥ 20.
@@ -971,7 +1208,8 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 
 | | ather3d |
 | --- | ---: |
-| Shadowed PBR cube bundle | 86.6 KB minified, 29.1 KB gzipped |
+| Page with a shadowed PBR cube, WebGL 2 | 107 KB minified, 35 KB gzipped |
+| The same with WebGPU | 110 KB minified, 36 KB gzipped |
 | Draw 5,000 separate moving meshes with 50 materials, main-thread time per frame | ~2.1 ms (WebGL 2), ~2.3 ms (WebGPU) |
 | The same with `batchMeshes()`, each mesh its own color | ~0.8 ms |
 | Raycast on a 100k-triangle mesh (SAH BVH), per ray | ~0.9 µs |
@@ -982,11 +1220,14 @@ Timings are medians and vary by roughly ±20% between runs. For how these compar
 
 ## Not supported yet
 
-- FBX, USD, Collada, PLY and other formats, and exporters of any kind
+- Clouds and fog drawn straight from a volume (NRRD volumes become surfaces or slices), and exporters but for GLB, USDZ, OBJ, STL and PLY
+- Splats in glTF files, and shadows or light on splats
 - Trackball and arcball cameras
 - Positional audio, 3D textures, and compute shaders of your own
 - Global illumination, god rays, lens flares and film grain as ready-made effects
-- Extruded outlines, tubes along a path, text and polyhedra as ready-made shapes
+- Polyhedra as ready-made shapes, and cutting or joining solids
+- Stencil, polygon offset and order-independent transparency
+- Inverse kinematics, physics, and occlusion culling
 - Outside the browser, AVIF images with an ICC profile made of lookup tables, or for gray only, are read as sRGB (profiles of curves and a matrix, the usual kind, are converted)
 
 ## Agent devtools (MCP + CodeMode)
@@ -1010,4 +1251,4 @@ See [`DEVTOOLS_MCP_CODEMODE.md`](DEVTOOLS_MCP_CODEMODE.md) for setup, and [`pack
 
 The same checks run in any browser on the demo site's **[device test](https://xe3110.github.io/ather3d/device-test/)** page (`/device-test/`): open it on a phone, tablet or another computer to see what passes there, with a report to copy or open as a GitHub issue. Nothing is sent by itself. `?run=both`, `?run=webgpu` or `?run=webgl2` starts right away. If a run is cut short (a phone can close a tab that uses too much memory), the page says at which check. Without a GPU, `npm run check:gpu:software` runs the check on Chrome's software renderer, which takes several minutes.
 
-To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, the meadow at `/nature/`, lines, points and sprites at `/primitives/`, basic shapes and controls at `/shapes/`, batching and levels of detail at `/large-scenes/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, the device test at `/device-test/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/routes.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.
+To see the browser demo locally, run `npm run build:site` and serve `dist/site/` over HTTP (for example `python3 -m http.server -d dist/site`). The showcase is at `/`, the meadow at `/nature/`, lines, points and sprites at `/primitives/`, basic shapes and controls at `/shapes/`, batching and levels of detail at `/large-scenes/`, fog, clipping, tone mapping, render targets, post-processing and WebXR at `/rendering/`, file formats at `/file-formats/`, particles at `/particles/`, solid letters at `/letters/`, Gaussian splats at `/splats/`, the device test at `/device-test/`, and each animation demo at `/animation/<id>/`: `three-import`, `object-group`, `subclip`, `skeleton-helper`, `smooth` and `clip-tools` (the ids are in `examples/routes.ts`). Add `?backend=webgl2` to force WebGL 2. The site has a page at each route, and a `404.html` that names an unknown demo. The GitHub Pages workflow deploys the site on every push to `main`. Alternatively, run `npm run build:demo`, serve the repository root, and open `/examples/browser-demo.html`. That page has no route paths, so pick a demo with `?demo=<id>`.

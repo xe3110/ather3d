@@ -563,7 +563,7 @@ export class Raycaster {
 			const geometry = n.attachment.geometry.value;
 			const topology = geometry.topology;
 			if (topology === 'sprite') {
-				if (this.camera && raycastSprite(geometry, n.attachment.material.value, world, this.camera, ray, localHit) && localHit.distance < closest) {
+				if (this.camera && raycastSprite(geometry, instanceIndex < 0 ? n.attachment.material.value : { ...n.attachment.material.value, rotation: (n.attachment.material.value.rotation ?? 0) + Math.atan2(_instLocal[1]!, _instLocal[0]!) }, world, this.camera, ray, localHit) && localHit.distance < closest) {
 					_worldHit[0] = localHit.point[0]; _worldHit[1] = localHit.point[1]; _worldHit[2] = localHit.point[2];
 					take(n, localHit.distance, instanceIndex, 'sprite');
 				}
@@ -626,9 +626,9 @@ export class Raycaster {
 		const visit = (n: SceneNode): void => {
 			if (!n.visible) return;
 			if (n.attachment?.kind === 'mesh' && (n.layerMask & this.layerMask) !== 0n) {
-				const instances = n.attachment.instances;
+				const { drawRange } = n.attachment, instances = n.attachment.placed?.() ?? n.attachment.instances;
 				if (instances) {
-					for (let k = 0; k * 16 + 16 <= instances.length; k++) {
+					for (let k = 0, count = drawRange?.[0] ?? instances.length >> 4; k < count; k++) {
 						_instLocal.set(instances.subarray(k * 16, k * 16 + 16));
 						multiplyMat4(_instWorld, n.worldMatrix, _instLocal);
 						testMesh(n, _instWorld, k);

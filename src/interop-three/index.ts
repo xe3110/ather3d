@@ -37,6 +37,7 @@ import {
 import { createExtraMaps } from '../shading/extra-maps.ts';
 import { imports } from './imported.ts';
 import { playVideo } from '../renderer/live-texture.ts';
+import { additiveBlend, multiplyBlend, subtractiveBlend } from '../renderer/blend-modes.ts';
 import { loadRefraction, registerMaterial, uploadGeometry, uploadTexture, useBackgroundTextures, type Renderer } from '../renderer/index.ts';
 import { lineIndices, spriteGeometry, usePrimitives, useWideLines } from '../primitives/index.ts';
 
@@ -298,6 +299,8 @@ export interface ThreeMaterialLike {
 	readonly opacity?: number;
 	readonly transparent?: boolean;
 	readonly alphaTest?: number;
+	/** `1` normal (the default), `2` additive, `3` subtractive, `4` multiply. */
+	readonly blending?: number;
 	/** Multiply the color by the geometry's vertex colors. */
 	readonly vertexColors?: boolean;
 	/** `false` hides every mesh using the material, and its shadow. */
@@ -934,6 +937,7 @@ export function importThreeMaterial(
 	const refraction = src?.envMap?.mapping === 302 || src?.envMap?.mapping === 304;
 	const envRot = envRotationRadians(src?.envMapRotation);
 	const alphaTest = src?.alphaTest ?? 0;
+	const blend = [additiveBlend, subtractiveBlend, multiplyBlend][(src?.blending ?? 1) - 2];
 
 	return {
 		shading,
@@ -960,7 +964,8 @@ export function importThreeMaterial(
 		...(src?.specular ? { specularColor: [src.specular.r, src.specular.g, src.specular.b] as [number, number, number] } : {}),
 		...(src?.specularIntensity !== undefined ? { specularFactor: src.specularIntensity } : {}),
 		...(src?.shininess !== undefined ? { shininess: src.shininess } : {}),
-		...(src?.transparent ? { alphaMode: 'blend' as const } : alphaTest > 0 ? { alphaMode: 'mask' as const, alphaCutoff: alphaTest } : {}),
+		...(blend ? { blend } : {}),
+		...(src?.transparent || blend ? { alphaMode: 'blend' as const } : alphaTest > 0 ? { alphaMode: 'mask' as const, alphaCutoff: alphaTest } : {}),
 		...(baseColorTexture ? { baseColorTexture } : {}),
 		...(alphaTexture ? { alphaTexture } : {}),
 		...(normalTexture ? { normalTexture } : {}),

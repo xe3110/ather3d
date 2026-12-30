@@ -30,6 +30,30 @@ export const RENDERING_DEMO = {
 	blurb: 'Fog, global and local clipping planes with capped cuts, a rect area light, eight tone-mapping curves, a render target shown on a screen, post-processing (bloom, ambient occlusion, reflections, depth of field, motion blur, outlines, and three kinds of antialiasing), and WebXR.',
 } as const;
 
+export const FORMATS_DEMO = {
+	id: 'file-formats',
+	title: 'File formats',
+	blurb: 'STEP, IGES, IFC, SVG, LightWave and PDB files, or your own in FBX, USD, Collada, Rhino, 3MF, PLY and more, saved again as GLB, USDZ, OBJ, STL or PLY.',
+} as const;
+
+export const PARTICLES_DEMO = {
+	id: 'particles',
+	title: 'Particles',
+	blurb: 'Fire and smoke, 100,000 snowflakes that land on a roof, balls that pile up, and sparks that bounce off moving things.',
+} as const;
+
+export const LETTERS_DEMO = {
+	id: 'letters',
+	title: 'Solid letters & extrusions',
+	blurb: 'Words in Latin, Hindi, Arabic, Chinese and Thai made solid, with round or cut edges, an SVG drawing with depth, a wall with openings, and a knotted tube.',
+} as const;
+
+export const SPLATS_DEMO = {
+	id: 'splats',
+	title: 'Gaussian splats',
+	blurb: 'A tree in blossom and a galaxy made of soft ellipsoids, and your own SPZ, PLY, SPLAT or KSPLAT captures.',
+} as const;
+
 export const ANIMATION_DEMOS = [
 	{ id: 'three-import', title: 'Three.js import', blurb: 'A Three.js skinned mesh, morph targets and clips, brought over by importThreeScene() and importThreeAnimations().' },
 	{ id: 'object-group', title: 'Object group', blurb: 'One clip and one action driving a whole crowd (Three.js AnimationObjectGroup), with groupClip() and retargetClip().' },
