@@ -4,7 +4,7 @@
 
 A strictly typed 3D engine for the web, written in TypeScript and built for WebGPU first, with WebGL 2. It has **zero runtime dependencies**, and **you ship only what you use**: a page with a shadowed PBR cube downloads 35 KB gzipped with WebGL 2, or 36 KB with WebGPU, and every other feature is tree-shaken out until your app uses it.
 
-**[Live demo](https://xe3110.github.io/ather3d/)** · [All features in detail](FEATURES.md) · [Compared with Three.js](PEER_COMPARISON.md)
+**[Live demo](https://xe3110.github.io/ather3d/)** · [All features in detail](FEATURES.md) · [Compared with its peers](PEER_COMPARISON.md)
 
 ```bash
 npm install ather3d

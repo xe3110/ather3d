@@ -1452,7 +1452,7 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 | BVH build for a 100k-triangle mesh | ~43 ms |
 | Update a 10,001-node scene with 10 moved nodes (12 nodes visited) | ~0.004 ms |
 
-Timings are medians and vary by roughly ±20% between runs. For how these compare with Three.js, see [PEER_COMPARISON.md](PEER_COMPARISON.md).
+Timings are medians and vary by roughly ±20% between runs. For ather3d next to other engines, see [PEER_COMPARISON.md](PEER_COMPARISON.md); for Three.js's names and differences, see [COMING_FROM_THREEJS.md](COMING_FROM_THREEJS.md).
 
 ## Not supported yet
 
