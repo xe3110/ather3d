@@ -1,4 +1,5 @@
-import type { InstanceSpec, LightSnapshot, MaterialSpec, QuatT, Vec3T } from './protocol.ts';
+import type { Fit } from './fit.ts';
+import { SHAPES, type BakeParams, type BodySpec, type GeometryPrimitive, type InstanceSpec, type JointSpec, type LightSnapshot, type MaterialT, type QuatT, type Vec3T, type ViewSpec } from './protocol.ts';
 
 /** Engine-agnostic description of a scene, in traversal order, used to emit paste-ready TypeScript. */
 export interface CodegenResource {
@@ -7,10 +8,21 @@ export interface CodegenResource {
 	readonly kind: 'geometry' | 'material';
 	/** `null` → provided by the application (referenced, never re-created). */
 	readonly creation:
-		| { readonly primitive: 'box'; readonly size: number }
-		| { readonly primitive: 'sphere'; readonly radius: number; readonly widthSegments: number; readonly heightSegments: number }
-		| { readonly material: Required<MaterialSpec> }
+		| GeometryPrimitive
+		| { readonly material: MaterialT }
 		| null;
+	/** Fields of the app's own material that were changed. */
+	readonly changes?: Readonly<Record<string, unknown>>;
+}
+
+/** What is not nodes: physics, how the scene is drawn, and baked light. */
+export interface CodegenExtras {
+	readonly bodies: readonly { readonly node: string; readonly spec: BodySpec; readonly fit: Fit; readonly geometry: string | null }[];
+	readonly joints: readonly (JointSpec & { readonly id: string })[];
+	/** Whether the scene needs a physics world of its own; otherwise the app has one. */
+	readonly ownPhysics: boolean;
+	readonly view: ViewSpec;
+	readonly bake: BakeParams | null;
 }
 
 export type CodegenAttachment =
@@ -36,6 +48,7 @@ export interface CodegenNode {
 	readonly visible: boolean;
 	readonly layerMask: bigint;
 	readonly attachment: CodegenAttachment | null;
+	readonly extras?: Readonly<Record<string, unknown>>;
 }
 
 const RESERVED = new Set(
@@ -48,6 +61,17 @@ export function fmt(n: number): string {
 	return Object.is(r, -0) ? '0' : String(r);
 }
 
+/** Plain data as code: numbers rounded, keys unquoted where they can be. */
+function literal(v: unknown): string {
+	if (typeof v === 'number') return fmt(v);
+	if (typeof v === 'string') return str(v);
+	if (Array.isArray(v)) return `[${v.map(literal).join(', ')}]`;
+	if (typeof v === 'object' && v !== null) {
+		const all = Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : str(k)}: ${literal(x)}`);
+		return all.length ? `{ ${all.join(', ')} }` : '{}';
+	}
+	return String(v);
+}
 const vec = (v: readonly number[]): string => `[${v.map(fmt).join(', ')}]`;
 
 /** Object-literal fields for a light attachment, in declaration order, skipping unset options. */
@@ -66,7 +90,7 @@ function lightFields(a: LightSnapshot): string {
 	}
 	return parts.join(', ');
 }
-const str = (s: string): string => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+const str = (s: string): string => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\u2028|\u2029/g, ' ')}'`;
 
 function identifier(raw: string, fallback: string, used: Set<string>): string {
 	const words = raw.replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
@@ -102,8 +126,11 @@ function instancesCode(inst: NonNullable<Extract<CodegenAttachment, { kind: 'mes
 }
 
 /** Emits deterministic, idiomatic `ather3d` scene-construction TypeScript. */
-export function generateSceneCode(resources: readonly CodegenResource[], nodes: readonly CodegenNode[]): string {
-	const used = new Set<string>();
+export function generateSceneCode(resources: readonly CodegenResource[], nodes: readonly CodegenNode[], more?: CodegenExtras): string {
+	const used = new Set<string>(more?.bodies.length || more?.joints.length || more?.bake || more?.view.liveLight ? ['physics', 'liveLight', 'bake'] : []);
+	const others = new Map<string, Set<string>>(), from = (module: string, ...names: string[]): void => names.forEach((n) => (others.get(module) ?? others.set(module, new Set()).get(module)!).add(n));
+	const models = new Set<string>();
+	let placed = false;
 	const vars = new Map<string, string>();
 	const imports = new Set<string>();
 	const lines: string[] = [];
@@ -114,22 +141,58 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 		vars.set(r.key, v);
 		if (r.creation === null) {
 			appProvided.push(`${v} (${r.label})`);
+			if (r.changes) lines.push(`Object.assign(${v}.value, ${literal(r.changes)});`);
 		} else if ('primitive' in r.creation) {
 			imports.add('uploadGeometry');
 			if (r.creation.primitive === 'box') {
 				imports.add('createBoxGeometry');
-				lines.push(`const ${v} = uploadGeometry(scene, renderer, ${str(r.label)}, createBoxGeometry(${fmt(r.creation.size)}));`);
+				lines.push(`const ${v} = uploadGeometry(scene, renderer, ${str(r.label)}, createBoxGeometry(${fmt(r.creation.size ?? 1)}));`);
 			} else {
-				imports.add('createSphereGeometry');
 				const c = r.creation;
-				lines.push(`const ${v} = uploadGeometry(scene, renderer, ${str(r.label)}, createSphereGeometry(${fmt(c.radius)}, ${c.widthSegments}, ${c.heightSegments}));`);
+				let make: string;
+				if (c.primitive === 'sphere') {
+					imports.add('createSphereGeometry');
+					make = `createSphereGeometry(${fmt(c.radius ?? 1)}, ${c.widthSegments ?? 24}, ${c.heightSegments ?? 16})`;
+				} else if ('of' in c) {
+					const name = { join: 'joinSolids', cut: 'cutSolid', common: 'commonSolid' }[c.primitive];
+					from('solids', name);
+					make = `${name}(${c.of
+						.map((p) => {
+							if (typeof p === 'string') return `${vars.get(p)}.value`;
+							const { geometry, ...at } = p as { geometry: string };
+							placed = true;
+							return `placed(${vars.get(geometry)}, ${literal(at)})`;
+						})
+						.join(', ')})`;
+				} else if (c.primitive === 'lathe') {
+					from('shapes', 'createLatheGeometry');
+					make = `createLatheGeometry(${[c.points, c.segments, c.arc].map((x) => literal(x)).join(', ').replace(/(, undefined)+$/, '')})`;
+				} else if (c.primitive === 'tube') {
+					from('shapes', 'createTubeGeometry');
+					make = `createTubeGeometry(${[c.path, c.radius, c.radialSegments, c.closed].map((x) => literal(x)).join(', ').replace(/(, undefined)+$/, '')})`;
+				} else if (c.primitive === 'extrude') {
+					from('shapes', 'createExtrudeGeometry');
+					if (c.bevel) from('shapes', 'bevelEdges');
+					make = `createExtrudeGeometry(${literal(c.outline)}, { depth: ${fmt(c.depth ?? 1)}${c.holes ? `, holes: ${literal(c.holes)}` : ''}${c.bevel ? `, bevel: bevelEdges(${fmt(c.bevel)})` : ''} })`;
+				} else {
+					const name = `create${c.primitive[0]!.toUpperCase()}${c.primitive.slice(1)}Geometry`, own = c as unknown as Record<string, unknown>, args = Object.entries(SHAPES[c.primitive]);
+					from('shapes', name);
+					// Up to the last that is no default.
+					while (args.length && (own[args[args.length - 1]![0]] ?? args[args.length - 1]![1]) === args[args.length - 1]![1]) args.pop();
+					make = `${name}(${args.map(([k, d]) => literal(own[k] ?? d)).join(', ')})`;
+				}
+				lines.push(`const ${v} = uploadGeometry(scene, renderer, ${str(r.label)}, ${make});`);
 			}
 		} else {
 			imports.add('registerMaterial');
-			const m = r.creation.material;
+			const m = (r.creation as { material: MaterialT }).material;
 			lines.push(
-				`const ${v} = registerMaterial(scene, ${str(r.label)}, { baseColor: ${vec(m.baseColor)}, metallic: ${fmt(m.metallic)}, roughness: ${fmt(m.roughness)}, castsShadow: ${m.castsShadow} });`,
+				`const ${v} = registerMaterial(scene, ${str(r.label)}, { baseColor: ${vec(m.baseColor)}, metallic: ${fmt(m.metallic)}, roughness: ${fmt(m.roughness)}, castsShadow: ${m.castsShadow}${Object.entries(m)
+					.filter(([k]) => !['baseColor', 'metallic', 'roughness', 'castsShadow'].includes(k))
+					.map(([k, x]) => `, ${k}: ${literal(x)}`)
+					.join('')} });`,
 			);
+			if (m.shading && m.shading !== 'pbr') models.add(`${m.shading}Shading`);
 		}
 	}
 	if (lines.length) lines.push('');
@@ -168,12 +231,69 @@ export function generateSceneCode(resources: readonly CodegenResource[], nodes: 
 			props.push(`attachment: { kind: 'camera', fovRad: ${fmt(a.fovRad)}, near: ${fmt(a.near)}, far: ${fmt(a.far)}, reverseZ: ${a.reverseZ}${a.ortho ? `, ortho: { ${Object.entries(a.ortho).map(([k, v]) => `${k}: ${fmt(v as number)}`).join(', ')} }` : ''} }`);
 		}
 		lines.push(props.length ? `const ${v} = new SceneNode({\n${props.map((p) => `\t${p},`).join('\n')}\n});` : `const ${v} = new SceneNode();`);
+		if (n.extras) lines.push(`${v}.extras = ${literal(n.extras)};`);
 		lines.push(`${n.parent === null ? 'scene' : (vars.get(n.parent) ?? 'scene')}.add(${v});`);
 	}
 
+	for (const r of resources) if (r.changes?.['shading'] && r.changes['shading'] !== 'pbr') models.add(`${String(r.changes['shading'])}Shading`);
+	if (more?.bodies.length || more?.joints.length) {
+		lines.push('');
+		if (more.ownPhysics) {
+			from('physics', 'createPhysics');
+			lines.push('// Call physics.update(seconds) once a frame.', 'const physics = createPhysics();');
+		} else appProvided.push('physics (the app’s)');
+		const names = new Map<string, string>(), joined = new Set(more.joints.flatMap((j) => [j.a, j.b]));
+		for (const { node, spec, fit, geometry } of more.bodies) {
+			const { shape: _s, size: _z, ...rest } = spec, [x, y, z] = fit.size, wide = fmt(Math.max(x, z) / 2), scaled = fit.scale.some((v) => Math.abs(v - 1) > 1e-6), own = `${vars.get(geometry ?? '')}.value`;
+			let shape: string;
+			if (fit.shape === 'hull') shape = `hull(${own}.positions${scaled ? `.map((v, i) => v * ${vec(fit.scale)}[i % 3]!)` : ''})`;
+			else if (fit.shape === 'mesh') shape = scaled ? `mesh(${own}, new Float32Array([${[fit.scale[0], 0, 0, 0, 0, fit.scale[1], 0, 0, 0, 0, fit.scale[2], 0, 0, 0, 0, 1].map(fmt).join(', ')}]) as Mat4)` : `mesh(${own})`;
+			else shape = fit.shape === 'ball' ? `ball(${fmt(Math.max(x, y, z) / 2)})` : fit.shape === 'box' ? `box(${vec(fit.size)})` : `${fit.shape}(${wide}, ${fmt(y)})`;
+			if (fit.shape === 'mesh' && scaled) from('math', 'type Mat4');
+			from('physics', fit.shape);
+			if (!['hull', 'mesh'].includes(fit.shape) && fit.center.some((v) => Math.abs(v) > 1e-6)) {
+				from('physics', 'compound');
+				shape = `compound([[${shape}, ${vec(fit.center)}]])`;
+			}
+			const v = vars.get(node)!, add = `physics.add(${v}, { shape: ${shape}${Object.keys(rest).length ? `, ${literal(rest).slice(2, -2)}` : ''} });`;
+			if (joined.has(node)) {
+				const name = identifier(`${v} body`, 'body', used);
+				names.set(node, name);
+				lines.push(`const ${name} = ${add}`);
+			} else lines.push(add);
+		}
+		for (const { id: _id, a, b, ...rest } of more.joints) {
+			const body = (id: string): string => names.get(id) ?? `physics.bodies.find((b) => b.node === ${vars.get(id)})!`;
+			lines.push(`physics.join(${body(a)}, ${b ? body(b) : 'null'}${Object.keys(rest).length ? `, ${literal(rest)}` : ''});`);
+		}
+	}
+	if (more?.view.transparency === 'any-order') from('renderer', 'useOIT'), lines.push('', 'useOIT();');
+	if (more?.view.occlusion) from('renderer', 'useOcclusionCulling'), lines.push('', `useOcclusionCulling(${typeof more.view.occlusion === 'object' ? literal(more.view.occlusion) : ''});`);
+	if (more?.view.liveLight) {
+		from('bake', 'createLiveLight');
+		lines.push('', '// Call liveLight.update() once a frame, before rendering.', `const liveLight = createLiveLight(scene, renderer, ${literal(more.view.liveLight)});`);
+	}
+	if (more?.bake) {
+		const { probes, maxSeconds: _m, texels = 4, samples = 32, bounces = 2, size = 1024, ...rest } = more.bake;
+		from('bake', 'bakeLight');
+		lines.push('', `${probes ? 'const bake = ' : ''}await bakeLight(scene, renderer, ${literal({ texels, samples, bounces, size, ...rest })});`);
+		if (probes) lines.push(`bake.probes(${vec(probes.min)}, ${vec(probes.max)}, ${fmt(probes.spacing)});`);
+	}
+	if (models.size) {
+		from('shading', 'useShadingModel', ...models);
+		lines.unshift(...[...models].sort().map((m) => `useShadingModel(${m});`));
+	}
+	if (placed) {
+		from('core', 'type GeometryData', 'type ResourceHandle', 'type SceneNodeOptions');
+		imports.add('SceneNode');
+		lines.unshift('/** A solid, put in its place among others. */', "const placed = (geometry: ResourceHandle<GeometryData>, at: SceneNodeOptions) => Object.assign(new SceneNode(at), { attachment: { kind: 'mesh', geometry } }) as unknown as SceneNode;");
+	}
+
+	const list = (names: Iterable<string>): string => [...names].sort((x, y) => x.replace('type ', '').localeCompare(y.replace('type ', ''))).join(', ');
 	const header = [
 		'// Scene as code — generated by @ather3d/devtools-bridge (deterministic; safe to diff).',
-		`import { ${[...imports].sort((x, y) => x.replace('type ', '').localeCompare(y.replace('type ', ''))).join(', ')} } from 'ather3d';`,
+		`import { ${list(imports)} } from 'ather3d';`,
+		...[...others].sort(([x], [y]) => x.localeCompare(y)).map(([m, names]) => `import { ${list(names)} } from 'ather3d/${m}';`),
 	];
 	if (appProvided.length) header.push(`// App-provided resources (not re-created here): ${appProvided.join(', ')}`);
 	// Rect area lights draw once their code has loaded: await this to see them in the first frame.

@@ -11,6 +11,7 @@ import { buildSync } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -256,6 +257,48 @@ else ok.push('example bundle without bakeReflectionProbes(): reflection-probe ca
 		sizes.push(`${name} ${(text.length / 1024).toFixed(1)}`);
 	}
 	ok.push(`each post-processing pass alone, without the others' code, texture, vertex motion and environment code on demand (KiB minified, with the renderer: ${sizes.join(', ')})`);
+}
+// Physics (with rays, cars and cloth, and both ends of a worker's), the editor's server, crowds, solids, live light, the editor's tools, sound, inverse kinematics, navigation, baking, compute shaders, the editor, order-independent transparency and
+// occlusion culling: none of their code in an app that doesn't import it, nor in one another; and the ones that need no
+// renderer don't bring it along.
+{
+	const PARTS = {
+		physics: ["export { createPhysics, box } from './src/physics/index.ts';", ['moved by others'], true, ['servePhysics']],
+		audio: ["export { createListener } from './src/audio/index.ts';", ['createPanner', 'createBiquadFilter'], true],
+		ik: ["export { createIK } from './src/ik/index.ts';", ['nodes above it'], true],
+		nav: ["export { buildNavMesh } from './src/nav/index.ts';", ['navigation mesh is empty'], true],
+		castRay: ["export { castRay } from './src/physics/index.ts';", ['5e-5'], true, ['createCar', 'servePhysics']],
+		createRemotePhysics: ["export { createRemotePhysics } from './src/physics/index.ts';", ['do:"ray"'], true],
+		servePhysics: ["export { servePhysics } from './src/physics/index.ts';", ['==="ray"'], true],
+		createCar: ["export { createCar } from './src/physics/index.ts';", ['steers', 'drives'], true],
+		createCloth: ["export { createCloth } from './src/physics/index.ts';", ['"Cloth"']],
+		createCrowd: ["export { createCrowd } from './src/nav/index.ts';", ['movers'], true],
+		solids: ["export { cutSolid } from './src/solids/index.ts';", ['only meshes of triangles'], true],
+		liveLight: ["export { createLiveLight } from './src/bake/index.ts';", ['ather3d:liveLight']],
+		runScripts: ["export { runScripts } from './src/scripts/index.ts';", ['has a script'], true, ['playTool']],
+		playTool: ["export { playTool } from './src/editor/index.ts';", ['Run the scripts'], true],
+		keyTool: ["export { keyTool } from './src/editor/index.ts';", ['Play the timeline'], true],
+		textureTool: ["export { textureTool } from './src/editor/index.ts';", ['Pick a picture']],
+		shareTool: ["export { shareTool } from './src/editor/index.ts';", ['Nobody else is here']],
+		roomChannel: ["export { roomChannel } from './src/editor/index.ts';", ['than the server takes'], true],
+		publishTool: ["export { publishTool } from './src/editor/index.ts';", ['Put the scene online'], true],
+		serveRooms: ["export { serveRooms } from './src/host/index.ts';", ['Switching Protocols'], true],
+		bake: ["export { bakeLight } from './src/bake/index.ts';", ['ather3d:lightMapped']],
+		compute: ["export { createCompute, storage } from './src/compute/index.ts';", ['compute shaders need WebGPU']],
+		editor: ["export { createEditor } from './src/editor/index.ts';", ['attachShadow']],
+		useOIT: ["export { useOIT } from './src/renderer/index.ts';", ['ather3d:oit', 'oitTex']],
+		useOcclusionCulling: ["export { useOcclusionCulling } from './src/renderer/index.ts';", ['beginOcclusionQuery', 'ANY_SAMPLES_PASSED_CONSERVATIVE']],
+	};
+	const sizes = [], built = Object.fromEntries(Object.entries(PARTS).map(([k, [contents]]) => [k, splitBuild({ contents }, `${k}-app.ts`)]));
+	for (const [name, [, marks, alone]] of Object.entries(PARTS)) {
+		const own = marks.filter((m) => built[name].upFront.includes(m));
+		if (!own.length) errors.push(`control failed: an app with ${name} should carry its code`);
+		const strays = [['the minimal cube', cubeBuild], ...Object.entries(built).filter(([k]) => k !== name && !PARTS[name][3]?.includes(k))].filter(([, b]) => own.some((m) => (b.upFront + b.lazy).includes(m))).map(([k]) => k);
+		if (strays.length) errors.push(`${name}: its code (${own.join(', ')}) is also in ${strays.join(', ')}`);
+		if (alone && built[name].upFront.includes('MainPBRPass')) errors.push(`${name}: brings the renderer along`);
+		sizes.push(`${name} ${(gzipSync(built[name].upFront).length / 1024).toFixed(1)}`);
+	}
+	ok.push(`physics (rays, cars, cloth and a worker's two ends apart), the editor's server, crowds, solids, live light, scripts, the editor and each of its tools, sound, IK, navigation, baking, compute, OIT and occlusion culling each only in apps that use them (KiB gzipped with all they need: ${sizes.join(', ')})`);
 }
 // Rect area lights and their shadows: two modules that load on demand, each only in an app that calls it. The light
 // cutoff and shadow culling: only in an app that calls them. None is in one with clustered lighting alone.

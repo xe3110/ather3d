@@ -221,7 +221,7 @@ export async function exportGLB(root: SceneNode, options: ExportGLBOptions = {})
 		const index = push('nodes', {}), a = node.attachment;
 		nodes.set(node, index);
 		const out = (doc['nodes'] as Json[])[index]!;
-		Object.assign(out, { name: node.name, translation: [...node.position], rotation: [...node.quaternion], scale: [...node.scale] });
+		Object.assign(out, { name: node.name, translation: [...node.position], rotation: [...node.quaternion], scale: [...node.scale], ...(node.extras ? { extras: node.extras } : {}) });
 		if (a?.kind === 'mesh') {
 			if (a.geometry.value.topology === 'sprite') warn('glTF has no sprites');
 			else {

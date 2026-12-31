@@ -280,14 +280,20 @@ export class BridgeHub implements SceneEndpoint {
 		return this._active!;
 	}
 
+	async abilities(): Promise<readonly string[]> {
+		return (await this._waitForBridge()).hello.abilities ?? [];
+	}
+
 	async call<M extends BridgeMethod>(method: M, params: BridgeParams<M>): Promise<BridgeResult<M>> {
 		const { conn } = await this._waitForBridge();
 		const id = this._seq++;
+		// Baking says itself how long it may take; a look at physics or a big scene's ground can take a while.
+		const ms = this._opts.requestTimeoutMs ?? (method === 'scene.bake' ? ((params as { maxSeconds?: number }).maxSeconds ?? 60) * 1000 + 60_000 : method === 'scene.query' ? 60_000 : 15_000);
 		return new Promise<BridgeResult<M>>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this._pending.delete(id);
-				reject(new BridgeRequestError('internal', `bridge did not answer ${method} within ${this._opts.requestTimeoutMs ?? 15000} ms`));
-			}, this._opts.requestTimeoutMs ?? 15000);
+				reject(new BridgeRequestError('internal', `bridge did not answer ${method} within ${ms} ms`));
+			}, ms);
 			this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
 			conn.send(JSON.stringify({ type: 'request', id, method, params } as ServerToBridge));
 		});

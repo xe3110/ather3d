@@ -6,6 +6,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 - [Highlights](#highlights)
 - [Rendering in a browser](#rendering-in-a-browser) · [Cameras](#cameras)
 - [Loading glTF](#loading-gltf) · [Saving as GLB](#saving-as-glb) · [Loading OBJ and STL](#loading-obj-and-stl) · [Other formats](#loading-other-formats) · [Gaussian splats](#gaussian-splats) · [Instancing](#instancing) · [Large scenes](#large-scenes) · [Materials](#materials) · [Lights and shadows](#lights-and-shadows) · [Animation](#animation) · [Basic shapes](#basic-shapes) · [Controls](#controls) · [Lines, points and sprites](#lines-points-and-sprites) · [Particles](#particles) · [Text and labels](#text-and-labels) · [Raycasting](#raycasting) · [Shader graphs](#shader-graphs)
+- [Physics](#physics) · [Positional audio](#positional-audio) · [Inverse kinematics](#inverse-kinematics) · [Navigation meshes](#navigation-meshes) · [Baked light](#baked-light) · [Live light](#live-light) · [Joining and cutting solids](#joining-and-cutting-solids) · [Compute shaders](#compute-shaders) · [Visual editor](#visual-editor)
 - [Fog, clipping planes, tone mapping, render targets, post-processing and WebXR](#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr)
 - [Importing a Three.js scene](#importing-a-threejs-scene)
 - [Tree-shaking](#tree-shaking) · [Modules](#modules) · [Performance](#performance) · [Not supported yet](#not-supported-yet)
@@ -13,7 +14,7 @@ Everything ather3d does, in detail. The [README](README.md) has the short versio
 
 ## Demos
 
-The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, as do [file formats](https://xe3110.github.io/ather3d/file-formats/) (STEP, IGES, IFC, SVG, LightWave and PDB samples, or your own files in any format, saved again as GLB, USDZ, OBJ, STL or PLY), [particles](https://xe3110.github.io/ather3d/particles/) (fire and smoke, 100,000 snowflakes, balls that pile up, bouncing sparks), [solid letters and extrusions](https://xe3110.github.io/ather3d/letters/), [Gaussian splats](https://xe3110.github.io/ather3d/splats/) (two made by code, or your own captures), [basic shapes and controls](https://xe3110.github.io/ather3d/shapes/) (shapes to drag about or edit with handles, your own OBJ and STL files, and an orbiting, map or walking camera), [large scenes](https://xe3110.github.io/ather3d/large-scenes/) (a town of 10,000 objects, batched or one by one, with levels of detail), [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
+The [live demo](https://xe3110.github.io/ather3d/) runs WebGPU in your browser, with a one-click switch to WebGL 2. [Nature](https://xe3110.github.io/ather3d/nature/) is a photographed meadow with thousands of plants moving in the wind, animals and a person. [Lines, points and sprites](https://xe3110.github.io/ather3d/primitives/) (wide, dashed and world-unit lines, instanced point clouds, sprites, their shadows, a morphing line, and click to pick) has a page, as do [file formats](https://xe3110.github.io/ather3d/file-formats/) (STEP, IGES, IFC, SVG, LightWave and PDB samples, or your own files in any format, saved again as GLB, USDZ, OBJ, STL or PLY), [particles](https://xe3110.github.io/ather3d/particles/) (fire and smoke, 100,000 snowflakes, balls that pile up, bouncing sparks), [solid letters and extrusions](https://xe3110.github.io/ather3d/letters/), [Gaussian splats](https://xe3110.github.io/ather3d/splats/) (two made by code, or your own captures), [physics, paths, light and more](https://xe3110.github.io/ather3d/world/) (a wall to knock down, walkers, an arm that reaches, baked light, crossing glass, a compute shader), the [visual editor](https://xe3110.github.io/ather3d/editor/), [basic shapes and controls](https://xe3110.github.io/ather3d/shapes/) (shapes to drag about or edit with handles, your own OBJ and STL files, and an orbiting, map or walking camera), [large scenes](https://xe3110.github.io/ather3d/large-scenes/) (a town of 10,000 objects, batched or one by one, with levels of detail), [fog, clipping, tone mapping & more](https://xe3110.github.io/ather3d/rendering/) (linear and exp² fog, global and local clipping planes, all eight tone-mapping curves and exposure, a render target on a screen, bloom, FXAA and vignette, and Enter VR where WebXR is available) has one, and so does each animation feature, with buttons to try it:
 [Three.js import](https://xe3110.github.io/ather3d/animation/three-import/) (skins, morph targets, clips, textures, perspective and orthographic cameras, Euler rotations, true/false and text tracks, Bezier and custom interpolants) ·
 [object group](https://xe3110.github.io/ather3d/animation/object-group/) ·
 [subclip](https://xe3110.github.io/ather3d/animation/subclip/) ·
@@ -303,6 +304,10 @@ renderer.render(scene, camera, aspect);
 - **`simplifyGeometry(geometry, ratio, maxError)`** is what makes them, for your own use. It returns the simpler geometry and how far it strays, and keeps outlines, texture seams, vertex colors, skins and morph targets. A texture that slides counts as straying too. 200,000 triangles take a bit under a second, so do that while loading, or in a worker.
 
 
+### Occlusion culling
+
+`useOcclusionCulling()` from `ather3d/renderer`, called once, leaves out meshes that others hide: rooms behind walls, streets behind houses. The GPU tests each mesh's box against the last picture (occlusion queries, on WebGPU and WebGL 2), and the answer comes a frame or more later. Boxes grow with how fast the camera and the mesh move, and a jump of the camera draws everything, so that things rarely appear late. Meshes of under 300 triangles are always drawn (`triangles` changes that). It pays off with detailed meshes behind big ones, and not in an open field. Shadows are drawn in full.
+
 ## Materials
 
 Each factory returns material data for `registerMaterial`. Only the shading models you call are bundled.
@@ -420,6 +425,10 @@ registerMaterial(scene, 'Glow', unlitMaterial({ baseColor: [1, 0.5, 0.1, 0.8], b
 ```
 
 `blend` says how a material combines with what is behind it: `additiveBlend` (fire, glows), `multiplyBlend` (stains, shadows), `screenBlend`, `subtractiveBlend`, `premultipliedBlend` (textures whose colors are already multiplied by their alpha) and `maxBlend`, or factors of your own, as in WebGPU's `GPUBlendState`. Each mode is a constant of its own, under 0.1 KB. `multiplyBlend`, `screenBlend` and `maxBlend` go by color alone and ignore alpha. See-through surfaces drawn into a render target leave it as solid as it was, on both backends. Fog tints blended surfaces too, so glows in fog usually want `fog: false`.
+
+### Order-independent transparency
+
+See-through meshes are drawn from back to front by their centers, which goes wrong where they cross, and for the back and front of one mesh. `useOIT()` from `ather3d/renderer`, called once, blends them in any order, on WebGPU and WebGL 2, with antialiasing. How much of the background shows is exact; where several overlap, their colors mix by how near each is, which is close, but not exact. While something see-through is in view the scene is drawn twice. It needs float render targets, and leaves materials with a `blend` of their own and refracting glass as they are.
 
 ### Refraction
 
@@ -925,6 +934,205 @@ labels.update(camera); // after each render
   - For `createText()`, give the lines last first with `align: 'left'` and turn the node a quarter clockwise: `node.setQuaternion(0, 0, -Math.SQRT1_2, Math.SQRT1_2)`.
 - **`createLabels()`** keeps HTML elements over their nodes: sharp at any distance, selectable, styled with CSS. They hide behind the camera and with their node; pass a function to hide ones that something covers.
 
+## Physics
+
+```ts
+import { around, ball, box, createPhysics } from 'ather3d/physics';
+
+const world = createPhysics();
+world.add(floor, { shape: around(floor), kind: 'fixed' });
+const body = world.add(crate, { shape: box([1, 1, 1]), density: 600 });
+world.join(body, null, { kind: 'rope', at: [0, 1, 0], to: [0, 5, 0], max: 4 });
+world.onTouch = (a, b, hit) => console.log(hit.speed);
+
+// Each frame, before rendering:
+world.update(dt);
+```
+
+- **Shapes:** `ball()`, `box()`, `capsule()`, `cylinder()`, `hull()` (the tightest convex solid around points), `compound()` of several, and `mesh()` for what others don't move: floors, terrain, buildings. They are in the world's units: a node's `scale` doesn't change them. `around(node)` measures a mesh with its scale.
+- **Bodies** are `'moving'`, `'fixed'`, or `'driven'` (they go where their node is put, and push what is in the way: lifts, doors). They have mass, friction, bounce and drag, take knocks with `push()` and `turn()`, fall asleep when still, and can be sensors that only notice.
+- **Joints:** ball, hinge, slide, fixed, rope and spring, with limits, and motors on hinges and slides.
+- **Walking:** `createWalker()` moves an upright capsule over steps and slopes, rides on what moves, and jumps.
+- **Rays:** `castRay(world, from, direction, far)` finds the nearest body, for shots and for whether one sees another.
+- **Cars:** `createCar(world, body, { wheels })` holds a body up on springs: `drive({ throttle, steer, brake }, dt)`. Tires grip up to a limit and then slide, and what the car stands on is pushed back.
+- **Cloth:** `createCloth(scene, renderer, { shape, world, wind })` hangs from what `pin()` holds, blows in the wind, and lies on bodies, terrain and other `mesh()` shapes, moving ones too, and weighs on them. It keeps out of its own folds; `self: false` turns that off for flags and curtains, and saves half the time. A sheet of 1,600 points takes about 1.7 ms a step over simple shapes, and 5 ms over a mesh of 1,600 triangles.
+- It is written in TypeScript, with no WebAssembly to load. On a Mac, a step takes about 1.8 ms for a heap of 300 bodies, 5 ms for 1,000 and 19 ms for 3,000, all of them moving. Havok takes 0.4, 1.4 and 4.7 ms for the same heap, and is a download of 2 MB. For thousands, run it in a worker, as below. Fast things don't pass through thin ones. There are no soft bodies but cloth.
+
+### In a worker
+
+With thousands of bodies, a step can take longer than a frame. In a worker, the page doesn't wait for it: in the demo's heap of 2,000, physics takes the page 0.3 ms a frame.
+
+```ts
+// physics-worker.ts
+import { servePhysics } from 'ather3d/physics';
+servePhysics();
+
+// The page
+import { around, createRemotePhysics } from 'ather3d/physics';
+const world = createRemotePhysics(new Worker(new URL('./physics-worker.ts', import.meta.url), { type: 'module' }));
+const body = world.add(crate, { shape: around(crate) });
+// Each frame, before rendering:
+world.update(dt);
+```
+
+- Bodies, joints, `onTouch` and `onPart` work as in `createPhysics()`, a frame later; `castRay()` answers with a promise. The page carries 1.5 KB, and the worker the rest.
+- If the worker can't keep up, things move more slowly, but the page stays smooth.
+- Cars, walkers and anything that steers bodies at every step run in the worker: `servePhysics(({ world, bodies }, dt, input) => output)` gets what the page puts in `world.input`, and what it returns is the page's `world.output`. Cloth needs a world on its own side.
+
+## Positional audio
+
+`createListener(camera)` from `ather3d/audio` makes the camera the ear. `sound(node, source, options)` ties an `AudioBuffer`, an `<audio>` element or a microphone to a node; `update()` once a frame follows both.
+
+```ts
+import { createListener } from 'ather3d/audio';
+
+const ears = createListener(camera, { doppler: 1 });
+const engine = ears.sound(car, await ears.load('engine.mp3'), { loop: true, near: 3 });
+engine.play();
+```
+
+Sounds fade with distance (three curves), can be louder ahead (`cone`), and shift in pitch as things pass (`doppler`). `blocked(ear, sound)`, a raycast say, muffles what is behind walls, which Three.js's doesn't do. Browsers start sound only after a click or key: what is played before that begins then.
+
+## Inverse kinematics
+
+`createIK(hand, { bones: 2, pole })` from `ather3d/ik` bends the nodes above `hand` so that it reaches `solve(target)`: call it after the mixer's update, and a clip's feet stand on the ground or its hand takes the door. Two bones are solved exactly, longer chains in rounds. `limits` keeps joints to a hinge or a cone, `weight` blends it in. `aimAt(head, target, { max })` turns one node to look at something.
+
+## Navigation meshes
+
+```ts
+import { buildNavMesh } from 'ather3d/nav';
+
+const nav = buildNavMesh(level, { radius: 0.4, height: 1.8, step: 0.4 });
+const corners = nav.path(from, to); // null where there is no way
+const open = nav.block(door.min, door.max); // close a door; open() opens it
+```
+
+It finds where someone of that size can stand and climb, on several floors, from the scene's meshes. `nearest()`, `walk()` (how far straight ahead) and `random(from)` (some place that can be reached) answer the rest, and `mesh()` gives triangles to draw it with.
+
+Many walkers who keep out of each other's way: `createCrowd(nav, { radius, speed })`. `add(place)` gives a walker with `go(target)`, `stop()` and its `position`, and `update(dt)` moves them all. 300 take about 5 ms a frame.
+
+## Baked light
+
+Light that bounces between surfaces, worked out once and kept in a light map, and in probes for what moves:
+
+```ts
+import { bakeLight } from 'ather3d/bake';
+
+const bake = await bakeLight(scene, renderer, { texels: 8, bounces: 3, sky: [0.3, 0.4, 0.6], onProgress });
+bake.probes([-5, 0, -5], [5, 3, 5], 1.5); // light for things that move through this box
+```
+
+- It unwraps the meshes by itself (a second UV set in which nothing overlaps), so models need no preparation. Lights of all kinds, emissive materials and the sky light the scene; colors of base color textures bleed.
+- By default only the *bounced* light is baked, and lights go on lighting and casting shadows live. `direct: true` bakes that, too; hide those lights then.
+- It runs in the page, on the CPU, while the page stays usable: a room takes seconds, a building minutes. `bake.texture` holds the result; bake again when things that are baked move, or use [live light](#live-light).
+- Reflections aren't baked (see reflection probes), glass casts no colored light, and instanced meshes get no light map, but block and bounce light.
+
+## Live light
+
+Light that bounces and follows the lamps as they move, change color, or go on and off, on WebGPU and WebGL 2:
+
+```ts
+import { createLiveLight } from 'ather3d/bake';
+
+const light = createLiveLight(scene, renderer, { min: [-5, 0, -5], max: [5, 3, 5], spacing: 1 });
+// Each frame, before rendering:
+light.update();
+```
+
+- A grid of probes looks around once and remembers what it saw; after that, only light and shadow are worked out again, a few probes each frame, for as many milliseconds as `budget` allows (2 by default). More, and it keeps up sooner.
+- `moves: (node) => node === door` names what moves: light bounces off it, and it throws soft shadows, where it is at each update. The other meshes stay where they are until `refresh()`. Skinned meshes count in the pose they were made in.
+- Thin walls hold it back: a surface takes light only from probes that see it, and none from those behind it. Each room needs a few probes of its own.
+- The first rounds find out what each probe sees. `light.update(Infinity)` a few times, behind a loading screen, has the light there from the start.
+- It is soft light: no small shadows and no reflections. Each scene and renderer has one grid.
+- Turn the renderer's `ambientIntensity` down to 0: this takes its place.
+
+## Joining and cutting solids
+
+```ts
+import { cutSolid, joinSolids, commonSolid, halves } from 'ather3d/solids';
+
+const drilled = cutSolid(block, rod, otherRod); // nodes with meshes, where they stand
+const part = uploadGeometry(scene, renderer, 'Part', drilled);
+```
+
+`joinSolids()`, `cutSolid()` and `commonSolid()` take closed meshes and give one closed mesh, without gaps, in the first one's space, with normals and UVs. Faces that lie in one plane are handled. `halves()` splits the result into the first one's faces and the others', for a material each, and `volumeOf()` measures it. Small parts take milliseconds; two balls of 65,000 triangles, about 1.3 s.
+
+## Compute shaders
+
+WGSL of your own, on WebGPU. Buffers, textures and uniforms are declared for you by the names you give them:
+
+```ts
+import { canCompute, createCompute, verticesOf } from 'ather3d/compute';
+
+if (canCompute(renderer)) {
+	const wave = await createCompute(renderer, {
+		code: `@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+			if (id.x < arrayLength(&water)) { water[id.x].y = sin(water[id.x].x + u.time); }
+		}`,
+		buffers: { water: verticesOf(renderer, geometry) },
+		uniforms: { time: 0 },
+	});
+	wave.run(Math.ceil(vertexCount / 64), 1, 1, { time });
+}
+```
+
+`verticesOf()` and `instancesOf()` are a mesh's own buffers, so what the shader writes is drawn without a copy. `storage()` makes buffers of numbers, vectors or atomics, `read()` brings them back, and `copyTo()` paints a texture with one. Errors in the code name its line. WebGL 2 has no compute shaders: `createCompute()` says so.
+
+## Visual editor
+
+`createEditor(scene, renderer, camera, canvas)` from `ather3d/editor` puts an editor over a scene that goes on running: its tree, handles to move, turn and scale with, the values of nodes, materials, lights and cameras, shapes and lights to add, undo and redo, and `.glb` files to drop in and save. Call `editor.update()` before each render. [Try it](https://xe3110.github.io/ather3d/editor/).
+
+Keys: W, E and R for the handles, F to look at the selected thing, Ctrl+D to copy it, Del, Ctrl+Z. `open` lets it open other formats, with `loadModel()` say, and `onChange` tells of each change.
+
+Shift-click selects several things, to move, copy, delete or group at once. More comes as tools, each in the bundle only if you pass it:
+
+```ts
+import { createEditor, keyTool, playTool, solidTool, textureTool } from 'ather3d/editor';
+import type { Scripts } from 'ather3d/scripts';
+
+const scripts: Scripts = {
+	Spin: { values: { speed: 1 }, start: (node, values) => (dt, seconds) => node.setQuaternion(0, Math.sin((seconds * values.speed) / 2), 0, Math.cos((seconds * values.speed) / 2)) },
+};
+createEditor(scene, renderer, camera, canvas, { tools: [playTool(scripts), keyTool(), solidTool(), textureTool()] });
+```
+
+- **`playTool(scripts)`** gives nodes your scripts, with values to set, and plays them; "Stop" puts everything back. The choice is saved in the `.glb` (as a node's `extras`), and `runScripts(scene, scripts)` from `ather3d/scripts` runs it in the finished app without the editor.
+- **`keyTool()`** is a timeline: "Key" (K) keeps where things are at that second. It is saved as an animation, and the keys in the nodes' `extras`.
+- **`solidTool()`** joins and cuts the selected meshes, and **`textureTool()`** puts pictures on materials.
+- A tool of your own is a function that gets the scene, the undo history and what is selected, and returns buttons, rows of values, or a strip along the bottom (`EditorTool`).
+
+It has no material graphs.
+
+### Together, and online
+
+`shareTool()` lets several people work on one scene. Everyone sees the others' changes within about a tenth of a second, and who has what selected. Each value goes by who changed it last, so all end up with the same scene, whatever order changes arrive in. Undo takes back your own.
+
+```ts
+import { createEditor, publishTool, roomChannel, shareTool, tabChannel } from 'ather3d/editor';
+
+createEditor(scene, renderer, camera, canvas, {
+	tools: [
+		shareTool(roomChannel('wss://example.com/rooms/garden', key), { name: 'Ann' }), // or tabChannel('garden'): between tabs
+		publishTool('https://example.com', { key }),
+	],
+});
+```
+
+The server is a module too, for Node 22 or later, and needs no other package:
+
+```js
+// server.mjs
+import { serveRooms } from 'ather3d/host';
+await serveRooms({ folder: './data', site: './dist', port: 8787, key: process.env.KEY });
+```
+
+- It keeps each room on disk, brings people back by themselves after a break, and merges what they did meanwhile. Whoever comes in later gets the room's scene in place of their own.
+- `publishTool()` puts the scene online as `/scenes/<name>.glb`, next to your built page (`site`). Anyone can see published scenes; only those with the key can change anything.
+- You run it yourself: ather3d has no hosting service. By default it answers only this computer. `host: '0.0.0.0'` opens it to others and needs a `key`; put it behind HTTPS, as the key would otherwise be readable on the way. Have people type the key in; one built into a public page is no secret. Everyone with it has the same rights: there are no accounts and no history of versions.
+- No code is ever taken from others: scripts are shared by name, and each page runs its own.
+- The camera, the order of nodes in the tree and changes made to vertices in place are not shared.
+- `Channel` is a small interface, for a service of your own in between.
+
 ## Raycasting
 
 ```ts
@@ -1108,6 +1316,23 @@ A page with a lit, shadowed PBR scene and orbit controls downloads 35 KB gzipped
 | OpenEXR's HTJ2K compressions (HTJ2K256, HTJ2K32, LJ2K) | `useEXRHTJ2K()` | 9.0 KB |
 | Light probes from an environment image | `lightProbeFromEnvironment()` | 1.4 KB, or 0.1 KB with `prefilterEnvironment()` |
 | Reflection probes (capture, prefilter, updates, live and added probes) | `bakeReflectionProbes()` | 3.8 KB, or 2.2 KB with `prefilterEnvironment()`; the blending loads with the map code |
+| Physics | `createPhysics()` | 12.6 KB with balls and boxes, 15.3 KB with every shape, joints and the walker |
+| Physics in a worker | `createRemotePhysics()`; `servePhysics()` | 1.5 KB on the page; 14.3 KB in the worker |
+| Rays, cars and cloth in physics | `castRay()`; `createCar()`; `createCloth()` | 0.4 KB; 1.3 KB; 3.6 KB, next to physics |
+| Positional audio | `createListener()` | 1.5 KB |
+| Inverse kinematics | `createIK()`; `aimAt()` | 1.7 KB; 0.6 KB |
+| Navigation meshes | `buildNavMesh()` | 4.1 KB |
+| Walkers who avoid one another | `createCrowd()` | 1.5 KB, next to navigation meshes |
+| Live light | `createLiveLight()` | 8.7 KB, or 6.0 KB next to raycasting |
+| Joining and cutting solids | `joinSolids()`, `cutSolid()`, `commonSolid()` | 3.7 KB |
+| Baked light | `bakeLight()` | 8.9 KB, or 6.1 KB next to raycasting |
+| Compute shaders | `createCompute()` | 1.7 KB |
+| Order-independent transparency | `useOIT()` | 1.6 KB |
+| Occlusion culling | `useOcclusionCulling()` | 1.9 KB |
+| Visual editor | `createEditor()` | 24.1 KB with handles, raycasting and shapes; opening and saving load on demand |
+| Its tools | `playTool()`; `keyTool()`; `textureTool()`; `solidTool()` | 1.1 KB; 1.2 KB; 0.7 KB; 3.7 KB with the solids |
+| Working together, publishing | `shareTool()`; `publishTool()` | 3.7 KB; 0.3 KB, next to the editor. The server, `serveRooms()`: 3.6 KB |
+| Running scripts | `runScripts()` | 0.2 KB |
 | Raycasting (triangles, lines, points and sprites) | `MeshBVH`, `Raycaster` | 4.5 KB |
 | Basic shapes | `createPlaneGeometry()`, `createCylinderGeometry()` and the others in `ather3d/shapes` | 0.2 KB (plane) to 0.8 KB (turned profiles), 1.4 KB for all |
 | Panning, pinching and zooming to the pointer | `panZoom()` | 0.9 KB |
@@ -1191,6 +1416,16 @@ Import from a subpath to pull in only that subsystem, or from the root `ather3d`
 | `ather3d/text` | `createText`, `createLabels`, `traceTextGeometry`, `createTextGeometry`, `createColumnGeometry`, `upright`, `parseFont`, `readCFF`, `unpackFont`, `kerningOf`, `visualOrder`, `atStyle`, `shaperOf`, `arabic`, `indic`, `khmer`, `myanmar`, `sinhala`, `tibetan`, `otherScripts`, `joinedScripts`, `syriac`, `thai`, `hangul`, `placeMarks`, `appleRules` |
 | `ather3d/renderer` | `Renderer` (shadow-atlas passes + main pass, any number of lights and shadows (optional `maxLights` and `maxShadowTiles` budgets), `shadowType`, `meshDeformation`; `toneMapping`, `toneMappingExposure` and `clippingPlanes` properties), `createRenderTarget`, `renderToTarget`, `useVSMShadows`, `useShadowMapSizes` (per-light `shadow.mapSize`, with `packShadowTiles`), `useCascadedShadows` (`shadow.cascades`), `useDeferredLighting`, `useBackgroundTextures`, `useRefraction`, `createLiveTexture`, `createAnimatedAVIF`, box/sphere geometry, `uploadGeometry`, `uploadTexture`, `registerMaterial`, `prefilterEnvironment` (PMREM-style cube environments), `lightProbeFromEnvironment` (light-probe coefficients), `bakeReflectionProbes` and `updateReflectionProbes` (reflection-probe captures), `decodeRGBE` (`.hdr` images), `decodeEXR` (OpenEXR images), `useEXRZstd`, `useEXRHTJ2K` |
 | `ather3d/postprocessing` | `PostProcessor` (HDR/LDR ping-pong pipeline) and tree-shakeable passes: `ssaoPass`, `ssrPass`, `depthOfFieldPass`, `motionBlurPass`, `taaPass`, `outlinePass`, `bloomPass`, `toneMapPass`, `smaaPass`, `fxaaPass`, `vignettePass`, `colorGradePass`, `shaderPass`; `drawDepthQuad` for your own |
+| `ather3d/physics` | `createPhysics`, `createWalker`, `createCar`, `createCloth`, `castRay`, `createRemotePhysics`, `servePhysics`, the shapes `around`, `ball`, `box`, `capsule`, `cylinder`, `hull`, `compound`, `mesh` |
+| `ather3d/audio` | `createListener` |
+| `ather3d/ik` | `createIK`, `aimAt` |
+| `ather3d/nav` | `buildNavMesh`, `createCrowd` |
+| `ather3d/bake` | `bakeLight`, `createLiveLight` |
+| `ather3d/solids` | `joinSolids`, `cutSolid`, `commonSolid`, `halves`, `volumeOf` |
+| `ather3d/scripts` | `runScripts` |
+| `ather3d/compute` | `canCompute`, `createCompute`, `storage`, `verticesOf`, `instancesOf` |
+| `ather3d/editor` | `createEditor`, `playTool`, `keyTool`, `textureTool`, `solidTool`, `shareTool`, `tabChannel`, `roomChannel`, `publishTool` |
+| `ather3d/host` | `serveRooms`: the editor's server, for Node |
 | `ather3d/xr` | `WebXRManager` (stereo multi-view `renderXR`, session & input events, controller `SceneNode` pose sync), `xrProjectionToClipSpace` |
 | `ather3d/controls` | `OrbitController` (damping, `prefers-reduced-motion`), `panZoom`, `FlyController`, `dragNodes`, `TransformGizmo`, `pointerRay` |
 | `ather3d/optimize` | `batchMeshes`, `LODs`, `addAutoLOD`, `simplifyGeometry` |
@@ -1211,6 +1446,7 @@ The package ships ES2024 JavaScript and `.d.ts` typings with source maps, and wo
 | Page with a shadowed PBR cube, WebGL 2 | 107 KB minified, 35 KB gzipped |
 | The same with WebGPU | 110 KB minified, 36 KB gzipped |
 | Draw 5,000 separate moving meshes with 50 materials, main-thread time per frame | ~2.1 ms (WebGL 2), ~2.3 ms (WebGPU) |
+| The same with 5,000 materials (from the [comparison](PEER_COMPARISON.md#drawing), whose page takes about 4.0 and 3.2 ms with 50) | ~4.9 ms (WebGL 2), ~5.1 ms (WebGPU) |
 | The same with `batchMeshes()`, each mesh its own color | ~0.8 ms |
 | Raycast on a 100k-triangle mesh (SAH BVH), per ray | ~0.9 µs |
 | BVH build for a 100k-triangle mesh | ~43 ms |
@@ -1223,11 +1459,12 @@ Timings are medians and vary by roughly ±20% between runs. For how these compar
 - Clouds and fog drawn straight from a volume (NRRD volumes become surfaces or slices), and exporters but for GLB, USDZ, OBJ, STL and PLY
 - Splats in glTF files, and shadows or light on splats
 - Trackball and arcball cameras
-- Positional audio, 3D textures, and compute shaders of your own
-- Global illumination, god rays, lens flares and film grain as ready-made effects
-- Polyhedra as ready-made shapes, and cutting or joining solids
-- Stencil, polygon offset and order-independent transparency
-- Inverse kinematics, physics, and occlusion culling
+- 3D textures
+- God rays, lens flares and film grain as ready-made effects
+- Polyhedra as ready-made shapes
+- Stencil and polygon offset
+- Soft bodies in physics, but for cloth
+- Accounts, permissions and versions of a scene in the shared editor
 - Outside the browser, AVIF images with an ICC profile made of lookup tables, or for gray only, are read as sRGB (profiles of curves and a matrix, the usual kind, are converted)
 
 ## Agent devtools (MCP + CodeMode)
@@ -1236,6 +1473,8 @@ This repository also contains companion packages that let AI agents inspect, pro
 - **`@ather3d/mcp`**: an MCP server (stdio and HTTP).
 - **`@ather3d/codemode`**: sandboxed script execution.
 - **`@ather3d/devtools-bridge`**: a dev-only scene bridge.
+
+Assistants can use the engine's newer features through them: shapes and solids, physics bodies and joints, walking paths, inverse kinematics, baked and live bounced light, any-order transparency, occlusion culling and node scripts. For features that live in your app's code, such as sound, compute, crowds, cars, cloth and the editor, `search_api` hands them exact typings and type-checked examples.
 
 They are separate packages on npm, so they never add bytes or dependencies to `ather3d` itself. Install them as dev dependencies:
 

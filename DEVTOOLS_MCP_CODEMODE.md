@@ -8,7 +8,7 @@ Three companion packages let AI agents and scripts inspect, profile and change a
 | `@ather3d/mcp` | Node ≥ 22.13 | MCP server with stdio and Streamable HTTP transports. Exposes resources and tools and hosts the WebSocket hub the bridge dials into. |
 | `@ather3d/codemode` | Node ≥ 22.13 | `execute_codemode`: runs one TypeScript/JavaScript script in a sandboxed, permission-restricted process against a typed scene API. Returns `{ ok, result, logs, diff, metrics, errors }`. |
 
-> **Naming:** the core engine is published from the repo root as **`ather3d`**. The spec calls it `@ather3d/core`; it keeps its existing name so the published subpaths (`ather3d/core`, `ather3d/math`, …) and the audit documents stay valid. Companion packages declare `"ather3d": "^0.6.0"` as a **peerDependency**: on `0.x` a caret pins the minor version, so raise the range with each engine minor release. `npm run check:packages` fails when a range doesn't accept the version being published.
+> **Naming:** the core engine is published from the repo root as **`ather3d`**. The spec calls it `@ather3d/core`; it keeps its existing name so the published subpaths (`ather3d/core`, `ather3d/math`, …) and the audit documents stay valid. Companion packages declare the engine as a **peerDependency** with a caret range: on `0.x` a caret pins the minor version, so raise the range with each engine minor release. `npm run check:packages` fails when a range doesn't accept the version being published.
 
 ---
 
@@ -24,17 +24,19 @@ ather3d/                          ← core engine ("@ather3d/core"), zero runtim
 │   ├── devtools-bridge/          @ather3d/devtools-bridge   peer: ather3d
 │   │   ├── package.json          exports: "." · "./protocol" → dist/src/*.js (+ .d.ts)
 │   │   └── src/ protocol.ts · session.ts · codegen.ts · index.ts
+│   │       └── loaded on demand: shapes.ts · solids.ts · models.ts · physics.ts · nav.ts · ik.ts · view.ts · light.ts
 │   ├── codemode/                 @ather3d/codemode          peer: @ather3d/devtools-bridge (types), typescript (optional)
 │   │   ├── package.json          exports: "." → dist/src/index.js · "./sdk.d.ts" ./generated/sdk.d.ts
-│   │   ├── src/ sdk-types.ts · prelude.ts · child.ts · runner.ts · index.ts
+│   │   ├── src/ sdk-types.ts · prelude.ts · child.ts · runner.ts · typecheck.ts · index.ts
 │   │   └── generated/ sdk.d.ts · sdk.ts          (from sdk-types.ts by scripts/generate.mjs)
 │   └── mcp/                      @ather3d/mcp               peer: ather3d, @ather3d/devtools-bridge, @ather3d/codemode (optional)
 │       ├── package.json          bin: ather3d-mcp → bin/ather3d-mcp.js (starts dist/src/cli.js) · exports: "." · "./api-schema.json"
-│       ├── src/ server.ts · tools.ts · jsonschema.ts · ws.ts · materials.ts · assets.ts · demo.ts · cli.ts
+│       ├── src/ server.ts · tools.ts · api.ts · jsonschema.ts · ws.ts · materials.ts · assets.ts · demo.ts · cli.ts
 │       │   └── transports/ stdio.ts · http.ts
 │       ├── generated/ api-schema.json · api-schema.ts   (tsc --emitDeclarationOnly over src/)
-│       └── test/companions.test.ts
+│       └── test/ companions.test.ts · abilities.test.ts
 ├── examples/agent-codemode-grid.ts   end-to-end agent run (§6)
+├── examples/recipes.ts              type-checked examples that search_api hands out
 ├── examples/devtools-dev-only.ts     the import.meta.env.DEV opt-in pattern
 └── scripts/ generate.mjs · check-isolation.mjs · check-independence.mjs
 ```
@@ -47,7 +49,7 @@ Dependency direction is one-way: `mcp → codemode → bridge(protocol types) �
 3. Every companion lists `ather3d` / `@ather3d/*` **only** in `peerDependencies` and declares `"sideEffects": false`.
 4. The bridge imports no `node:*` module and no server package, so it is browser-safe.
 5. The core example bundle contains no devtools code (75.5 KiB minified, up front).
-6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 82.6 KiB vs 122.2 KiB with DEV true, both minified. The DEV=true build is a control that proves the marker scan really detects the bridge.
+6. An app that opts in behind `import.meta.env.DEV` ships **zero bridge bytes** when DEV is false: 101.3 KiB vs 333.8 KiB with DEV true, both minified and with everything the bridge can load on demand counted. The DEV=true build is a control that proves the marker scan really detects the bridge.
 
 ```ts
 // examples/devtools-dev-only.ts
@@ -65,7 +67,7 @@ if (import.meta.env.DEV) {
 
 All wire types live in [`packages/devtools-bridge/src/protocol.ts`](packages/devtools-bridge/src/protocol.ts). Apart from `BRIDGE_PROTOCOL_VERSION` and a small error class, the module is type-only.
 
-- **Mutations:** `create_geometry | create_material | update_material | create_node | update_node | delete_node`. This one vocabulary is used by MCP tools, by CodeMode diffs, by undo/redo and by `export_diff`.
+- **Mutations:** `create_geometry | create_material | update_material | create_node | update_node | delete_node | create_joint | delete_joint | update_view`. This one vocabulary is used by MCP tools, by CodeMode diffs, by undo/redo and by `export_diff`.
 - **Snapshots:**
   - `SceneSnapshot` with `NodeSnapshot` and `ResourceSnapshot`. Ids are stable strings (`root`, `n1`, `r3`, `dv1`).
   - Layer masks are hex strings, because JSON has no bigint.
@@ -74,6 +76,7 @@ All wire types live in [`packages/devtools-bridge/src/protocol.ts`](packages/dev
 - **Bridge RPC:**
   - `BridgeMethods` maps each method (`scene.snapshot`, `scene.apply`, `history.undo`, …) to typed `params` and `result`.
   - `ServerToBridge` / `BridgeToServer` are the WebSocket frames: `hello`, `request`, and `response` (ok or error).
+- **Abilities:** the bridge's `hello` lists what it can do (`edit`, `slim`, `find`, `query`, `bake`). A newer server keeps working with an older bridge: `create_node`, `update_node` and scripts still run, and newer tools say what to update.
 - **`SceneEndpoint`:** `call(method, params)` is implemented by `createLocalEndpoint(session)` (in-process) and by `BridgeHub` (WebSocket), so tools never know which one they are talking to.
 - **MCP tool schemas:** JSON Schema objects in [`packages/mcp/src/tools.ts`](packages/mcp/src/tools.ts). They are validated server-side by a small draft-2020-12 subset validator (`jsonschema.ts`) instead of adding a Zod dependency.
 - **CodeMode context:** [`packages/codemode/src/sdk-types.ts`](packages/codemode/src/sdk-types.ts) is the single source for both the LLM stub and the in-sandbox implementation. `prelude.ts` is type-checked against `CodeModeGlobals`.
@@ -82,6 +85,7 @@ All wire types live in [`packages/devtools-bridge/src/protocol.ts`](packages/dev
 - Each tool call or CodeMode run is one transaction.
 - If any mutation in a batch fails, the already-applied ones are rolled back and the error names the failing index.
 - Deletes *detach* rather than dispose, and devtools holds an extra reference on any replaced handle. Undo therefore restores the exact same objects and GPU handles.
+- `scene.query` makes its trial edits without touching the GPU, the app's physics or the renderer, and takes them back before it returns, so it is allowed on read-only sessions.
 - Those held references are released when the session is disposed. Until then the memory report lists them under `devtoolsRetained`, separate from real orphans.
 
 ---
@@ -112,6 +116,8 @@ npx @ather3d/mcp [--transport stdio|http] [--port 3333] [--ws-port 7357] [--enab
 | URI | Content |
 | --- | --- |
 | `ather3d://schema/api` | Version-exact `.d.ts` per export subpath, emitted by `tsc` from `src/` (`npm run generate`; staleness is checked by the tests) |
+| `ather3d://schema/modules` | A short index: what each module exports, and the examples |
+| `ather3d://schema/api/{module}` | One module's `.d.ts` and examples, such as `ather3d://schema/api/physics` |
 | `ather3d://scene/graph` | `SceneSnapshot`: hierarchy, transforms, world bounds, visibility, layers, attachments, resources |
 | `ather3d://scene/memory` | `MemoryReport`: ref-counts, geometries, materials, textures, orphaned handles, devtools-retained handles, estimated VRAM |
 | `ather3d://scene/stats` | `SceneStats`: frame time, draw calls, triangles, shader compilations (since attach), BVH query timings, backend |
@@ -122,32 +128,38 @@ npx @ather3d/mcp [--transport stdio|http] [--port 3333] [--ws-port 7357] [--enab
 | Tool | Notes |
 | --- | --- |
 | `inspect_node(id)` | Local and world matrices, bounds, material parameters with the shader-graph uniforms they bind, attributes (including `instanceMatrix`), BVH status |
-| `audit_scene(thresholds?)` | `missing-disposal`, `oversized-texture`, `excessive-draw-calls`, `uninstanced-duplicates`, `color-space`, `missing-bvh` |
+| `audit_scene(thresholds?)` | `missing-disposal`, `oversized-texture`, `excessive-draw-calls`, `uninstanced-duplicates`, `color-space`, `missing-bvh`, `hidden-geometry` (occlusion culling would help), `crossing-transparency` (any-order transparency would help) |
 | `export_diff()` | Transaction log plus a unified diff of deterministic scene-as-code, before → after. The emitted code is type-checked against the real engine API in the tests |
-| `create_node` / `update_node` / `delete_node` | Mesh geometry and material may be ids or inline definitions (`{primitive:'box'}`, `{baseColor:[…]}`), created in the same transaction |
+| `create_node` / `update_node` / `delete_node` | Mesh geometry and material may be ids or inline definitions (`{primitive:'box'}`, `{baseColor:[…]}`), created in the same transaction. `body` makes a node a physics body; `extras` holds its scripts |
+| `edit_scene(edits, label?, measure?)` | Up to 2,000 mutations in one transaction and one round trip: nodes, shapes, solids (`join`, `cut`, `common`), materials, bodies, joints, and the view (`transparency`, `occlusion`, `liveLight`). Identical inline shapes are made once |
+| `find_nodes(name?, kind?, under?, near?, limit?, skip?)` | The nodes that match, in brief |
+| `query_scene(queries, edits?, apply?)` | Answers `ray`, `path`, `simulate`, `reach` and `aim` questions in one call, for the scene as it is or as `edits` would make it. `apply` puts the poses it found on the nodes |
+| `bake_light(texels?, samples?, bounces?, probes?, …)` | Bounced light baked into light maps and probes; undoable |
+| `search_api(query, module?, limit?)` | Matching declarations with their docs, and type-checked examples |
 | `undo` / `redo` | One call reverts or re-applies a whole tool call or CodeMode run |
 | `raycast_query(origin, direction)` | BVH closest hit: distance, point, interpolated world normal (inverse-transpose), UV when present, barycentrics, node id, instance index, query time |
 | `compile_material_graph(graph)` | Structural and type validation with JSON-path diagnostics, then WGSL and GLSL 300 es from the engine's own compiler |
 | `inspect_asset(path)` | glTF/GLB metadata without a viewport: primitives, vertex and triangle totals, image sizes (PNG/JPEG/WebP/KTX2 headers), extensions, animation durations |
-| `execute_codemode({code, dryRun?, timeoutMs?})` | With `--enable-codemode` only. The tool description embeds the full SDK stub |
+| `execute_codemode({code, dryRun?, measure?, fullDiff?, timeoutMs?})` | With `--enable-codemode` only. The tool description embeds the full SDK stub. Long lists of mutations are cut short (`diff.omitted` says by how many) unless `fullDiff` is set |
 
 ---
 
 ## 4. `@ather3d/codemode`
 
-The agent sends one script instead of dozens of round trips. The globals are `scene`, `assets`, `audit`, `ather` and `console`. The stub is about 6.2 KB, roughly 1.6K tokens, and is shipped in the tool description so the model can write correct code on its first attempt.
+The agent sends one script instead of dozens of round trips. The globals are `scene`, `assets`, `audit`, `ather` and `console`. The stub is about 12.9 KB, roughly 3.2K tokens, and is shipped in the tool description so the model can write correct code on its first attempt.
 
 **Execution pipeline** ([`runner.ts`](packages/codemode/src/runner.ts), [`index.ts`](packages/codemode/src/index.ts)):
-1. **Snapshot:** fetch the live scene snapshot through the endpoint.
+1. **Snapshot:** fetch what scripts need of the live scene (`scene.slim`, less than two thirds of a full snapshot).
 2. **Transpile:** `node:module` `stripTypeScriptTypes` in strip mode erases types without moving a single character, so runtime line and column numbers equal source positions. Enums and namespaces get a hint.
-3. **Type-check:** default for `dryRun`. `tsc` checks the script against `generated/sdk.d.ts`, and diagnostics come back as `{kind:'type', line, column, code:'TS2551', hint}`.
-4. **Run in the sandbox:** a fresh `node` child process with:
+3. **Type-check:** default for `dryRun`. TypeScript checks the script against `generated/sdk.d.ts` while it runs in the sandbox; with type errors, the run is dropped. It stays loaded between scripts (TypeScript 5.8 or later). Its diagnostics come back as `{kind:'type', line, column, code:'TS2551', hint}`.
+4. **Run in the sandbox:** a fresh `node` child process, started ahead of time and used for one script only, with:
    - `--permission`, which denies filesystem, child-process, worker, addon, WASI and network access for the whole process;
    - `--disallow-code-generation-from-strings`;
    - `--max-old-space-size=<memoryMb>` (default 64);
    - an empty environment, so no inherited secrets.
 
    Inside it, the script runs in a `vm` context built from `Object.create(null)`. No host object enters that context: the SDK is evaluated *inside* the context from source, and data crosses only as JSON strings. `eval` and `new Function` are disabled, and `microtaskMode: 'afterEvaluate'` keeps promise chains under the timeout.
+   `scene.ray()`, `path()`, `simulate()`, `reach()` and `aim()` send questions out as JSON, up to 200 rounds a script. The bridge answers them with the script's edits so far applied on trial.
 5. **Enforce limits:**
    - the `vm` timeout plus a SIGKILL after `timeoutMs` (default 5 s, max 60 s);
    - the heap cap (reported as `kind:'memory'`);
@@ -155,7 +167,7 @@ The agent sends one script instead of dozens of round trips. The globals are `sc
    - a 1 MB result cap and a 16 MiB output cap.
 6. **Return the diff:** the script works on a shadow copy and records protocol `Mutation`s. Nothing changes during execution.
    - **Dry run:** return the diff and the estimate.
-   - **Otherwise:** apply everything as one atomic, undoable `scene.apply`, then measure real frames before and after when the app is rendering.
+   - **Otherwise:** apply everything as one atomic, undoable `scene.apply`, then measure real frames before and after when the app is rendering (`measure: false` skips that).
 
 **Return value:** `{ ok, dryRun, result, logs, diff: {applied, transactionId, mutations, summary}, metrics: {executionMs, totalMs, drawCallDelta, gpuMemoryDelta, source: 'measured'|'estimated', estimated, measured}, errors: [{kind, message, line?, column?, code?, hint?}], typechecked }`.
 
@@ -169,6 +181,24 @@ The agent sends one script instead of dozens of round trips. The globals are `sc
 - `import('node:fs')`
 
 They also verify that infinite loops time out, the 32 MiB cap is reported as a memory error, aborts cancel a run, a throwing script applies nothing, and one `undo` reverts a whole script.
+
+---
+
+### How fast it is
+
+Medians on an Apple M4 Max with the headless demo scene, against the version before (0.12.1), each run three times in turn:
+
+| | 0.12.1 | Now |
+| --- | --- | --- |
+| A script, with a pause since the last | 57 ms | 9.5 ms |
+| A dry run with type-check, with a pause | 96 ms | 17 ms |
+| A script on a scene of 5,000 nodes, with a pause | 100 ms | 46 ms |
+| A script straight after another | 29 ms | 27 ms |
+| Creating 5,000 nodes in one transaction | 700 ms | 11 ms |
+| `update_node` on a scene of 5,000 nodes | 6.8 ms | 0.1 ms |
+| 200 boxes: 200 `create_node` calls → one `edit_scene` | 80 ms, 513 KB of answers | 6 ms, 7 KB |
+
+A script straight after another has to wait for a new sandbox process, because each process runs only one.
 
 ---
 
@@ -193,8 +223,8 @@ They also verify that infinite loops time out, the 32 MiB cap is reported as a m
 The [`examples/agent-codemode-grid.ts`](examples/agent-codemode-grid.ts) example sends real MCP JSON-RPC messages to the headless demo scene. Run it with `npm run example:agent`:
 
 ```text
-tools: inspect_node, audit_scene, export_diff, create_node, update_node, delete_node, undo, redo, raycast_query, compile_material_graph, inspect_asset, execute_codemode
-execute_codemode description carries the SDK stub: 6820 chars
+tools: inspect_node, audit_scene, export_diff, create_node, update_node, edit_scene, find_nodes, query_scene, bake_light, search_api, delete_node, undo, redo, raycast_query, compile_material_graph, inspect_asset, execute_codemode
+execute_codemode description carries the SDK stub: 13357 chars
 
 [dry run · naive] ok=true {"drawCalls":{"before":2,"after":202},"duplicateGroups":[100]} (mutations=102, typechecked=true)
 [dry run · instanced] ok=true {"node":"n5","instances":100,"triangles":1212} drawCallDelta=2 gpuMemoryDelta≈7112 B
@@ -240,8 +270,8 @@ execute_codemode description carries the SDK stub: 6820 chars
 | Check | Command | Result |
 | --- | --- | --- |
 | Typecheck: core (`types: []`) and companions (`@types/node`) | `npm run typecheck` | Exit 0, both programs strict |
-| Core tests | `npm run test:core` | 72 / 72 |
-| Companion tests: bridge, codemode, mcp, transports, example | `npm run test:companions` | 14 / 14 |
+| Core tests | `npm run test:core` | 268 / 268 |
+| Companion tests: bridge, codemode, mcp, transports, example | `npm run test:companions` | 31 / 31 |
 | Generated SDK stub / API schema up to date | `node scripts/generate.mjs --check` (inside tests) | Pass |
 | Zero leakage into core and production bundles | `npm run check:isolation` | Pass (§1) |
 | No Three.js anywhere (core and companions) | `npm run check:independence` | Pass |

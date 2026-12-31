@@ -36,7 +36,7 @@ import type { Mat4 } from '../math/index.ts';
 import type { CameraAttachment } from '../core/index.ts';
 import type { ProbeDraw } from '../shading/extra-maps.ts';
 import type { deformGeometry } from '../animation/index.ts';
-import type { GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineDescriptor, PipelineTextureSlot, RenderPassDescriptor, TextureDescriptor } from '../hal/index.ts';
+import type { BlendState, GPUBufferRef, GPUPipelineRef, GPUTextureRef, GraphicsBackend, PipelineDescriptor, PipelineTextureSlot, RenderPassDescriptor, TextureDescriptor } from '../hal/index.ts';
 import {
 	compileShadowCasterToGLSL300,
 	compileShadowCasterToWGSL,
@@ -213,6 +213,8 @@ export interface PlanRewrite {
 	readonly solid?: boolean;
 	/** The textures it samples, after the material's. */
 	readonly textures?: readonly PipelineTextureSlot[];
+	/** Blended this way, whatever the material says; then only what isn't see-through writes depth. */
+	readonly blend?: BlendState;
 }
 /** @internal What `useDeferredLighting()` installs: a frame's (or view's) deferred lighting. */
 export type DeferredSupport = (backend: GraphicsBackend, reverseZ: boolean, pass: Partial<RenderPassDescriptor> | undefined, size: { readonly width: number; readonly height: number } | undefined) => {
@@ -253,6 +255,22 @@ export async function useRefraction(on = true, layers = 4): Promise<void> {
 	const { createRefraction } = await import('./refraction.ts');
 	registerHdrOutput(linearOutput);
 	if (refractionSupport !== null) refractionSupport = createRefraction(MATERIAL_TEXTURE_SLOT_COUNT + 3, FRAME_LAYOUT, layers);
+}
+/** What tells how to draw each mesh of a pass, once the passes before it (their counts added up) are drawn. */
+export type Behind = ReturnType<RefractionSupport>;
+/** @internal What `useOIT()` installs (see ./oit.ts): draws its pass after refraction's (`behind`), and tells what is left to draw. */
+export type OITSupport = (behind: Behind, renderer: Renderer, scene: SceneGraph, camWorld: Mat4, cam: CameraAttachment, aspect: number) => Behind;
+let oitSupport: OITSupport | undefined;
+/** @internal */
+export function setOITSupport(s: OITSupport | undefined): void {
+	oitSupport = s;
+}
+/** @internal What `useOcclusionCulling()` installs (see ./occlusion.ts): for a pass, which meshes of those in view it `hides`, and the `test` that ends it and asks about the next frames. */
+export type OcclusionSupport = (renderer: Renderer, cam: CameraAttachment, camWorld: Mat4, reverseZ: boolean) => { hides(node: SceneNode, box: AABB): boolean; test(viewProj: Mat4, end: () => void): void } | undefined;
+let occlusionSupport: OcclusionSupport | undefined;
+/** @internal */
+export function setOcclusionSupport(s: OcclusionSupport | undefined): void {
+	occlusionSupport = s;
 }
 /** @internal Whether glass shows what is behind it by itself, and so is drawn solid, into the depth too. */
 export const refracting = (): boolean => !!refractionSupport;
@@ -441,6 +459,12 @@ const cornersOf = (a: MeshAttachment): boolean => quadsOf(a) !== null && instanc
 function slotTextureByKey(m: MaterialData, key: string): ResourceHandle<TextureData> | undefined {
 	return (m as unknown as Record<string, ResourceHandle<TextureData> | undefined>)[key];
 }
+
+/** Whether `b` draws with the plan of `a`: they differ in nothing but numbers that go into uniforms, whatever those are. */
+const alike = (a: MaterialData, b: MaterialData): boolean => {
+	for (const k in a) if (a[k as keyof MaterialData] !== b[k as keyof MaterialData] && k !== 'baseColor' && k !== 'roughness' && k !== 'metallic' && k !== 'emissiveFactor') return false;
+	return true;
+};
 
 /** The texture a material holds in a slot, falling back to `sceneEnv` for `'envMap'` on lit materials. */
 function slotTexture(
@@ -724,7 +748,8 @@ export class Renderer implements Disposable {
 	private readonly _customKeyBySpec = new WeakMap<CustomShaderSpec, string>();
 	private readonly _customIdBySource = new Map<string, number>();
 	private readonly _frustum = new Frustum();
-	private readonly _worldAABB: AABB = { min: [0, 0, 0], max: [0, 0, 0] };
+	/** @internal */
+	readonly _worldAABB: AABB = { min: [0, 0, 0], max: [0, 0, 0] };
 	/** Shader keys whose shader blends reflection probes. */
 	private readonly _reflectShaders = new Set<string>();
 	/** The backend's `recoveryCount` when GPU-made textures were last restored. */
@@ -750,6 +775,8 @@ export class Renderer implements Disposable {
 				readonly again?: boolean;
 				/** What shows through transmissive meshes (./refraction.ts): which meshes this pass draws. */
 				readonly behind?: See;
+				/** The pass whose colors this one's are to be like (`undefined`: the canvas's), whatever its format (./oit.ts). */
+				readonly like?: Renderer['_target'];
 		  }
 		| undefined;
 
@@ -984,7 +1011,7 @@ export class Renderer implements Disposable {
 		const each = vertexColors && mat.vertexColors === 'instance';
 		if (vertexColors) uvSets |= each ? 528 : 16;
 		const key = `${topology ? `${topology}${wide ? 'w' : ''}${corners ? 'c' : ''}|` : ''}${vertexColors ? (each ? 'ic|' : 'vc|') : ''}${caster ? `caster:${caster}|` : ''}${shading}|${customKey}|${doubleSided ? 'ds' : 'ccw'}|${alphaMode}|${usesShadows ? (vsm ? 'vsm' : 'sh') : 'ns'}|${reverseZ ? 'rz' : 'sz'}|u${transforms.length}|${envCombine ?? ''}${envRefraction ? 'r' : ''}${objectSpaceNormals ? 'os' : ''}${lightProbe ? (local ? 'lpl' : 'lp') : ''}${reflect ? 'rp' : ''}${output ? `hdr${output}` : ''}${fxKey}${mat.depthTest === false ? 'nd' : ''}${mat.depthWrite === undefined ? '' : mat.depthWrite ? 'dw' : 'nw'}${rewrite?.key ?? ''}|${slotKeyParts.join(',')}`;
-		const blend = !caster && alphaMode === 'blend' && mat.blend;
+		const blend = !caster && (rewrite?.blend ?? (alphaMode === 'blend' && mat.blend));
 		const pipeKey = key + (mirrored ? '|m' : '') + (blend ? JSON.stringify(blend) : '');
 
 		let pipeline = this._pipelineCache.get(pipeKey);
@@ -1069,10 +1096,10 @@ export class Renderer implements Disposable {
 				// Quads always face the camera, whatever the mesh's winding.
 				cullMode: doubleSided || primitive ? 'none' : 'back',
 				...assembly,
-				depthWrite: mat.depthWrite ?? (alphaMode !== 'blend' || !!rewrite),
+				depthWrite: rewrite?.blend ? alphaMode !== 'blend' : mat.depthWrite ?? (alphaMode !== 'blend' || !!rewrite),
 				...(mat.depthTest === false ? { depthTest: false } : {}),
 				shadowPass: false,
-				alphaBlend: alphaMode === 'blend',
+				alphaBlend: alphaMode === 'blend' || !!rewrite?.blend,
 				...(blend ? { blend } : {}),
 				reverseZ,
 				materialTextures: [...declaredSlots, ...(rewrite?.textures ?? [])],
@@ -1242,10 +1269,11 @@ export class Renderer implements Disposable {
 	}
 
 	/** @internal */
-	_getOrCreateInstanceBuffer(instances: Float32Array): GPUBufferRef {
+	/** `keep`: from now on, drawn or not (compute shaders write it); `false`: no longer. */
+	_getOrCreateInstanceBuffer(instances: Float32Array, keep?: boolean): GPUBufferRef {
 		let b = this._instanceBuffers.get(instances);
 		if (!b) this._instanceBuffers.set(instances, (b = { ref: this.backend.createBuffer({ label: 'ather3d:instances', byteLength: instances.byteLength, usage: 'vertex', initialData: instances }), frame: 0 }));
-		b.frame = this._frameNumber;
+		b.frame = keep ? Infinity : keep === false ? this._frameNumber : Math.max(b.frame, this._frameNumber);
 		return b.ref;
 	}
 
@@ -1335,7 +1363,8 @@ export class Renderer implements Disposable {
 	}
 
 	/** Sets `_worldAABB` to a mesh's world bounds, as deformed this frame. */
-	private _bounds(node: SceneNode, { geometry, material, instances, instanceBounds }: MeshAttachment): void {
+	/** @internal */
+	_bounds(node: SceneNode, { geometry, material, instances, instanceBounds }: MeshAttachment): void {
 		const geom = geometry.value, mat = material.value;
 		let bounds = this._deformedBuffers.get(node)?.bounds ?? geom.bounds;
 		// A sprite turns to face the camera.
@@ -1361,7 +1390,8 @@ export class Renderer implements Disposable {
 	_render(scene: SceneGraph, camWorld: Mat4, cam: CameraAttachment, aspect: number): FrameStats {
 		const visitedNodes = scene.update();
 		const target = this._target;
-		const behind = target?.behind ? undefined : refractionSupport?.(this, scene, camWorld, cam, aspect);
+		let behind = target?.behind ? undefined : refractionSupport?.(this, scene, camWorld, cam, aspect);
+		if (oitSupport && !target?.behind) behind = oitSupport(behind, this, scene, camWorld, cam, aspect);
 		const see = target?.behind ?? behind?.[0];
 		if (this.backend.recoveryCount !== this._recoveries) {
 			this._recoveries = this.backend.recoveryCount;
@@ -1739,13 +1769,15 @@ export class Renderer implements Disposable {
 		// Meshes of one material draw alike, so its plan is made once a frame: [main, shadow] pass, by what else shapes it.
 		const plans = new Map<MaterialData, (MaterialDrawPlan | null)[]>();
 		let planCount = 0;
+		const made: [MaterialData, MaterialDrawPlan][] = [];
 		const planOf = (mat: MaterialData, at: number, make: () => MaterialDrawPlan | null): MaterialDrawPlan | null => {
 			let list = plans.get(mat);
 			if (!list) plans.set(mat, (list = []));
 			let p = list[at];
 			if (p === undefined) {
-				p = list[at] = make();
-				if (p) p.order = ++planCount;
+				const last = made[at];
+				p = list[at] = last && alike(last[0], mat) && alike(mat, last[0]) ? { ...last[1] } : make();
+				if (p) (p.order = ++planCount), (made[at] = [mat, p]);
 			}
 			return p;
 		};
@@ -1837,11 +1869,13 @@ export class Renderer implements Disposable {
 		const deferred = deferredSupport?.(this.backend, useReverseZ, target?.pass, into);
 		let gbuffer: NonNullable<MaterialDrawPlan['packed']> = [];
 		const vsmShaders = vsm ? vsmSupport!.shaders : undefined;
-		const output = { hdr: target && (target.format === 'rgba8unorm-srgb' ? 'srgb' as const : target.behind ? 'rgba16float' as const : target.format), colorTarget: target?.format };
+		const like = target && 'like' in target ? target.like : target;
+		const output = { hdr: like && (like.format === 'rgba8unorm-srgb' ? 'srgb' as const : like.behind ? 'rgba16float' as const : like.format), colorTarget: target?.format };
 		// Draws that blend local light probes or reflection probes, and their world bounds, which choose the probes.
 		const probeDraws: DrawItem[] = [];
 		const probeBounds: ProbeDraw[] = [];
 		let culledNodes = 0;
+		const occlusion = occlusionSupport?.(this, cam, camWorld, useReverseZ);
 
 		for (let i = 0; i < meshes.length; i++) {
 			const entry = meshes[i]!;
@@ -1862,7 +1896,7 @@ export class Renderer implements Disposable {
 				console.warn('ather3d: wide and dashed lines need useWideLines()');
 			}
 			this._bounds(entry.node, entry.attachment);
-			if (!this._frustum.intersectsAABB(this._worldAABB)) {
+			if (!this._frustum.intersectsAABB(this._worldAABB) || occlusion?.hides(entry.node, this._worldAABB)) {
 				culledNodes += 1;
 				continue;
 			}
@@ -1903,7 +1937,7 @@ export class Renderer implements Disposable {
 				}
 				if (geometry) deferredList.push(item);
 				else if (mat.depthTest === false) overlayList.push(item);
-				else if (blend || glass) transparentList.push(item);
+				else if (blend || (glass && !glass.rewrite.blend)) transparentList.push(item);
 				else opaqueList.push(item);
 			}
 		}
@@ -1982,7 +2016,8 @@ export class Renderer implements Disposable {
 		drawList(opaqueList);
 		drawList(transparentList);
 		drawList(overlayList);
-		this.backend.endPass();
+		if (occlusion) occlusion.test(this._viewProj, () => this.backend.endPass());
+		else this.backend.endPass();
 
 		return {
 			visitedNodes,
@@ -2146,6 +2181,16 @@ export function uploadGeometry(
 }
 
 /**
+ * Sends a geometry's vertices to the GPU again after its `positions`, `normals` or `uvs` were changed in place, and fits
+ * its bounds to them. Rays test the shape it had when one first did.
+ */
+export function updateGeometry(renderer: Renderer, { value }: ResourceHandle<GeometryData>): void {
+	const up = _uploadedGeometries.get(value), { min, max } = computeAABBFromPositions(value.positions);
+	if (up) renderer.backend.writeBuffer(up.vertexBuffer, interleaveVertices(value));
+	for (let k = 0; k < 3; k++) (value.bounds.min[k] = min[k]!), (value.bounds.max[k] = max[k]!);
+}
+
+/**
  * Uploads `geometry` (kept in `_uploadedGeometries`): interleaved vertices, indices (a quad's 6 for points, unless
  * `asIs`) and the extra attributes, and the distances of segment geometry.
  */
@@ -2251,6 +2296,8 @@ export function uploadTexture(
 export { lightProbeFromEnvironment, prefilterEnvironment, type PrefilterOptions } from './pmrem.ts';
 export { bakeReflectionProbes, updateReflectionProbes, type BakeReflectionOptions } from './reflection.ts';
 export { useCascadedShadows } from './use-cascades.ts';
+export { useOcclusionCulling } from './occlusion.ts';
+export { useOIT } from './oit.ts';
 export { useDeferredLighting } from './deferred.ts';
 import { linearOutput } from './render-target.ts';
 export { createRenderTarget, renderToTarget, type RenderTarget, type RenderTargetOptions } from './render-target.ts';

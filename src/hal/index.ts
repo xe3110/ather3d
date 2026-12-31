@@ -391,6 +391,7 @@ export interface WebGL2BackendOptions {
 	readonly gl?: WebGL2RenderingContext;
 }
 
+const GPU_BUF_COPY_SRC = 0x0004;
 const GPU_BUF_COPY_DST = 0x0008;
 const GPU_BUF_INDEX = 0x0010;
 const GPU_BUF_VERTEX = 0x0020;
@@ -1149,8 +1150,8 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		const device = this._device;
 		if (!device) return;
 		const usageBit =
-			desc.usage === 'vertex' ? GPU_BUF_VERTEX :
-			desc.usage === 'vertex-storage' ? GPU_BUF_VERTEX | GPU_BUF_STORAGE :
+			// Compute shaders may write any mesh's vertices and instances, and read them back.
+			desc.usage.startsWith('vertex') ? GPU_BUF_VERTEX | GPU_BUF_STORAGE | GPU_BUF_COPY_SRC :
 			desc.usage === 'index' ? GPU_BUF_INDEX :
 			desc.usage === 'uniform' ? GPU_BUF_UNIFORM : GPU_BUF_STORAGE;
 		const buf = device.createBuffer({ label: desc.label, size: align4(desc.byteLength), usage: usageBit | GPU_BUF_COPY_DST });
@@ -1563,7 +1564,6 @@ export class WebGPUBackend extends HeadlessMockBackend {
 		data: Float32Array,
 		...textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void {
-		super.setMaterialUniforms(data, ...textures);
 		this._stale = true;
 		this._activeMatTextures.length = textures.length;
 		for (let i = 0; i < textures.length; i++) this._activeMatTextures[i] = textures[i] ?? null;
@@ -2332,7 +2332,6 @@ export class WebGL2Backend extends HeadlessMockBackend {
 		data: Float32Array,
 		...textures: ReadonlyArray<GPUTextureRef | null | undefined>
 	): void {
-		super.setMaterialUniforms(data, ...textures);
 		this._stale = true;
 		this._activeMatTextures.length = textures.length;
 		for (let i = 0; i < textures.length; i++) this._activeMatTextures[i] = textures[i] ?? null;

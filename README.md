@@ -26,6 +26,10 @@ npm install ather3d
 - **[Lines, points and sprites](FEATURES.md#lines-points-and-sprites):** wide and dashed lines, and instanced point clouds, with shadows and picking.
 - **[Rendering](FEATURES.md#fog-clipping-planes-tone-mapping-render-targets-post-processing-and-webxr):** fog, clipping planes with capped cuts, eight tone-mapping curves, render targets, post-processing (ambient occlusion, screen-space reflections, depth of field, motion blur, bloom, outlines, temporal antialiasing, SMAA, FXAA, color grading) and WebXR.
 - **[Particles](FEATURES.md#particles) (with collisions, or by the hundred thousand on the GPU), [text, solid letters and labels](FEATURES.md#text-and-labels), [blend modes](FEATURES.md#blend-modes):** each a small module of its own.
+- **[Physics](FEATURES.md#physics) with cars and cloth, in a worker if you like, [paths and crowds](FEATURES.md#navigation-meshes), [inverse kinematics](FEATURES.md#inverse-kinematics) and [positional audio](FEATURES.md#positional-audio):** what games need, each a module of its own, with no WebAssembly.
+- **[Baked](FEATURES.md#baked-light) and [live](FEATURES.md#live-light) bouncing light, [order-independent transparency](FEATURES.md#order-independent-transparency), [occlusion culling](FEATURES.md#occlusion-culling) and [compute shaders](FEATURES.md#compute-shaders)** of your own.
+- **[Joining and cutting solids](FEATURES.md#joining-and-cutting-solids):** closed meshes in, one closed mesh out.
+- **[Visual editor](FEATURES.md#visual-editor):** a scene tree, handles, values and undo over your running scene, saved as `.glb`, with scripts to play, a timeline, solids and textures as tools. Several people can [work on one scene](FEATURES.md#together-and-online), on a server of your own.
 - **[Saving as GLB](FEATURES.md#saving-as-glb):** scenes, materials, textures, skins and clips, in browsers and in Node.
 - **[Raycasting](FEATURES.md#raycasting):** a built-in BVH, at about 0.9 µs per ray on a 100k-triangle mesh.
 - **[Instancing](FEATURES.md#instancing):** one draw call for many copies of a mesh.

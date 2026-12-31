@@ -1,11 +1,12 @@
 /// <reference types="node" />
 import type { SceneEndpoint } from '@ather3d/devtools-bridge/protocol';
 import { API_SCHEMA } from '../generated/api-schema.ts';
+import { moduleApi, moduleList } from './api.ts';
 import { validate, type JsonSchema } from './jsonschema.ts';
 import { TOOLS, type ToolContext, type ToolDefinition } from './tools.ts';
 
 export const SERVER_NAME = '@ather3d/mcp';
-export const SERVER_VERSION = '0.12.1';
+export const SERVER_VERSION = '0.13.0';
 /** Newest first; the server answers with the client's version when supported. */
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
 
@@ -52,6 +53,16 @@ class RpcError extends Error {
 
 type CodeModeModule = typeof import('@ather3d/codemode');
 
+/** The most characters of changes that an answer lists. */
+const MOST = 8000;
+/** A script's result with only the first of its changes, if there are many: the agent wrote them, and the scene has them. */
+function brief<T extends { readonly diff: { readonly mutations: readonly unknown[] } }>(result: T): T {
+	const { mutations } = result.diff;
+	let size = 0, n = 0;
+	while (n < mutations.length && (size += JSON.stringify(mutations[n]).length) <= MOST) n++;
+	return n === mutations.length ? result : { ...result, diff: { ...result.diff, mutations: mutations.slice(0, n), omitted: mutations.length - n } };
+}
+
 /**
  * Transport-independent MCP server (JSON-RPC 2.0). One instance per client session;
  * tools and resources are shared definitions bound to a `SceneEndpoint`.
@@ -97,7 +108,9 @@ export class McpServer {
 			this._codeModeWarned = true;
 			return tools;
 		}
-		const { CODEMODE_SDK_DTS, executeCodeMode } = mod;
+		const { CODEMODE_SDK_DTS, executeCodeMode, warmCodeMode } = mod;
+		// The first script finds the sandbox and the type-checker started.
+		warmCodeMode();
 		const codemode: ToolDefinition = {
 			name: 'execute_codemode',
 			title: 'Execute CodeMode script',
@@ -118,6 +131,8 @@ export class McpServer {
 				properties: {
 					code: { type: 'string', minLength: 1, maxLength: 262144, description: 'Script body (TypeScript or JavaScript).' },
 					dryRun: { type: 'boolean', default: false },
+					measure: { type: 'boolean', default: true, description: 'measure a frame before and after; false answers sooner, with estimates' },
+					fullDiff: { type: 'boolean', default: false, description: 'list every change in the answer, also when there are many' },
 					timeoutMs: { type: 'integer', minimum: 50, maximum: 60000, default: 5000 },
 				},
 				required: ['code'],
@@ -125,16 +140,19 @@ export class McpServer {
 			},
 			annotations: { readOnlyHint: this._readOnly, destructiveHint: !this._readOnly, idempotentHint: false, openWorldHint: false },
 			mutates: false,
-			handler: (a, ctx) =>
-				executeCodeMode({
+			handler: async (a, ctx) => {
+				const result = await executeCodeMode({
 					endpoint: ctx.endpoint,
 					code: String(a['code']),
 					signal: ctx.signal,
 					readOnly: ctx.readOnly,
 					version: API_SCHEMA.version,
 					...(a['dryRun'] !== undefined ? { dryRun: Boolean(a['dryRun']) } : {}),
+					...(a['measure'] !== undefined ? { measure: Boolean(a['measure']) } : {}),
 					...(a['timeoutMs'] !== undefined ? { timeoutMs: Number(a['timeoutMs']) } : {}),
-				}),
+				});
+				return a['fullDiff'] ? result : brief(result);
+			},
 		};
 		return [...tools, codemode];
 	}
@@ -149,6 +167,14 @@ export class McpServer {
 				description: `Version-exact (${API_SCHEMA.package}@${API_SCHEMA.version}) TypeScript declarations and module export map, generated from source.`,
 				mimeType: 'application/json',
 				read: async () => json(API_SCHEMA),
+			},
+			{
+				uri: 'ather3d://schema/modules',
+				name: 'api-modules',
+				title: 'ather3d modules',
+				description: 'What each module exports: a short index. One module’s declarations are at ather3d://schema/api/{module}, such as ather3d://schema/api/physics.',
+				mimeType: 'application/json',
+				read: async () => json(moduleList()),
 			},
 			{
 				uri: 'ather3d://scene/graph',
@@ -233,8 +259,9 @@ export class McpServer {
 					serverInfo: { name: SERVER_NAME, title: 'ather3d scene devtools', version: SERVER_VERSION },
 					instructions: [
 						`Live ather3d scene via ${this._endpoint.description}${this._readOnly ? ' (READ-ONLY)' : ''}.`,
-						'Read ather3d://schema/api for exact engine signatures and ather3d://scene/graph for node ids before mutating.',
-						this._codeMode ? 'Prefer execute_codemode for multi-step edits (dry-run first). ' : '',
+						'find_nodes gives node ids; search_api gives exact engine signatures and tested examples.',
+						'Few calls are faster than many: edit_scene makes many changes and query_scene answers many questions (rays, walking paths, physics, limbs) in one round trip.',
+						this._codeMode ? 'Prefer execute_codemode where steps depend on one another: its scripts can ask the scene, too (dry-run first). ' : '',
 						'Every mutation is one undoable transaction (undo/redo). Finish with export_diff to hand the user paste-ready code.',
 					].join(' '),
 				};
@@ -258,9 +285,11 @@ export class McpServer {
 			case 'resources/list':
 				return { resources: this._resources().map(({ uri, name, title, description, mimeType }) => ({ uri, name, title, description, mimeType })) };
 			case 'resources/templates/list':
-				return { resourceTemplates: [] };
+				return { resourceTemplates: [{ uriTemplate: 'ather3d://schema/api/{module}', name: 'api-module', title: 'One module’s API', description: 'TypeScript declarations and tested examples of one module: core, physics, bake, nav, …', mimeType: 'text/plain' }] };
 			case 'resources/read': {
 				const uri = String(params['uri'] ?? '');
+				const module = /^ather3d:\/\/schema\/api\/([\w-]+)$/.exec(uri), text = module && moduleApi(module[1]!);
+				if (text) return { contents: [{ uri, mimeType: 'text/plain', text }] };
 				const res = this._resources().find((r) => r.uri === uri);
 				if (!res) throw new RpcError(RPC.resourceNotFound, `resource not found: ${uri}`, { uri });
 				return { contents: [{ uri, mimeType: res.mimeType, text: await res.read() }] };

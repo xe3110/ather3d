@@ -6,6 +6,7 @@ export { BridgeHub, isAllowedOrigin, type BridgeHubOptions } from './ws.ts';
 export { serveStdio } from './transports/stdio.ts';
 export { serveHttp, type HttpTransportOptions } from './transports/http.ts';
 export { compileMaterialGraph, type MaterialCompileResult, type MaterialDiagnostic } from './materials.ts';
+export { searchApi, type ApiSearch } from './api.ts';
 export { inspectAsset, resolveInside, type AssetReport } from './assets.ts';
 export { validate, type JsonSchema } from './jsonschema.ts';
 export { createDemoSession } from './demo.ts';

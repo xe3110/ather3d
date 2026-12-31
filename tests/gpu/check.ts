@@ -10,6 +10,7 @@ import { createClusterBuilder } from '../../src/shading/cluster-compute.ts';
 import { createBasisTranscoder, createDracoDecoder, createKTX2Video, loadGLTF, type DracoAttributeRequest } from '../../src/gltf/index.ts';
 import { readKTX2 } from '../../src/gltf/ktx2.ts';
 import { decodeImage } from '../../src/renderer/image.ts';
+import { worldChecks } from './world.ts';
 import { edgebreakerDraco, valenceDraco } from '../fixtures/draco.ts';
 import { baselineJPEG, progressiveJPEG } from '../fixtures/jpeg.ts';
 import { uastcKTX2, videoETC1S, videoMipmaps, videoUASTC } from '../fixtures/ktx2.ts';
@@ -4806,6 +4807,16 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 		await stage(kind, 'clustered lighting', () => clusterChecks(kind));
 		await stage(kind, 'deferred lighting', () => deferredChecks(kind));
 		await stage(kind, 'cascaded shadows', () => cascadeChecks(kind));
+		await stage(kind, 'transparency, occlusion, baking, compute', () => worldChecks({
+			kind,
+			size: SIZE,
+			check(name, ok, detail) {
+				report.results[kind][name] = { ok, detail };
+				if (!ok) errors.push(`${kind}: ${name} failed: ${JSON.stringify(detail)}`);
+				lastCheck = name;
+			},
+			render: (build, draw, ortho) => renderScene(kind, (s, _add, mat, box, upload) => build(s, mat, box, upload), undefined, { customRender: draw, ...(ortho ? { ortho: { halfHeight: ortho / 2 } } : {}) }),
+		}));
 		if (kind === 'webgl2') await stage(kind, 'shader precision', async () => {
 			WebGL2RenderingContext.prototype.shaderSource = source;
 			const name = 'no shader leaves integers or textures at low precision', detail = { low: [...low] };

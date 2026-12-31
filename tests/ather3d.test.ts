@@ -9184,7 +9184,7 @@ test('Demo site routes: the showcase, /primitives/, /rendering/ and /animation/<
 	assert.equal(rend.href('primitives'), '/ather3d/primitives/');
 	assert.equal(at('/ather3d/animation/smooth/').href('rendering'), '/ather3d/rendering/');
 	assert.equal(at('/ather3d/animation/rendering/').id, undefined, 'rendering is not an animation route');
-	for (const id of ['file-formats', 'particles', 'letters', 'splats'] as const) assert.deepEqual([at(`/ather3d/${id}/`).id, root.href(id), at(`/ather3d/animation/${id}/`).id], [id, `/ather3d/${id}/`, undefined], id);
+	for (const id of ['file-formats', 'particles', 'letters', 'splats', 'world', 'editor'] as const) assert.deepEqual([at(`/ather3d/${id}/`).id, root.href(id), at(`/ather3d/animation/${id}/`).id], [id, `/ather3d/${id}/`, undefined], id);
 	assert.equal(deviceTestHref(at('/ather3d/animation/smooth/', '?backend=webgl2'), true), '/ather3d/device-test/', 'a page of its own, not a route');
 	const local = currentRoute({ pathname: '/examples/browser-demo.html', search: '?demo=primitives' }, false);
 	assert.equal(local.id, 'primitives');

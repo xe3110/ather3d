@@ -16,11 +16,14 @@ Then connect your app in development with [`@ather3d/devtools-bridge`](https://w
 
 ## What the assistant can do
 
-- **Read the scene:** `ather3d://scene/graph` (hierarchy, transforms, bounds, attachments), `ather3d://scene/memory` (ref-counts, textures, orphaned handles, estimated VRAM), `ather3d://scene/stats` (frame time, draw calls, triangles), and `ather3d://schema/api` (the engine's exact typings).
+- **Read the scene:** `ather3d://scene/graph` (hierarchy, transforms, bounds, attachments), `ather3d://scene/memory` (ref-counts, textures, orphaned handles, estimated VRAM), `ather3d://scene/stats` (frame time, draw calls, triangles), and `ather3d://schema/api/{module}` (the engine's exact typings, one module at a time; `ather3d://schema/modules` lists them). `find_nodes` returns only the nodes that match, which is much shorter on big scenes.
+- **Look up the engine:** `search_api` returns the declarations that match a few words, with type-checked examples: physics, cars, cloth, crowds, sound, compute, baking, the editor and more.
 - **Inspect and audit:** `inspect_node`, `audit_scene` (missing disposal, oversized textures, too many draw calls, uninstanced duplicates, color-space mistakes, missing BVHs), `raycast_query`, `inspect_asset` (glTF/GLB without a viewport).
-- **Edit, atomically:** `create_node`, `update_node`, `delete_node`, `undo`, `redo`. Each call is one transaction, rolled back if any step fails. `export_diff` returns the change as scene code.
+- **Edit, atomically:** `create_node`, `update_node`, `delete_node`, `undo`, `redo`, and `edit_scene` for up to 2,000 changes in one call. Each call is one transaction, rolled back if any step fails. Edits cover every basic shape, solids that are joined or cut, all plain material settings, physics bodies and joints, bounced live light, any-order transparency, occlusion culling and a node's scripts. `export_diff` returns the change as scene code.
+- **Ask before changing:** `query_scene` answers many questions in one call: what a ray hits, the shortest walk between two points, where physics takes the bodies, how a limb reaches a target. It can answer for edits that haven't been made.
+- **Bake light:** `bake_light` bakes bounced light into light maps, as one undoable step.
 - **Compile shaders:** `compile_material_graph` validates a material graph and returns WGSL and GLSL.
-- **Run a script** (with `--enable-codemode` and [`@ather3d/codemode`](https://www.npmjs.com/package/@ather3d/codemode) installed): `execute_codemode` runs one typed TypeScript script against the scene in a sandbox, with a dry-run mode.
+- **Run a script** (with `--enable-codemode` and [`@ather3d/codemode`](https://www.npmjs.com/package/@ather3d/codemode) installed): `execute_codemode` runs one typed TypeScript script against the scene in a sandbox, with a dry-run mode. Scripts can ask the scene the same questions.
 
 `--read-only` hides and rejects every tool that changes the scene.
 

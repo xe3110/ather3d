@@ -11,6 +11,7 @@
  */
 import { DevtoolsSession, type DevtoolsSessionOptions } from './session.ts';
 import {
+	ABILITIES,
 	BRIDGE_PROTOCOL_VERSION,
 	BridgeRequestError,
 	type BridgeMethod,
@@ -40,7 +41,11 @@ export async function dispatchBridgeRequest<M extends BridgeMethod>(
 		case 'scene.inspect': result = session.inspect(String(p['id'])); break;
 		case 'scene.audit': result = session.audit(p); break;
 		case 'scene.raycast': result = session.raycast(p as never); break;
-		case 'scene.apply': result = session.apply(p['mutations'] as never, String(p['label'] ?? 'mutation')); break;
+		case 'scene.slim': result = session.slim(); break;
+		case 'scene.find': result = session.find(p); break;
+		case 'scene.query': result = await session.query(p['queries'] as never, (p['mutations'] ?? []) as never); break;
+		case 'scene.bake': result = await session.bake(p); break;
+		case 'scene.apply': result = await session.edit(p['mutations'] as never, String(p['label'] ?? 'mutation'), p); break;
 		case 'scene.measure': result = await session.measure(); break;
 		case 'history.undo': result = session.undo(); break;
 		case 'history.redo': result = session.redo(); break;
@@ -96,7 +101,7 @@ export function connectDevtools(options: ConnectDevtoolsOptions): DevtoolsConnec
 		ws.onopen = () => {
 			retry = 250;
 			options.onStatus?.('open');
-			send({ type: 'hello', protocol: BRIDGE_PROTOCOL_VERSION, app: session.appName, backend: session.backendKind, readOnly: session.readOnly });
+			send({ type: 'hello', protocol: BRIDGE_PROTOCOL_VERSION, app: session.appName, backend: session.backendKind, readOnly: session.readOnly, abilities: ABILITIES });
 		};
 		ws.onmessage = (ev: MessageEvent) => {
 			let msg: ServerToBridge;

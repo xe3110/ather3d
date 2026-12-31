@@ -374,6 +374,8 @@ export interface MaterialGraph {
 	readonly rectLights?: 'diffuse' | 'specular';
 	/** Tint lights by their cookies (`useLightCookies()`): the layers of the texture array at lookup texture 1. */
 	readonly cookies?: number;
+	/** Add the bounced light of a grid of probes (`createLiveLight()`), at lookup texture 7. */
+	readonly liveLight?: true;
 	/** Shade only the lights of the pixel's cluster (`useClusteredLighting()`), from the light table. */
 	readonly clustered?: boolean;
 }

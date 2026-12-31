@@ -9,10 +9,13 @@
 //   particles/index.html        fire, snow on the GPU, piles and bounces (examples/particles-demo.ts)
 //   letters/index.html          solid letters, extrusions and tubes (examples/letters-demo.ts)
 //   splats/index.html           Gaussian splats (examples/splats-demo.ts)
+//   world/index.html            physics, sound, paths, inverse kinematics, baked light, compute shaders (examples/world-demo.ts)
+//   editor/index.html           the visual editor (examples/editor-demo.ts)
 //   device-test/index.html      the GPU check in any browser (examples/device-test.html), with its own device-test.js
 //   animation/<id>/index.html   one page per animation route (the ids in examples/routes.ts)
 //   404.html                    any other path: finds the site's base itself, so /animation/<unknown>/ says so
 //   browser-demo.js             minified bundle of examples/demo-site.ts
+//   physics-worker.js           the worker of the world route's heap (examples/physics-worker.ts)
 //   chunk-….js                  the code of each route, loaded when it is opened
 //   assets/                     the photographs, people, plants and animals of assets/, each loaded by the routes that show it
 //   logo.svg                    assets/logo.svg
@@ -31,7 +34,7 @@ mkdirSync(out, { recursive: true });
 
 execFileSync(
 	path.join(root, 'node_modules/.bin/esbuild'),
-	['browser-demo=examples/demo-site.ts', 'device-test/device-test=examples/device-test.ts', '--bundle', '--minify', '--splitting', '--format=esm', '--target=es2022', `--outdir=${out}`, '--log-level=warning'],
+	['browser-demo=examples/demo-site.ts', 'device-test/device-test=examples/device-test.ts', 'physics-worker=examples/physics-worker.ts', '--bundle', '--minify', '--splitting', '--format=esm', '--target=es2022', `--outdir=${out}`, '--log-level=warning'],
 	{ cwd: root, stdio: 'inherit' },
 );
 
@@ -53,7 +56,7 @@ const page = (prefix) =>
 		.replace('<html lang="en">', '<html lang="en" data-routes="path">');
 
 writeFileSync(path.join(out, 'index.html'), page('./'));
-const TOP = ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering', 'file-formats', 'particles', 'letters', 'splats'];
+const TOP = ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering', 'file-formats', 'particles', 'letters', 'splats', 'world', 'editor'];
 for (const id of TOP) {
 	const title = table.match(new RegExp(`id: '${id}',\\s*title: '([^']+)'`))?.[1];
 	if (!title) throw new Error(`build-site: found no route ${id} in examples/routes.ts; did it change shape?`);
@@ -85,5 +88,5 @@ for (const dir of ['people', 'places', 'nature']) cpSync(path.join(root, 'assets
 writeFileSync(path.join(out, '.nojekyll'), '');
 
 const size = (f) => `${(readFileSync(path.join(out, f)).length / 1024).toFixed(1)} KB`;
-const chunks = readdirSync(out).filter((f) => /^(?!browser-demo).*\.js$/.test(f));
+const chunks = readdirSync(out).filter((f) => /^(?!browser-demo|physics-worker).*\.js$/.test(f));
 console.log(`built dist/site: index.html (${size('index.html')}), ${TOP.map((d) => `${d}/`).join(', ')}, device-test/ (${size('device-test/device-test.js')}), ${routes.length} animation routes (${routes.map((r) => `animation/${r.id}/`).join(', ')}), 404.html, browser-demo.js (${size('browser-demo.js')}) and ${chunks.length} chunks (${(chunks.reduce((n, f) => n + readFileSync(path.join(out, f)).length, 0) / 1024).toFixed(1)} KB), logo.svg (${size('logo.svg')})`);

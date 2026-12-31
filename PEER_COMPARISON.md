@@ -4,7 +4,7 @@ This file collects how ather3d compares with other engines: first Three.js, Baby
 
 ## Three.js, Babylon.js and PlayCanvas
 
-Measured on 29 December 2026 with Three.js 0.188.0, Babylon.js 9.40.0 and PlayCanvas 2.25.0, in Chrome on a Mac.
+Measured on 29 and 30 December 2026 with Three.js 0.188.0, Babylon.js 9.40.0 and PlayCanvas 2.25.0, in Chrome on a Mac.
 
 ### Download
 
@@ -19,16 +19,20 @@ All JavaScript that the browser loads to draw the page, minified and gzipped (le
 
 ### Drawing
 
-Main-thread milliseconds a frame for 5,000 separate boxes that all turn, with 50 materials and no batching or instancing. Each number is the mean of two runs' medians over 250 frames; less is better:
+Main-thread milliseconds a frame for 5,000 separate boxes that all turn, without batching or instancing. Each number is the mean of two runs' medians over 250 frames; less is better:
 
 | | ather3d | Three.js | Babylon.js | PlayCanvas |
 | --- | ---: | ---: | ---: | ---: |
-| WebGL 2 | **3.9** | 4.5 | 10.0 | 4.0 |
-| WebGL 2, with shadows | **4.6** | 6.3 | 20.0 | 5.4 |
-| WebGPU | **3.4** | 9.8 | 19.0 | 3.6 |
-| WebGPU, with shadows | 4.9 | 17.3 | 39.2 | **3.8** |
+| 50 materials, WebGL 2 | **4.0** | 4.7 | 9.9 | 4.2 |
+| 50 materials, WebGL 2, with shadows | **4.4** | 5.9 | 17.5 | 5.0 |
+| 50 materials, WebGPU | **3.2** | 9.6 | 18.6 | 3.3 |
+| 50 materials, WebGPU, with shadows | 4.8 | 17.7 | 39.9 | **3.7** |
+| A material for each box, WebGL 2 | **4.9** | 7.2 | 11.9 | 6.8 |
+| A material for each box, WebGL 2, with shadows | **5.9** | 9.1 | 21.3 | 14.5 |
+| A material for each box, WebGPU | **5.1** | 10.3 | 20.4 | 5.8 |
+| A material for each box, WebGPU, with shadows | **6.9** | 18.9 | 41.4 | 8.3 |
 
-- All ran with their default settings, each engine's own loop timed the same way, and all drew nearly the same number of meshes (Babylon.js culled up to 4% of them, Three.js about 1,000 of the 5,000 shadow casters). ather3d and PlayCanvas are within the noise of each other without shadows.
+- All ran with their default settings, each engine's own loop timed the same way, and all drew nearly the same number of meshes (Babylon.js culled up to 4% of them, Three.js about 1,000 of the 5,000 shadow casters). With 50 materials and no shadows, ather3d and PlayCanvas are within the noise of each other. PlayCanvas's 14.5 ms varied most between runs (12.6 and 16.5).
 - Babylon.js has faster modes that an app can turn on, such as frozen materials, `compatibilityMode = false` and snapshot rendering on WebGPU. They were not used, and neither were render bundles in Three.js or `batchMeshes()` in ather3d.
 - Babylon.js was imported file by file, as its guide says. Its newer `pure` modules left out parts that this page needs; they would save about 15% at best.
 - This is time on the main thread, not on the GPU, on one machine, with small scenes. It says nothing about phones.
@@ -50,25 +54,26 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 | Screen-space reflections, motion blur | Yes | Add-on | Yes | No |
 | File formats beyond glTF | OBJ, STL, FBX, USD, Collada, 3DM, STEP, IFC and about 20 more | Dozens, as add-ons | OBJ, STL, FBX, USD, splats | OBJ, splats |
 | Gaussian splats | Yes | Add-on, `WebGPURenderer` only | Yes | Yes |
-| Physics | **No** (particles collide) | Add-on for Rapier, Jolt, Ammo | Yes, Havok | Yes, Ammo |
-| Positional audio | **No** | Yes | Yes | Yes |
-| Inverse kinematics | **No** | Add-on | Yes | No |
-| Global illumination or light baking | **No** (light probes) | Add-on | Yes | Lightmapper, probe volumes |
-| Order-independent transparency | **No** | Add-on, WebGPU | Yes | No |
-| Occlusion culling | **No** | WebGPU queries | Yes | No |
-| Solids cut or joined (CSG) | **No** | No | Yes | No |
-| Navigation meshes | **No** | No | Yes, Recast | No |
-| Compute shaders of your own | **No** | Yes, WebGPU | Yes, WebGPU | Yes, WebGPU |
-| Visual editor | **No** | Yes | Yes | Yes, its main strength |
+| Physics | Yes, its own (about 1,000 moving bodies on the page, 2,000 in a worker) | Add-on for Rapier, Jolt, Ammo | Yes, Havok | Yes, Ammo |
+| Cars, cloth | Yes, both | No helpers of its own | Cloth, with Ammo | Cars, as a script for Ammo |
+| Positional audio | Yes | Yes | Yes | Yes |
+| Inverse kinematics | Yes | Add-on | Yes | No |
+| Global illumination or light baking | Both: light from moving lamps bounces live; baking in the page | Add-on | Yes | Lightmapper, probe volumes |
+| Order-independent transparency | Yes, WebGPU and WebGL 2 | Add-on, WebGPU | Yes | No |
+| Occlusion culling | Yes, WebGPU and WebGL 2 | WebGPU queries | Yes | No |
+| Solids cut or joined (CSG) | Yes | No | Yes | No |
+| Navigation meshes and crowds | Yes | No | Yes, Recast | No |
+| Compute shaders of your own | Yes, WebGPU | Yes, WebGPU | Yes, WebGPU | Yes, WebGPU |
+| Visual editor | Yes, for scenes, scripts and keyframes; for teams on a server of your own | Yes | Yes | Yes, its main strength: online, for teams, hosted |
 
 ### Which to pick
 
-- **ather3d** where the download matters and glTF models, lights, animation, effects and text are enough: product pages, embeds, data views.
+- **ather3d** where the download matters and one library should do: product pages, embeds, data views, small games.
 - **Three.js** for the biggest community, the most examples and file formats, and React Three Fiber.
-- **Babylon.js** for a whole game or simulation engine in one package: physics, audio, navigation, node editors and an inspector.
-- **PlayCanvas** for teams who build games in an online editor, and for its tools around Gaussian splats, such as SuperSplat.
+- **Babylon.js** for a whole game or simulation engine in one package: Havok physics for thousands of moving bodies, node editors and an inspector.
+- **PlayCanvas** for teams who build games in an online editor that someone else hosts, with accounts and versions, and for its tools around Gaussian splats, such as SuperSplat.
 
-ather3d is also much younger than the other three: version 0.12, and tested on few devices so far: a Mac, a Windows laptop (Intel UHD Graphics 620), an Android phone (Adreno 750) and an iPhone. Every check passes on all four, on WebGPU and WebGL 2.
+ather3d is also much younger than the other three: version 0.13, and tested on few devices so far: a Mac, a Windows laptop (Intel UHD Graphics 620), an Android phone (Adreno 750) and an iPhone. Every check of 0.12.1 passes on all four, on WebGPU and WebGL 2; those of baked and live light, order-independent transparency, occlusion culling, compute shaders and the editor, which came later, have run on the Mac (Chrome, Edge and Safari's engine on both, Firefox on WebGL 2) and on an Android emulator (WebGL 2), but not yet on the phones and the laptop.
 
 ## Size and speed against Three.js
 
@@ -85,14 +90,15 @@ Drawing 5,000 separate boxes that all turn, main-thread milliseconds per frame (
 | --- | ---: | ---: | ---: | ---: |
 | 50 materials | 2.4 | **2.1** | 9.9 | **2.3** |
 | 50 materials, with shadows | 4.5 | **2.7** | 11.7 | **3.7** |
-| A material for each box | **4.3** | 5.9 | 10.8 | **7.6** |
+
+With a material for each box, see [Drawing](#drawing) above.
 
 How to read these numbers:
 - **Bundle size:** (the tables at the top) ather3d is smaller largely because it does less (see [Not supported yet](FEATURES.md#not-supported-yet)). The comparison is the same scene, not the same feature set.
 - **Raycasting:** against `three-mesh-bvh`, which is what most production Three.js apps use, ather3d is about 1.2–2.1× faster per ray and about 1.3× faster to build. Both report the same nearest hit on all 1,001 test rays. The core `Raycaster` row is included because it is Three.js's default, but it scans every triangle.
 - **Picking lines and points:** ather3d picks them through the same BVH as triangles, in O(log n) per ray. Three.js tests every segment or point of each object whose bounding sphere the ray meets, so each ray that reaches a 100,000-point cloud there tests all 100,000 points.
 - **Scene updates:** ather3d only visits the path from each moved node to the root (12 nodes here). `updateMatrixWorld()` visits all 10,001 by design.
-- **Drawing:** Three.js uses `WebGLRenderer` and `WebGPURenderer`. With a different material on every mesh, ather3d is still slower than `WebGLRenderer`. These three rows are not part of `audit:bench-vs-three`.
+- **Drawing:** Three.js uses `WebGLRenderer` and `WebGPURenderer`. These two rows are not part of `audit:bench-vs-three`.
 - **Variance:** timings are medians and vary by roughly ±20% between runs.
 
 To reproduce them:

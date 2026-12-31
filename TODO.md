@@ -11,6 +11,20 @@ The device test page (`/device-test/`) passes in desktop Chrome, Safari and Fire
 - [ ] **Android emulator.** WebGL 2 with `-gpu swangle` and Chrome's `--disable-gpu-watchdog`, by stage: "lights and materials" passes but for one mesh-particle check (4 of 169 points differ, 3 allowed), "deferred lighting" passes. The whole suite in one go crashed Chrome's GPU process there.
 - [x] **Windows.** Every check passes in Chrome 159 with an Intel UHD Graphics 620 (2026-12-30): WebGPU 346 of 346, WebGL 2 (through Direct3D 11) 348 of 348, in 465 seconds. No NVIDIA or AMD card, and no Firefox on Windows, tried yet.
 
+- [ ] **The checks added after 0.12.1** (order-independent transparency, occlusion culling, baked and live light, compute shaders, the editor and its tools) have passed on a Mac (Chrome, Edge and WebKit on both, Firefox on WebGL 2, which has no WebGPU without a window) and in Chrome on the Android emulator (WebGL 2, all 26). The iPhone simulator passed the first 14 and then crashed in its own JavaScript engine. Run the device test again on the Android phone, the iPhone and the Windows laptop.
+
+## Worlds
+
+- [x] **Cloth that keeps out of itself**, and that lies on `mesh()` shapes.
+- [x] **Physics off the main thread**, in a worker, for thousands of moving bodies.
+- [x] **Live light that sees moving meshes**, and that thin walls and roofs hold back.
+- [x] **Working together in the editor**, and a server for it.
+- [ ] **More than one grid of live light** in a scene.
+- [ ] **Physics as fast as Havok's.** A step is about four times slower.
+- [ ] **Accounts and versions** on the editor's server.
+- [ ] **Timeline curves** in the editor: `keyTool()` moves in straight lines between keys.
+- [ ] **Baking on the GPU**, by a compute shader where there is WebGPU: minutes become seconds.
+
 ## Post-processing
 
 - [ ] **Reflections on see-through materials that write no depth.** Glass without `useRefraction()`, and blended materials without `depthWrite: true`, mirror only the environment and the reflection probes, not what is on screen.

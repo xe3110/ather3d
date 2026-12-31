@@ -71,7 +71,7 @@ export async function runAgentCodeModeGrid(log: (line: string) => void = () => {
 	log(`execute_codemode description carries the SDK stub: ${codemode?.description.length ?? 0} chars`);
 
 	const naive = await call<CodeModeResult>('execute_codemode', { code: NAIVE_SCRIPT, dryRun: true });
-	log(`\n[dry run · naive] ok=${naive.ok} ${JSON.stringify(naive.result)} (mutations=${naive.diff.mutations.length}, typechecked=${naive.typechecked})`);
+	log(`\n[dry run · naive] ok=${naive.ok} ${JSON.stringify(naive.result)} (mutations=${naive.diff.mutations.length + (naive.diff.omitted ?? 0)}, typechecked=${naive.typechecked})`);
 
 	const instancedDryRun = await call<CodeModeResult>('execute_codemode', { code: INSTANCED_SCRIPT, dryRun: true });
 	log(`[dry run · instanced] ok=${instancedDryRun.ok} ${JSON.stringify(instancedDryRun.result)} drawCallDelta=${instancedDryRun.metrics.drawCallDelta} gpuMemoryDelta≈${instancedDryRun.metrics.gpuMemoryDelta} B`);

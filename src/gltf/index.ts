@@ -291,6 +291,7 @@ interface GLTFNode {
 	readonly rotation?: [number, number, number, number];
 	readonly scale?: [number, number, number];
 	readonly matrix?: readonly number[];
+	readonly extras?: Record<string, unknown>;
 	readonly extensions?: {
 		readonly KHR_lights_punctual?: { readonly light: number };
 		readonly EXT_mesh_gpu_instancing?: { readonly attributes: Readonly<Record<string, number>> };
@@ -1213,6 +1214,7 @@ export async function loadGLTF(
 				quaternion: quat,
 				scale,
 			}));
+			if (nDef.extras) nodeByIndex.get(ni)!.extras = nDef.extras;
 		}
 
 		if ((doc.skins?.length ?? 0) > 0 || gltfMeshes.some((m) => m.primitives.some((p) => (p.targets?.length ?? 0) > 0))) useMeshDeformation();

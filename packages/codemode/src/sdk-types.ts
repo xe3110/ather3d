@@ -46,6 +46,20 @@ export interface LightInfo {
 	/** reflection: captured again every frame, so its reflections follow the scene (costly). */
 	live?: boolean;
 }
+export interface Bounds { min: Vec3; max: Vec3 }
+
+/**
+ * Makes a node a physics body (ather3d/physics), fitted to its mesh. 'moving' (default) falls, 'fixed' stays, 'driven' goes where its node
+ * is put. Shape by default: ball for spheres, box for boxes, the triangles if fixed, else the tightest convex solid. mass in kg.
+ */
+export interface Body {
+	kind?: 'moving' | 'fixed' | 'driven';
+	shape?: 'box' | 'ball' | 'cylinder' | 'capsule' | 'hull' | 'mesh';
+	size?: Vec3; mass?: number; density?: number; friction?: number; bounce?: number; drag?: number; spinDrag?: number; gravity?: number;
+	upright?: boolean; sensor?: boolean; velocity?: Vec3; spin?: Vec3;
+}
+/** at / to / axis in world space. rope: max; spring: length, swings a second, damping 0..1; hinge / slide: min, max, and a motor's speed and strength. */
+export interface JointInit { kind?: 'ball' | 'hinge' | 'slide' | 'fixed' | 'rope' | 'spring'; at?: Vec3; to?: Vec3; axis?: Vec3; min?: number; max?: number; length?: number; swings?: number; damping?: number; speed?: number; strength?: number; collide?: boolean }
 export interface CameraInfo { fovDeg: number; near: number; far: number }
 
 /** Read-only snapshot of a node; re-read via scene.get(id) after updates. */
@@ -62,12 +76,17 @@ export interface NodeRef {
 	readonly mesh: MeshInfo | null;
 	readonly light: LightInfo | null;
 	readonly camera: CameraInfo | null;
+	readonly body: Body | null;
+	/** Plain data kept with the node. `extras.scripts` ([{ name, values }]) are the scripts ather3d/scripts runs on it. */
+	readonly extras: Record<string, unknown>;
+	/** World box of its mesh, as moved by this script; null without one, or where it isn't known until applied (joined solids). */
+	readonly bounds: Bounds | null;
 }
 
 export interface Instance { position: Vec3; quaternion?: Quat; scale?: Vec3 }
 /** `instances` → ONE instanced draw call for all copies (prefer over many nodes). */
 export interface MeshInit { geometry: string; material: string; castShadow?: boolean; receiveShadow?: boolean; instances?: Instance[] }
-/** `kind` defaults to the current light's kind, else 'directional'. Max 8 direct lights are shaded. */
+/** `kind` defaults to the current light's kind, else 'directional'. Past 8 direct lights, the app needs useClusteredLighting(). */
 export type LightInit = Partial<LightInfo>;
 export interface CameraInit { fovDeg?: number; near?: number; far?: number }
 
@@ -83,9 +102,11 @@ export interface NodeInit {
 	mesh?: MeshInit;
 	light?: LightInit;
 	camera?: CameraInit;
+	body?: Body;
+	extras?: Record<string, unknown>;
 }
 
-/** Partial update; mesh/light/camera fields merge into the current values. `mesh: null` detaches. */
+/** Partial update; mesh/light/camera fields merge into the current values. `mesh: null` detaches, `body: null` too; an extras key set to null goes. */
 export interface NodeUpdate {
 	parent?: string | NodeRef;
 	position?: Vec3;
@@ -95,7 +116,18 @@ export interface NodeUpdate {
 	mesh?: Partial<MeshInit> | null;
 	light?: LightInit;
 	camera?: CameraInit;
+	body?: Body | null;
+	extras?: Record<string, unknown>;
 }
+
+/** transparency 'any-order': crossing see-through surfaces look right. occlusion: skip meshes hidden behind others. liveLight: bounced light in a box, null = off. */
+export interface View {
+	transparency?: 'sorted' | 'any-order';
+	occlusion?: boolean | { triangles: number };
+	liveLight?: { min: Vec3; max: Vec3; spacing?: number; rays?: number; budget?: number; sky?: Vec3 } | null;
+}
+export interface RayHit { hit: boolean; nodeId?: string; name?: string; distance?: number; point?: Vec3; normal?: Vec3 | null; instanceIndex?: number | null }
+export interface Simulated { seconds: number; atRest: boolean; moved: string[]; touches: { a: string; b: string; at: Vec3; speed: number; time: number }[] }
 
 export interface SceneApi {
 	readonly root: NodeRef;
@@ -108,9 +140,50 @@ export interface SceneApi {
 	update(node: string | NodeRef, patch: NodeUpdate): NodeRef;
 	/** Detaches node + subtree (undoable). */
 	remove(node: string | NodeRef): void;
+	/** Joins two bodies, or one to the world (b null). Returns the joint's id. */
+	join(a: string | NodeRef, b: string | NodeRef | null, joint?: JointInit): string;
+	/** Takes a joint away. */
+	unjoin(id: string): void;
+	view(patch: View): void;
+	// Ask the live scene, this script's edits included (also in dry runs). Send many at once with Promise.all.
+	/** The nearest mesh along a ray. */
+	ray(origin: Vec3, direction: Vec3, maxDistance?: number): Promise<RayHit>;
+	/** The shortest walk for someone of this size: its corners, or null. */
+	path(from: Vec3, to: Vec3, walker?: { radius?: number; height?: number; step?: number; slope?: number }): Promise<Vec3[] | null>;
+	/** Lets the bodies fall and settle (default 5 s, or until all rest) and leaves their nodes where they end. Meshes that are no bodies stand still, unless loose. */
+	simulate(options?: { seconds?: number; gravity?: Vec3; loose?: boolean; push?: { node: string | NodeRef; impulse: Vec3; at?: Vec3 }[] }): Promise<Simulated>;
+	/** Bends the `bones` nodes above `node` (default 2) so that it is at `target`. Returns how far off it stays. */
+	reach(node: string | NodeRef, target: Vec3, options?: { bones?: number; pole?: Vec3 }): Promise<number>;
+	/** Turns the node so that its axis (default +Z) points at target. */
+	aim(node: string | NodeRef, target: Vec3, options?: { axis?: Vec3; max?: number }): Promise<void>;
 }
 
-export interface MaterialParams { baseColor: RGBA; metallic: number; roughness: number; castsShadow: boolean }
+export interface MaterialParams {
+	baseColor: RGBA; metallic: number; roughness: number; castsShadow: boolean;
+	/** Default 'pbr'. Clearcoat, sheen, glass (transmission), iridescence and anisotropy need 'physical'. */
+	shading?: 'pbr' | 'physical' | 'lambert' | 'phong' | 'toon' | 'unlit' | 'skin';
+	/** Linear RGB it glows with. */
+	emissiveFactor?: Vec3;
+	alphaMode?: 'opaque' | 'mask' | 'blend'; alphaCutoff?: number; doubleSided?: boolean;
+	receiveShadows?: boolean; depthTest?: boolean; depthWrite?: boolean; fog?: boolean; toneMapped?: boolean; envMapIntensity?: number; normalScale?: number;
+	specularColor?: Vec3; specularFactor?: number; shininess?: number; toonSteps?: number; rimStrength?: number;
+	clearcoat?: number; clearcoatRoughness?: number; sheen?: number; sheenColor?: Vec3; sheenRoughness?: number; scatterColor?: Vec3;
+	ior?: number; transmission?: number; thickness?: number; attenuationDistance?: number; attenuationColor?: Vec3;
+	iridescence?: number; iridescenceIOR?: number; anisotropy?: number; anisotropyRotation?: number; dispersion?: number;
+}
+/** Sizes in units, angles in radians. Planes and discs face +Z; cylinders, cones, capsules and lathes stand along Y. Capsule height is its straight part. */
+export type Shape =
+	| { primitive: 'plane'; width?: number; height?: number; widthSegments?: number; heightSegments?: number }
+	| { primitive: 'disc'; radius?: number; innerRadius?: number; segments?: number }
+	| { primitive: 'cylinder'; radiusTop?: number; radiusBottom?: number; height?: number; radialSegments?: number; heightSegments?: number; openEnded?: boolean }
+	| { primitive: 'cone'; radius?: number; height?: number; radialSegments?: number; heightSegments?: number; openEnded?: boolean }
+	| { primitive: 'torus'; radius?: number; tube?: number; radialSegments?: number; tubularSegments?: number }
+	| { primitive: 'capsule'; radius?: number; height?: number; capSegments?: number; radialSegments?: number }
+	| { primitive: 'lathe'; points: [radius: number, height: number][]; segments?: number; arc?: number }
+	| { primitive: 'tube'; path: Vec3[]; radius?: number; radialSegments?: number; closed?: boolean }
+	| { primitive: 'extrude'; outline: [number, number][]; depth?: number; holes?: [number, number][][]; bevel?: number };
+/** A geometry id, placed around the first; or a node, whose mesh counts where it is now. */
+export type Solid = string | NodeRef | { geometry: string; position?: Vec3; quaternion?: Quat; scale?: Vec3 };
 export interface ResourceInfo {
 	readonly id: string;
 	readonly kind: 'geometry' | 'material';
@@ -126,6 +199,11 @@ export interface AssetsApi {
 	/** Returns a geometry id. */
 	box(size?: number, label?: string): string;
 	sphere(radius?: number, widthSegments?: number, heightSegments?: number, label?: string): string;
+	shape(shape: Shape, label?: string): string;
+	/** Closed solids joined, cut out of the first, or what they share: a geometry in the first one's space. */
+	join(first: Solid, others: Solid[], label?: string): string;
+	cut(first: Solid, others: Solid[], label?: string): string;
+	common(first: Solid, others: Solid[], label?: string): string;
 	/** Returns a material id. */
 	pbr(params?: Partial<MaterialParams> & { label?: string }): string;
 	updateMaterial(id: string, patch: Partial<MaterialParams>): void;

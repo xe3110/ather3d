@@ -2,13 +2,13 @@
 // render targets, post-processing and WebXR at /rendering/, other programs' files at /file-formats/, /particles/, solid /letters/, Gaussian /splats/, a meadow with animals at /nature/, and one route per animation feature at /animation/<id>/.
 // The built site (npm run build:site) has a page at each route's path. The page in examples/ has no paths of
 // its own, so there the route comes from ?demo=<id> instead. Each route's code and files load when it is opened.
-import { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, type AnimationDemoId } from './routes.ts';
+import { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO, type AnimationDemoId } from './routes.ts';
 import type { DemoUI } from './stage.ts';
 
-export { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO } from './routes.ts';
+export { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO } from './routes.ts';
 
 /** Routes with a page of their own at the site's top level (the others are under animation/). */
-const TOP_DEMOS = [NATURE_DEMO, PRIMITIVES_DEMO, SHAPES_DEMO, LARGE_DEMO, RENDERING_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO] as const;
+const TOP_DEMOS = [NATURE_DEMO, PRIMITIVES_DEMO, SHAPES_DEMO, LARGE_DEMO, RENDERING_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO] as const;
 type TopId = (typeof TOP_DEMOS)[number]['id'];
 type RouteId = AnimationDemoId | TopId;
 const TOP: readonly TopId[] = TOP_DEMOS.map((d) => d.id);
@@ -212,6 +212,13 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 		particles: async () => (await import('./particles-demo.ts')).mountParticlesDemo(canvas, preferred, ui),
 		letters: async () => (await import('./letters-demo.ts')).mountLettersDemo(canvas, preferred, ui),
 		splats: async () => (await import('./splats-demo.ts')).mountSplatsDemo(canvas, preferred, ui),
+		world: async () => (await import('./world-demo.ts')).mountWorldDemo(canvas, preferred, ui),
+		editor: async () => {
+			// Its own panels take the place of the page's.
+			page.panel.hidden = page.status.parentElement!.hidden = true;
+			page.status.parentElement!.style.display = 'none';
+			return (await import('./editor-demo.ts')).mountEditorDemo(canvas, preferred);
+		},
 	};
 	const demo = isTop(id) ? await mounts[id]() : await (await import('./animation-demos.ts')).mountAnimationDemo(canvas, id, preferred, ui);
 	page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;

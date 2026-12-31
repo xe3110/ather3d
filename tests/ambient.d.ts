@@ -24,3 +24,23 @@ declare module 'node:zlib' {
 declare module 'node:fs' {
 	export function readFileSync(path: URL, encoding: 'utf8'): string;
 }
+
+declare module 'node:fs/promises' {
+	export function mkdtemp(prefix: string): Promise<string>;
+	export function mkdir(path: string, options: { recursive: true }): Promise<unknown>;
+	export function readdir(path: string): Promise<string[]>;
+	export function rm(path: string, options: { recursive: true }): Promise<void>;
+	export function writeFile(path: string, text: string): Promise<void>;
+}
+
+declare module 'node:net' {
+	export function connect(port: number, host: string, ready: () => void): { write(text: string): void; destroy(): void; on(event: string, f: (b: { toString(encoding: string): string }) => void): void };
+}
+
+declare module 'node:os' {
+	export function tmpdir(): string;
+}
+
+declare module 'node:path' {
+	export function join(...parts: string[]): string;
+}

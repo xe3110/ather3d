@@ -1077,6 +1077,8 @@ export class SceneNode implements Disposable {
 
 	parent: SceneNode | null = null;
 	layerMask: bigint;
+	/** Whatever else the app knows about it. glTF files keep it (`extras`), so it should be plain JSON. */
+	declare extras?: Record<string, unknown>;
 	visible: boolean;
 	attachment: NodeAttachment | null = null;
 

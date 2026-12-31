@@ -54,6 +54,18 @@ export const SPLATS_DEMO = {
 	blurb: 'A tree in blossom and a galaxy made of soft ellipsoids, and your own SPZ, PLY, SPLAT or KSPLAT captures.',
 } as const;
 
+export const WORLD_DEMO = {
+	id: 'world',
+	title: 'Physics, paths, light & more',
+	blurb: 'A wall to knock down with sound from where it falls, a heap of 2,000 things worked out in a worker, a car to drive, cloth, walkers and crowds that find their way, an arm that reaches, rooms lit by baked and by live bouncing light, solids cut from one another, crossing panes of glass, and water moved by a compute shader.',
+} as const;
+
+export const EDITOR_DEMO = {
+	id: 'editor',
+	title: 'Visual editor',
+	blurb: 'A small scene to change by hand: move, turn and scale things, edit materials and lights, add shapes, pictures and .glb files, cut solids, set keyframes, play scripts, undo, and save. Open it in two tabs to change one scene in both.',
+} as const;
+
 export const ANIMATION_DEMOS = [
 	{ id: 'three-import', title: 'Three.js import', blurb: 'A Three.js skinned mesh, morph targets and clips, brought over by importThreeScene() and importThreeAnimations().' },
 	{ id: 'object-group', title: 'Object group', blurb: 'One clip and one action driving a whole crowd (Three.js AnimationObjectGroup), with groupClip() and retargetClip().' },

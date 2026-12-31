@@ -1,6 +1,6 @@
 {
   "name": "ather3d",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
   "type": "module",
   "sideEffects": false,
@@ -103,6 +103,46 @@
       "types": "./dist/lib/postprocessing/index.d.ts",
       "import": "./dist/lib/postprocessing/index.js"
     },
+    "./physics": {
+      "types": "./dist/lib/physics/index.d.ts",
+      "import": "./dist/lib/physics/index.js"
+    },
+    "./ik": {
+      "types": "./dist/lib/ik/index.d.ts",
+      "import": "./dist/lib/ik/index.js"
+    },
+    "./nav": {
+      "types": "./dist/lib/nav/index.d.ts",
+      "import": "./dist/lib/nav/index.js"
+    },
+    "./audio": {
+      "types": "./dist/lib/audio/index.d.ts",
+      "import": "./dist/lib/audio/index.js"
+    },
+    "./bake": {
+      "types": "./dist/lib/bake/index.d.ts",
+      "import": "./dist/lib/bake/index.js"
+    },
+    "./compute": {
+      "types": "./dist/lib/compute/index.d.ts",
+      "import": "./dist/lib/compute/index.js"
+    },
+    "./solids": {
+      "types": "./dist/lib/solids/index.d.ts",
+      "import": "./dist/lib/solids/index.js"
+    },
+    "./host": {
+      "types": "./dist/lib/host/index.d.ts",
+      "import": "./dist/lib/host/index.js"
+    },
+    "./scripts": {
+      "types": "./dist/lib/scripts/index.d.ts",
+      "import": "./dist/lib/scripts/index.js"
+    },
+    "./editor": {
+      "types": "./dist/lib/editor/index.d.ts",
+      "import": "./dist/lib/editor/index.js"
+    },
     "./xr": {
       "types": "./dist/lib/xr/index.d.ts",
       "import": "./dist/lib/xr/index.js"
@@ -125,10 +165,10 @@
     "check:gpu": "node scripts/check-gpu.mjs",
     "check:gpu:software": "node scripts/check-gpu.mjs --software",
     "test": "npm run test:core && npm run test:companions && node scripts/check-independence.mjs && node scripts/check-isolation.mjs",
-    "test:core": "esbuild tests/ather3d.test.ts --bundle --platform=node --format=esm --outfile=dist/ather3d.test.mjs && node --test dist/ather3d.test.mjs",
-    "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/companions.test.mjs --log-level=warning && node --test --test-concurrency=1 dist/companions.test.mjs",
+    "test:core": "esbuild tests/ather3d.test.ts tests/world.test.ts tests/more.test.ts tests/share.test.ts --bundle --platform=node --format=esm --outdir=dist --out-extension:.js=.mjs && node --test dist/ather3d.test.mjs dist/world.test.mjs dist/more.test.mjs dist/share.test.mjs",
+    "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts packages/mcp/test/abilities.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outdir=dist --out-extension:.js=.mjs --log-level=warning && node --test dist/companions.test.mjs dist/abilities.test.mjs",
     "bundle:cube": "esbuild examples/minimal-pbr-cube.ts --bundle --minify --splitting --format=esm --target=es2022 --outdir=dist/cube --entry-names=[name].min",
-    "build:demo": "esbuild browser-demo=examples/demo-site.ts device-test=examples/device-test.ts --bundle --minify --splitting --format=esm --target=es2022 --outdir=dist",
+    "build:demo": "esbuild browser-demo=examples/demo-site.ts device-test=examples/device-test.ts physics-worker=examples/physics-worker.ts --bundle --minify --splitting --format=esm --target=es2022 --outdir=dist",
     "build:site": "node scripts/build-site.mjs",
     "example:agent": "esbuild examples/agent-codemode-grid.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outfile=dist/agent-codemode-grid.mjs --log-level=warning && node dist/agent-codemode-grid.mjs",
     "mcp": "npm run build:mcp && node dist/mcp-cli.mjs",

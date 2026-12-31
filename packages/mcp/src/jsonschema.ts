@@ -30,6 +30,13 @@ const typeOf = (v: unknown): JsonType => {
 	return typeof v as JsonType;
 };
 
+/** Whether `value` is of the schema's type, and has its fixed values. */
+const fits = (schema: JsonSchema, value: unknown): boolean => {
+	const actual = typeOf(value);
+	if (schema.type !== undefined && ![schema.type].flat().some((t) => t === actual || (t === 'number' && actual === 'integer'))) return false;
+	return actual !== 'object' || Object.entries(schema.properties ?? {}).every(([k, p]) => p.const === undefined || (value as Record<string, unknown>)[k] === p.const);
+};
+
 /** Returns human-readable violations (empty when valid). */
 export function validate(schema: JsonSchema, value: unknown, at = '$'): string[] {
 	const errors: string[] = [];
@@ -69,13 +76,14 @@ export function validate(schema: JsonSchema, value: unknown, at = '$'): string[]
 			else if (typeof schema.additionalProperties === 'object') errors.push(...validate(schema.additionalProperties, v, `${at}.${key}`));
 		}
 	}
-	if (schema.oneOf) {
-		const results = schema.oneOf.map((s) => validate(s, value, at));
-		const passing = results.filter((r) => r.length === 0).length;
-		if (passing !== 1) {
-			errors.push(passing === 0 ? `${at}: matches none of the allowed shapes (${results.map((r) => r[0]).join(' / ')})` : `${at}: ambiguous (matches ${passing} shapes)`);
-		}
+	const shapes = schema.oneOf ?? schema.anyOf;
+	if (shapes) {
+		const results = shapes.map((s) => validate(s, value, at)), passing = results.filter((r) => r.length === 0).length;
+		if (!passing) {
+			// The one that was meant, by its type and `kind`: what is wrong with it says more than that nothing fits.
+			const meant = results.filter((_, i) => fits(shapes[i]!, value));
+			errors.push(...(meant.length === 1 ? meant[0]! : [`${at}: matches none of the allowed shapes (${results.map((r) => r[0]).join(' / ')})`]));
+		} else if (schema.oneOf && passing > 1) errors.push(`${at}: ambiguous (matches ${passing} shapes)`);
 	}
-	if (schema.anyOf && !schema.anyOf.some((s) => validate(s, value, at).length === 0)) errors.push(`${at}: matches none of the allowed shapes`);
 	return errors;
 }
