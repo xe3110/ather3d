@@ -18,6 +18,7 @@ npm-debug.log*
 .npm/
 .eslintcache
 coverage/
+PLAN.md
 
 # Environment and secrets
 .env

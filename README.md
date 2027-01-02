@@ -108,6 +108,10 @@ See [Tree-shaking](FEATURES.md#tree-shaking) for what each feature adds to a bun
 
 The companion packages `@ather3d/mcp`, `@ather3d/codemode` and `@ather3d/devtools-bridge` let AI agents inspect, profile and edit a live scene. They never add bytes to `ather3d` itself. See [DEVTOOLS_MCP_CODEMODE.md](DEVTOOLS_MCP_CODEMODE.md).
 
+[![ather3d MCP server on Glama](https://glama.ai/mcp/servers/xe3110/ather3d/badges/score.svg)](https://glama.ai/mcp/servers/xe3110/ather3d)
+
+The server is [listed on Glama](https://glama.ai/mcp/servers/xe3110/ather3d).
+
 For agents that write code with ather3d, [llms.txt](llms.txt) is a short guide with links, and [llms-full.txt](llms-full.txt) holds all the documentation in one file.
 
 ## Developing
