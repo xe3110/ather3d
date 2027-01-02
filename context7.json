@@ -1,0 +1,39 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "ather3d",
+  "description": "Zero-dependency, tree-shakeable TypeScript 3D engine for the web: WebGPU and WebGL 2, glTF, CAD and Gaussian splat files, physics, post-processing and WebXR.",
+  "folders": [
+    "packages"
+  ],
+  "excludeFolders": [
+    "node_modules",
+    "dist",
+    "upstream",
+    "benchmarks",
+    "tests"
+  ],
+  "excludeFiles": [
+    "ATHER3D_ARCHITECTURE.md",
+    "COMPETITIVE_ANALYSIS.md",
+    "COMPLETE_FEATURE_INVENTORY.md",
+    "ENGINEERING_AUDIT.md",
+    "FEATURE_GAP_ANALYSIS.md",
+    "IMPLEMENTATION_REPORT.md",
+    "INNOVATION_ROADMAP.md",
+    "PLAN.md",
+    "TODO.md",
+    "UPSTREAM_PR_CANDIDATES.md",
+    "CREDITS.md",
+    "llms.txt",
+    "llms-full.txt"
+  ],
+  "rules": [
+    "Import from the subpath that has the feature (`ather3d/core`, `ather3d/renderer`, `ather3d/physics`, …). Each optional feature is its own module and adds nothing to an app that does not import it.",
+    "Pick the backend yourself: `new WebGPUBackend(canvas)` or `new WebGL2Backend(canvas)`. There is no silent fallback; test `'gpu' in navigator` first. `HeadlessMockBackend` draws nothing and is for Node and tests.",
+    "`await renderer.init()` before uploading geometry or rendering. Call `useStencil()` before it.",
+    "A scene is made of `SceneNode`s with one `attachment` each (`kind: 'mesh'`, `'camera'`, `'directional-light'`, …). Colors are linear RGB, angles are radians, and +Y is up.",
+    "Set the canvas size in device pixels yourself, and pass the aspect ratio to `renderer.render(scene, camera, aspect)` every frame.",
+    "GPU resources are reference-counted. When done, call `.release()` on geometry and material handles and `.dispose()` on controls, the scene and the renderer, or declare them all with `using`.",
+    "ather3d is not Three.js: names and behavior differ. COMING_FROM_THREEJS.md maps them, and `importThreeScene()` converts a whole scene."
+  ]
+}

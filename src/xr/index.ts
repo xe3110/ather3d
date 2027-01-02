@@ -232,7 +232,7 @@ export class WebXRManager implements Disposable {
 		if (this._session) await this.exitSession();
 		this._session = session;
 
-		const backend = this.renderer.backend as unknown as { kind: string; _device?: unknown; _format?: string };
+		const backend = this.renderer.backend as unknown as { kind: string; _device?: unknown; _format?: string; _stencil?: string };
 		if (backend.kind === 'webgpu' && !options.baseLayer) {
 			const Ctor = (globalThis as unknown as { XRGPUBinding?: new (s: XRSessionLike, device: unknown) => XRGPUBindingLike }).XRGPUBinding;
 			const binding = options.gpuBinding ?? (Ctor && backend._device ? new Ctor(session, backend._device) : null);
@@ -241,8 +241,8 @@ export class WebXRManager implements Disposable {
 				await session.end();
 				throw new Error('ather3d/xr: this browser has no WebXR/WebGPU binding (XRGPUBinding); use the WebGL 2 backend for XR here');
 			}
-			// The canvas format, which the renderer's pipelines draw in; depth32float as theirs.
-			const gpuLayer = binding.createProjectionLayer({ colorFormat: backend._format ?? 'bgra8unorm', depthStencilFormat: 'depth32float' });
+			// The canvas format, which the renderer's pipelines draw in; depth as theirs, too.
+			const gpuLayer = binding.createProjectionLayer({ colorFormat: backend._format ?? 'bgra8unorm', depthStencilFormat: backend._stencil ?? 'depth32float' });
 			this._gpu = { binding, layer: gpuLayer, depth: null };
 			session.updateRenderState?.({
 				layers: [gpuLayer],
@@ -256,10 +256,10 @@ export class WebXRManager implements Disposable {
 		let layer = options.baseLayer ?? session.renderState?.baseLayer ?? null;
 		if (!layer && this.renderer.backend.kind === 'webgl2') {
 			const gl = (this.renderer.backend as unknown as { _gl?: WebGL2RenderingContext & { makeXRCompatible?(): Promise<void> } })._gl;
-			const XRWebGLLayerCtor = (globalThis as unknown as { XRWebGLLayer?: new (s: XRSessionLike, ctx: WebGL2RenderingContext) => XRWebGLLayerLike }).XRWebGLLayer;
+			const XRWebGLLayerCtor = (globalThis as unknown as { XRWebGLLayer?: new (s: XRSessionLike, ctx: WebGL2RenderingContext, init?: object) => XRWebGLLayerLike }).XRWebGLLayer;
 			if (gl && XRWebGLLayerCtor) {
 				if (typeof gl.makeXRCompatible === 'function') await gl.makeXRCompatible();
-				layer = new XRWebGLLayerCtor(session, gl);
+				layer = new XRWebGLLayerCtor(session, gl, { stencil: !!backend._stencil });
 			}
 		}
 		if (!layer) {

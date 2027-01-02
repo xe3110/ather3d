@@ -13,6 +13,8 @@ The device test page (`/device-test/`) passes in desktop Chrome, Safari and Fire
 
 - [ ] **The checks added after 0.12.1** (order-independent transparency, occlusion culling, baked and live light, compute shaders, the editor and its tools) have passed on a Mac (Chrome, Edge and WebKit on both, Firefox on WebGL 2, which has no WebGPU without a window) and in Chrome on the Android emulator (WebGL 2, all 26). The iPhone simulator passed the first 14 and then crashed in its own JavaScript engine. Run the device test again on the Android phone, the iPhone and the Windows laptop.
 
+- [ ] **The seven features after 0.13.0** (haze, lens flares, 3D textures, stencils, panels, polyhedra, soft bodies) pass on a Mac in Chrome, on WebGPU and WebGL 2. Not yet on phones or Windows; stencils and panels not yet in a headset, and typing into a panel not yet on a real phone's keyboard.
+
 ## Worlds
 
 - [x] **Cloth that keeps out of itself**, and that lies on `mesh()` shapes.
@@ -33,4 +35,4 @@ The device test page (`/device-test/`) passes in desktop Chrome, Safari and Fire
 - [ ] **Vertex motion with two `PostProcessor`s on one renderer.** They share last frame's vertices, so in that case skinned and morphed meshes move with their node only.
 - [ ] **Clip caps in depth.** A `clipCaps` lid keeps the depth of the hollow behind it, so ambient occlusion slightly darkens a cut. Writing the plane's depth would make the lid cover later parts of the same solid, so this needs another way.
 - [ ] **Devices that can't draw into float textures.** Reflections do nothing there, and meshes count as still for motion blur and temporal antialiasing. Packing the values into 8-bit textures would fix both.
-- [ ] **Effects Three.js has and ather3d doesn't:** GTAO, screen-space global illumination, god rays, lens flares, film grain, glitch, halftone and pixelation. One module each.
+- [ ] **Effects Three.js has and ather3d doesn't:** GTAO, screen-space global illumination, film grain, glitch, halftone and pixelation. One module each.

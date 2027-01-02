@@ -1,8 +1,8 @@
 // Short examples of the engine's features, for agents: `search_api` of @ather3d/mcp hands them out. They are
 // type-checked with everything else. Each begins at `// @recipe name: what it shows`, and gets the imports it uses.
-import { SceneNode, type SceneGraph } from '../src/core/index.ts';
+import { SceneNode, pbrMaterial, unlitMaterial, type GeometryData, type ResourceHandle, type SceneGraph } from '../src/core/index.ts';
 import type { Quat, Vec3 } from '../src/math/index.ts';
-import { ball, box, capsule, createCar, createCloth, createPhysics, createRemotePhysics, createWalker, around, castRay, mesh, servePhysics } from '../src/physics/index.ts';
+import { ball, box, capsule, createCar, createCloth, createPhysics, createRemotePhysics, createSoftBody, createWalker, around, castRay, mesh, servePhysics } from '../src/physics/index.ts';
 import { buildNavMesh, createCrowd } from '../src/nav/index.ts';
 import { aimAt, createIK } from '../src/ik/index.ts';
 import { createListener } from '../src/audio/index.ts';
@@ -10,7 +10,10 @@ import { bakeLight, createLiveLight } from '../src/bake/index.ts';
 import { canCompute, createCompute, storage } from '../src/compute/index.ts';
 import { cutSolid } from '../src/solids/index.ts';
 import { runScripts, type Scripts } from '../src/scripts/index.ts';
-import { uploadGeometry, useOcclusionCulling, useOIT, type Renderer } from '../src/renderer/index.ts';
+import { registerMaterial, uploadGeometry, useOcclusionCulling, useOIT, useStencil, type Renderer } from '../src/renderer/index.ts';
+import { PostProcessor, lensFlarePass, volumetricPass } from '../src/postprocessing/index.ts';
+import { createIcosahedronGeometry } from '../src/shapes/index.ts';
+import { button, createPanel, label, textBox } from '../src/ui/index.ts';
 import { createEditor, keyTool, playTool, publishTool, roomChannel, shareTool, solidTool } from '../src/editor/index.ts';
 import { serveRooms } from '../src/host/index.ts';
 
@@ -159,4 +162,39 @@ export function edit(scene: SceneGraph, renderer: Renderer, camera: SceneNode, c
 // @recipe host: a server for shared editing, on your own machine (Node)
 export async function host(key: string): Promise<void> {
 	await serveRooms({ folder: './rooms', port: 8787, key });
+}
+
+// @recipe soft-body: a ball of jelly that falls, flattens and wobbles
+export function dropJelly(scene: SceneGraph, renderer: Renderer, world: ReturnType<typeof createPhysics>): (seconds: number) => void {
+	const from = new SceneNode({ position: [0, 3, 0] });
+	from.updateWorldMatrices();
+	const jelly = createSoftBody(scene, renderer, { geometry: createIcosahedronGeometry(0.5, 6), matrix: from.worldMatrix, world, stiffness: 0.1 });
+	scene.add(new SceneNode({ attachment: { kind: 'mesh', geometry: jelly.geometry, material: registerMaterial(scene, 'Jelly', pbrMaterial({ baseColor: [0.8, 0.1, 0.2, 1] })), castShadow: true, receiveShadow: true } }));
+	return (seconds) => {
+		world.update(seconds);
+		jelly.update(seconds);
+	};
+}
+
+// @recipe panel: words, a text box and a button on a panel in the scene
+export function askName(scene: SceneGraph, renderer: Renderer, canvas: HTMLElement, camera: SceneNode, start: (name: string) => void): () => void {
+	const name = textBox({ placeholder: 'Your name', maxLength: 24 });
+	const panel = createPanel(scene, renderer, { width: 1.6, controls: [label('Who is playing?'), name, button('Start', () => start(name.value))] });
+	panel.node.setPosition(0, 1.5, -2);
+	panel.attach(canvas, camera);
+	return () => panel.dispose();
+}
+
+// @recipe haze: light shafts in dusty air, and a flare around the sun
+export function addHaze(renderer: Renderer, sun: SceneNode, width: number, height: number): PostProcessor {
+	// Draw with its `render(scene, camera)` in place of the renderer's.
+	return new PostProcessor(renderer, { width, height }).addPass(volumetricPass({ density: 0.02 })).addPass(lensFlarePass({ light: sun }));
+}
+
+// @recipe stencil: something seen only through a hole. Call useStencil() before the renderer's init()
+export function lookThrough(scene: SceneGraph, hole: ResourceHandle<GeometryData>, inside: ResourceHandle<GeometryData>): void {
+	useStencil();
+	const add = (geometry: ResourceHandle<GeometryData>, material: ReturnType<typeof unlitMaterial>, order: number): void => void scene.add(new SceneNode({ attachment: { kind: 'mesh', geometry, material: registerMaterial(scene, 'Hole', material), castShadow: false, receiveShadow: false, order } }));
+	add(hole, unlitMaterial({ stencil: { pass: 'replace', hidden: true }, depthWrite: false }), -1);
+	add(inside, pbrMaterial({ stencil: { compare: 'equal' } }), 0);
 }

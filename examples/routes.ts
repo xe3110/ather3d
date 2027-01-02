@@ -15,7 +15,7 @@ export const PRIMITIVES_DEMO = {
 export const SHAPES_DEMO = {
 	id: 'shapes',
 	title: 'Shapes & controls',
-	blurb: 'Cylinders, cones, a torus, a capsule, a disc and turned profiles, to drag about, with a camera that orbits, slides over the map, or walks.',
+	blurb: 'Cylinders, cones, a torus, a capsule, a disc, polyhedra and turned profiles, to drag about, with a camera that orbits, slides over the map, or walks.',
 } as const;
 
 export const LARGE_DEMO = {
@@ -57,7 +57,13 @@ export const SPLATS_DEMO = {
 export const WORLD_DEMO = {
 	id: 'world',
 	title: 'Physics, paths, light & more',
-	blurb: 'A wall to knock down with sound from where it falls, a heap of 2,000 things worked out in a worker, a car to drive, cloth, walkers and crowds that find their way, an arm that reaches, rooms lit by baked and by live bouncing light, solids cut from one another, crossing panes of glass, and water moved by a compute shader.',
+	blurb: 'A wall to knock down with sound from where it falls, a heap of 2,000 things worked out in a worker, a car to drive, cloth, jelly, walkers and crowds that find their way, an arm that reaches, rooms lit by baked and by live bouncing light, solids cut from one another, crossing panes of glass, and water moved by a compute shader.',
+} as const;
+
+export const EFFECTS_DEMO = {
+	id: 'effects',
+	title: 'Haze, flares, stencils & panels',
+	blurb: 'Sun shafts in dusty air, a lens flare, shapes cut from a block of marble (a 3D texture), rings that each show another world (stencils), and a panel in the scene with buttons and a text box.',
 } as const;
 
 export const EDITOR_DEMO = {

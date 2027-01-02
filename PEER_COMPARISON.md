@@ -2,7 +2,7 @@
 
 ather3d, Babylon.js, PlayCanvas and Three.js side by side: sizes, timings and features. The engines are listed alphabetically.
 
-Measured on 29 and 30 December 2026, in Chrome on a Mac, with Babylon.js 9.40.0, PlayCanvas 2.25.0 and Three.js 0.188.0. ather3d's drawing code is that of 0.13.0.
+Measured on 29 and 30 December 2026, in Chrome on a Mac, with Babylon.js 9.40.0, PlayCanvas 2.25.0 and Three.js 0.188.0. ather3d's drawing code is that of 0.13.0; its features are those of the version after it, which adds volumetric light, lens flares, 3D textures, stencils, polyhedra, soft bodies and panels.
 
 ## At a glance
 
@@ -60,10 +60,10 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 | Order-independent transparency | Yes, WebGPU and WebGL 2 | Yes | No | Add-on, WebGPU |
 | Occlusion culling | Yes, WebGPU and WebGL 2 | Yes | No | WebGPU queries |
 | Screen-space reflections, motion blur | Yes | Yes | No | Add-on |
-| Volumetric light or fog | No | Yes | Yes | Add-on |
-| Lens flares | No | Yes | Yes | Add-on |
-| 3D textures | No | Yes | Yes | Yes |
-| Stencil buffer | No | Yes | Yes | Yes |
+| Volumetric light or fog | Yes (`volumetricPass`) | Yes | Yes | Add-on |
+| Lens flares | Yes (`lensFlarePass`) | Yes | Yes | Add-on |
+| 3D textures | Yes (`createVolumeTexture`) | Yes | Yes | Yes |
+| Stencil buffer | Yes (`useStencil`) | Yes | Yes | Yes |
 | WebXR | Yes | Yes | Yes | Yes |
 
 ### Models and scenes
@@ -76,7 +76,7 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 | Batching of separate meshes | Yes | Instances, merging | Yes | `BatchedMesh` |
 | Levels of detail for meshes | Yes, made by itself | Yes, made by itself | No | Yes |
 | Solids cut or joined (CSG) | Yes | Yes | No | No |
-| Polyhedra as ready-made shapes | No | Yes | No | Yes |
+| Polyhedra as ready-made shapes | Yes (tetra-, octa-, dodeca-, icosahedron and general convex) | Yes | No | Yes |
 | Joined and stacked scripts in letters made of geometry | Yes, about 100 scripts | No | No | No |
 | Particles | Yes, CPU and GPU | Yes, with an editor | Yes, CPU and GPU | No (examples only) |
 
@@ -86,7 +86,7 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 | --- | --- | --- | --- | --- |
 | Physics | Yes, its own; about 1,000 moving bodies on the page, 2,000 in a worker | Yes, Havok | Yes, Ammo | Add-on for Rapier, Jolt, Ammo |
 | Cars, cloth | Yes, both | Cloth, with Ammo | Cars, as a script for Ammo | No helpers of its own |
-| Soft bodies other than cloth | No | Yes, with Ammo | No | No |
+| Soft bodies other than cloth | Yes (`createSoftBody`) | Yes, with Ammo | No | No |
 | Inverse kinematics | Yes | Yes | No | Add-on |
 | Navigation meshes and crowds | Yes | Yes, Recast | No | No |
 | Raycasts through a BVH | Yes | No (octrees) | No (picks by drawing) | No (`three-mesh-bvh`) |
@@ -97,7 +97,7 @@ Yes: in the engine's own packages. Add-on: the engine ships it, apart from its c
 | | ather3d | Babylon.js | PlayCanvas | Three.js |
 | --- | --- | --- | --- | --- |
 | Visual editor | Yes, for scenes, scripts and keyframes; for teams on a server of your own | Yes | Yes, online, for teams, hosted | Yes |
-| Buttons, panels and text boxes drawn in the scene | No | Yes, `@babylonjs/gui` | Yes | Add-on, from HTML |
+| Buttons, panels and text boxes drawn in the scene | Yes (`ather3d/ui`) | Yes, `@babylonjs/gui` | Yes | Add-on, from HTML |
 
 ## AI agents
 

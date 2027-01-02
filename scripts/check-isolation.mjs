@@ -544,6 +544,40 @@ else ok.push(`glTF app: meshopt, Draco, Basis, Zstandard, PNG, JPEG, WebP and AV
 	else ok.push(`basic shapes, controls, gizmo, batching, levels of detail, mesh simplification, OBJ, STL and every other file format: each only in apps that use it (${(sizes.createPlaneGeometry / 1024).toFixed(1)} KiB minified for a plane, ${(all / 1024).toFixed(1)} for every shape)`);
 }
 
+// Volumetric lighting, lens flares, 3D textures, stencil buffer, ready-made polyhedra, soft bodies and in-scene UI:
+// none of their code ships in apps that don't use them.
+{
+	const app = (src) => splitBuild({ contents: src }, 'extras-app.ts').upFront;
+	const ITEMS = {
+		volumetricPass: ["export { PostProcessor, volumetricPass } from './src/postprocessing/index.ts';", 'volumetric:'],
+		lensFlarePass: ["export { PostProcessor, lensFlarePass } from './src/postprocessing/index.ts';", 'flare:'],
+		createVolumeTexture: ["export { createVolumeTexture } from './src/renderer/index.ts';", 'highp sampler3D'],
+		useStencil: ["export { useStencil } from './src/renderer/index.ts';", 'stencilOp'],
+		polyhedra: ["export { createIcosahedronGeometry, createPolyhedronGeometry } from './src/shapes/index.ts';", 'createPolyhedronGeometry'],
+		createSoftBody: ["export { createSoftBody } from './src/physics/index.ts';", 'closed mesh'],
+		ui: ["export { createPanel, createButton, createTextBox } from './src/ui/index.ts';", 'selectionchange'],
+	};
+	const stray = [];
+	const sizes = [];
+	for (const [name, [src, marker]] of Object.entries(ITEMS)) {
+		if (cube.includes(marker)) stray.push(`minimal cube carries ${name} (${marker})`);
+		const built = app(src);
+		if (!built.includes(marker)) stray.push(`control failed: ${name} missing marker ${marker}`);
+		sizes.push(`${name} ${(gzipSync(built).length / 1024).toFixed(1)}`);
+	}
+	// And none of it in apps that use another of them: a button has no typing, haze no flares, cloth no soft bodies.
+	for (const [name, src, marker] of [
+		['a button, a text box', "export { createButton } from './src/ui/index.ts';", 'selectionchange'],
+		['a text box, a button', "export { createTextBox } from './src/ui/index.ts';", 'activeBackground'],
+		['haze, flares', "export { PostProcessor, volumetricPass } from './src/postprocessing/index.ts';", 'flare:'],
+		['bloom, haze', "export { PostProcessor, bloomPass } from './src/postprocessing/index.ts';", 'volumetric:'],
+		['cloth, soft bodies', "export { createCloth } from './src/physics/index.ts';", 'closed mesh'],
+		['3D textures, stencils', "export { createVolumeTexture } from './src/renderer/index.ts';", 'stencilOp'],
+	]) if (app(src).includes(marker)) stray.push(`carried along: ${name}`);
+	if (stray.length) errors.push(...stray);
+	else ok.push(`volumetric, lens flares, 3D textures, stencil, polyhedra, soft bodies and in-scene UI tree-shaken out of minimal cube (KiB gzipped with deps: ${sizes.join(', ')})`);
+}
+
 const prod = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'false' });
 const dev = bundle('examples/devtools-dev-only.ts', { 'import.meta.env.DEV': 'true' });
 if (leaks(prod).length) errors.push(`DEV=false bundle still contains devtools code: ${leaks(prod).join(', ')}`);

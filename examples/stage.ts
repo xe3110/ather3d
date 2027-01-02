@@ -3,7 +3,7 @@
 import { SceneGraph, SceneNode, pbrMaterial, type GeometryData, type MaterialData, type ResourceHandle } from '../src/core/index.ts';
 import { WebGL2Backend, WebGPUBackend, type GraphicsBackend } from '../src/hal/index.ts';
 import { Renderer, createBoxGeometry, registerMaterial, uploadGeometry } from '../src/renderer/index.ts';
-import { OrbitController } from '../src/controls/index.ts';
+import { OrbitController, panZoom } from '../src/controls/index.ts';
 import { AnimationMixer } from '../src/animation/index.ts';
 import type { PlaceName } from './place.ts';
 
@@ -21,7 +21,12 @@ export interface DemoUI {
 	info(html: string): void;
 	/** A short live readout, updated every frame by some routes. */
 	status(text: string): void;
+	/** Four arrows over the scene, on touch screens only: `onMove` gets right and forward, −1 to 1. Returns what removes them. */
+	pad(onMove: (x: number, y: number) => void): () => void;
 }
+
+/** The height of the view, as an angle: `fov`, and more on a tall, narrow screen, so that as much is seen from side to side. */
+export const fitFov = (fov: number, aspect: number): number => 2 * Math.atan(Math.tan(fov / 2) * Math.min(1.7, Math.max(1, 1.15 / aspect)));
 
 /** Where the orbiting camera starts: how far from `target`, and its angles around and from straight up. */
 export interface StageView {
@@ -55,7 +60,7 @@ export interface Stage {
 	dispose(): void;
 }
 
-export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: StageView, options: { xrCompatible?: boolean; place?: PlaceName } = {}): Promise<Stage> {
+export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', view: StageView, options: { xrCompatible?: boolean; place?: PlaceName; /** `false`: the route brings its own `panZoom()`. */ pan?: false } = {}): Promise<Stage> {
 	const backend: GraphicsBackend = preferred === 'webgpu' && 'gpu' in navigator ? new WebGPUBackend(canvas, { xrCompatible: !!options.xrCompatible }) : new WebGL2Backend(canvas);
 	const renderer = new Renderer({ backend, shadowMapSize: options.place ? 2048 : 1024, shadowType: 'pcf-soft', ...(options.place ? { ambientIntensity: 0 } : {}) });
 	await renderer.init();
@@ -93,6 +98,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 	}
 	const finish = options.place ? (await import('./finish.ts')).createFinish(renderer, canvas) : null;
 	const orbit = new OrbitController(camera, canvas, { radius: view.radius, minRadius: 0.6, theta: view.theta ?? 0.3, phi: view.phi ?? (limits ? 1.4 : 1.2), target: view.target, ...(limits ? { maxRadius: limits.maxRadius } : {}) });
+	const pan = options.pan === false ? null : panZoom(orbit, canvas), lens = camera.attachment as { fovRad: number };
 	const mixer = new AnimationMixer();
 	const callbacks: Array<(dt: number) => void> = [], poses: Array<(dt: number) => void> = [];
 	let viewCamera = camera;
@@ -107,8 +113,11 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		for (const fn of poses) fn(dt);
 		// In a place, the camera stays above its ground.
 		if (limits) orbit.phi = Math.min(orbit.phi, Math.acos(Math.max(-1, (0.12 - orbit.target[1]) / orbit.radius)));
-		orbit.update();
+		// Nor does it slide out of it.
+		if (limits) for (let k = 0; k < 3; k++) orbit.target[k] = Math.max(view.target[k]! - 1.5, Math.min(view.target[k]! + 1.5, orbit.target[k]!));
 		const aspect = (canvas.width || 1) / (canvas.height || 1);
+		lens.fovRad = fitFov(Math.PI / 4, aspect);
+		orbit.update();
 		if (custom) custom(viewCamera, aspect);
 		else (finish ?? renderer).render(scene, viewCamera, aspect);
 		raf = requestAnimationFrame(frame);
@@ -131,6 +140,7 @@ export async function createStage(canvas: HTMLCanvasElement, preferred: 'webgpu'
 		renderWith: (fn) => void (custom = fn),
 		dispose() {
 			cancelAnimationFrame(raf);
+			pan?.dispose();
 			orbit.dispose();
 			mixer.dispose();
 			finish?.dispose();

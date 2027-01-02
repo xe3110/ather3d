@@ -10,6 +10,7 @@
 //   letters/index.html          solid letters, extrusions and tubes (examples/letters-demo.ts)
 //   splats/index.html           Gaussian splats (examples/splats-demo.ts)
 //   world/index.html            physics, sound, paths, inverse kinematics, baked light, compute shaders (examples/world-demo.ts)
+//   effects/index.html          haze, lens flares, a 3D texture, stencils and a panel in the scene (examples/effects-demo.ts)
 //   editor/index.html           the visual editor (examples/editor-demo.ts)
 //   device-test/index.html      the GPU check in any browser (examples/device-test.html), with its own device-test.js
 //   animation/<id>/index.html   one page per animation route (the ids in examples/routes.ts)
@@ -19,6 +20,7 @@
 //   chunk-….js                  the code of each route, loaded when it is opened
 //   assets/                     the photographs, people, plants and animals of assets/, each loaded by the routes that show it
 //   logo.svg                    assets/logo.svg
+//   llms.txt, llms-full.txt, *.md  the guides for coding agents, and the documents they link to
 //   .nojekyll                   serve files as-is (no Jekyll processing)
 // Every page but device-test/ loads the same script, which reads the route from the path.
 import { execFileSync } from 'node:child_process';
@@ -53,10 +55,11 @@ const page = (prefix) =>
 		.replace("'../dist/browser-demo.js'", `'${prefix}browser-demo.js'`)
 		.replace('href="../assets/logo.svg"', `href="${prefix}logo.svg"`)
 		.replace('src="../assets/logo.svg"', `src="${prefix}logo.svg"`)
+		.replace('</title>', `</title>\n  <link rel="describedby" type="text/markdown" href="${prefix}llms.txt">`)
 		.replace('<html lang="en">', '<html lang="en" data-routes="path">');
 
 writeFileSync(path.join(out, 'index.html'), page('./'));
-const TOP = ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering', 'file-formats', 'particles', 'letters', 'splats', 'world', 'editor'];
+const TOP = ['nature', 'primitives', 'shapes', 'large-scenes', 'rendering', 'file-formats', 'particles', 'letters', 'splats', 'world', 'effects', 'editor'];
 for (const id of TOP) {
 	const title = table.match(new RegExp(`id: '${id}',\\s*title: '([^']+)'`))?.[1];
 	if (!title) throw new Error(`build-site: found no route ${id} in examples/routes.ts; did it change shape?`);
@@ -85,6 +88,10 @@ expect(notFound, 'await import(base');
 writeFileSync(path.join(out, '404.html'), notFound);
 copyFileSync(path.join(root, 'assets/logo.svg'), path.join(out, 'logo.svg'));
 for (const dir of ['people', 'places', 'nature']) cpSync(path.join(root, 'assets', dir), path.join(out, 'assets', dir), { recursive: true });
+for (const f of ['llms.txt', 'llms-full.txt', ...new Set([...readFileSync(path.join(root, 'llms.txt'), 'utf8').matchAll(/\]\((?!https?:)([^)#]+)\)/g)].map((m) => m[1]))]) {
+	mkdirSync(path.dirname(path.join(out, f)), { recursive: true });
+	copyFileSync(path.join(root, f), path.join(out, f));
+}
 writeFileSync(path.join(out, '.nojekyll'), '');
 
 const size = (f) => `${(readFileSync(path.join(out, f)).length / 1024).toFixed(1)} KB`;

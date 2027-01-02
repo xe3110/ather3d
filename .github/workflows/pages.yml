@@ -9,6 +9,8 @@ on:
       - 'assets/**'
       - 'tests/gpu/**'
       - 'scripts/build-site.mjs'
+      - 'llms*.txt'
+      - '*.md'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/pages.yml'

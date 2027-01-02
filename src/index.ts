@@ -16,6 +16,7 @@ export * from './splats/index.ts';
 export * from './primitives/index.ts';
 export * from './particles/index.ts';
 export * from './text/index.ts';
+export * from './ui/index.ts';
 export * from './postprocessing/index.ts';
 export * from './xr/index.ts';
 // `ather3d/interop-three` is intentionally NOT re-exported: it is an opt-in subpath

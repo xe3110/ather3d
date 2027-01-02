@@ -7,6 +7,8 @@ import { declarations, nameOf } from './dual.ts';
 import { toWGSL } from '../shading/dual.ts';
 
 export { drawDepthQuad } from './view.ts';
+export { lensFlarePass, type LensFlarePass } from './lens-flare.ts';
+export { volumetricPass, type VolumetricPass } from './volumetric.ts';
 export { depthOfFieldPass, type DepthOfFieldPass } from './dof.ts';
 export { motionBlurPass } from './motion-blur.ts';
 export { outlinePass, type OutlinePass } from './outline.ts';
@@ -83,6 +85,8 @@ export interface FullscreenQuadSpec {
 	readonly bound?: readonly GPUTextureRef[];
 	/** @internal */
 	readonly view?: ArrayLike<number>;
+	/** @internal The scene's lights: code that declares the frame block and the shadow map, and what they hold. */
+	readonly lit?: { readonly wgsl: string; readonly glsl: string; readonly frame: Float32Array; readonly shadowMap: GPUTextureRef };
 	/** Bodies' textures: slot 0 (`baseColorTex` / `u_baseColorTex`, default `input`) and slot 1 (`mrTex` / `u_mrTex`). */
 	readonly input0?: GPUTextureRef;
 	readonly input1?: GPUTextureRef;
@@ -112,12 +116,12 @@ function shaderOf(spec: FullscreenQuadSpec, n: number, wgsl: boolean, toScreen: 
 	const { code } = spec;
 	const decls = declarations(wgsl, n, PARAMS, POST_PARAMS);
 	if (wgsl)
-		return `@group(0) @binding(0) var<uniform> frame: vec4f;
+		return `${spec.lit?.wgsl ?? '@group(0) @binding(0) var<uniform> frame: vec4f;'}
 @group(2) @binding(0) var<uniform> obj: vec4f;
 ${decls}struct VSOut { @builtin(position) clipPos: vec4f, @location(0) uv: vec2f }
 @vertex
 fn ${toScreen ? 'vs_main' : 'vs_shadow'}(@location(0) pos: vec3f) -> VSOut {
-  let keep = (frame.x + obj.x + mat.params[0].x) * 1e-30;
+  let keep = (frame${spec.lit ? '.cameraPos' : ''}.x + obj.x + mat.params[0].x) * 1e-30;
   return VSOut(vec4f(pos.xy + vec2f(keep), 0.0, 1.0), vec2f(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5));
 }
 ${spec.wgslHelpers ?? ''}
@@ -133,7 +137,7 @@ fn ${toScreen ? 'fs_main' : 'fs_shadow'}(in: VSOut) -> @location(0) vec4f {
 }`;
 	return `#version 300 es
 ${decls}in vec2 v_uv;
-${spec.glslHelpers ?? ''}
+${spec.lit?.glsl ?? ''}${spec.glslHelpers ?? ''}
 ${code ?? ''}
 void main() {
 ${code ? '  fragColor = run(v_uv);' : `  vec2 uv = v_uv;
@@ -298,7 +302,7 @@ export class PostProcessor implements Disposable {
 					depthTest: false,
 					shadowPass: !toScreen,
 					shadowMaterial: !toScreen,
-					receiveShadows: false,
+					receiveShadows: !!spec.lit,
 					materialTextures: textures.map((_, slot) => ({ slot, glslName: nameOf(false, slot) })),
 					...(toScreen ? {} : { colorTarget: format }),
 				})),
@@ -310,7 +314,7 @@ export class PostProcessor implements Disposable {
 		if (spec.params1) mu.set(spec.params1, PARAMS + 4);
 		mu.set([1 / this._width, 1 / this._height, this._width, this._height], PARAMS + 16);
 		if (spec.view) mu.set(spec.view, PARAMS + 20);
-		b.setFrameUniforms(this._frameUniforms);
+		b.setFrameUniforms(spec.lit?.frame ?? this._frameUniforms, spec.lit?.shadowMap);
 		b.beginPass({
 			label: `Post:${spec.key}`,
 			kind: toScreen ? 'main' : 'shadow',

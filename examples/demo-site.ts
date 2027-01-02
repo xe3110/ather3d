@@ -1,14 +1,14 @@
 // The demo site: the showcase at the root, lines, points and sprites at /primitives/, basic shapes and controls at /shapes/, batching and levels of detail at /large-scenes/, fog, clipping, tone mapping,
-// render targets, post-processing and WebXR at /rendering/, other programs' files at /file-formats/, /particles/, solid /letters/, Gaussian /splats/, a meadow with animals at /nature/, and one route per animation feature at /animation/<id>/.
+// render targets, post-processing and WebXR at /rendering/, other programs' files at /file-formats/, /particles/, solid /letters/, Gaussian /splats/, haze, flares, stencils and panels at /effects/, a meadow with animals at /nature/, and one route per animation feature at /animation/<id>/.
 // The built site (npm run build:site) has a page at each route's path. The page in examples/ has no paths of
 // its own, so there the route comes from ?demo=<id> instead. Each route's code and files load when it is opened.
-import { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO, type AnimationDemoId } from './routes.ts';
+import { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EFFECTS_DEMO, EDITOR_DEMO, type AnimationDemoId } from './routes.ts';
 import type { DemoUI } from './stage.ts';
 
-export { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO } from './routes.ts';
+export { ANIMATION_DEMOS, NATURE_DEMO, PRIMITIVES_DEMO, LARGE_DEMO, RENDERING_DEMO, SHAPES_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EFFECTS_DEMO, EDITOR_DEMO } from './routes.ts';
 
 /** Routes with a page of their own at the site's top level (the others are under animation/). */
-const TOP_DEMOS = [NATURE_DEMO, PRIMITIVES_DEMO, SHAPES_DEMO, LARGE_DEMO, RENDERING_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EDITOR_DEMO] as const;
+const TOP_DEMOS = [NATURE_DEMO, PRIMITIVES_DEMO, SHAPES_DEMO, LARGE_DEMO, RENDERING_DEMO, FORMATS_DEMO, PARTICLES_DEMO, LETTERS_DEMO, SPLATS_DEMO, WORLD_DEMO, EFFECTS_DEMO, EDITOR_DEMO] as const;
 type TopId = (typeof TOP_DEMOS)[number]['id'];
 type RouteId = AnimationDemoId | TopId;
 const TOP: readonly TopId[] = TOP_DEMOS.map((d) => d.id);
@@ -62,6 +62,31 @@ export function deviceTestHref(route: Pick<Route, 'href'>, pathRoutes = document
 	return pathRoutes ? `${route.href(null).split('?')[0]}device-test/` : 'device-test.html';
 }
 
+/** Fingers, not a mouse: words and gestures differ. */
+const TOUCH = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+/** As in the page's styles: the panel is a sheet that folds, beside or below the scene. */
+const SMALL = '(max-width: 820px), (max-height: 480px)';
+
+/** The bar's words. The hint is left out where there is no room. */
+function greet(status: HTMLElement, backend: string): void {
+	status.textContent = `ather3d (${backend})`;
+	const hint = document.createElement('span');
+	hint.className = 'hint';
+	hint.textContent = ` — drag to orbit, ${TOUCH ? 'pinch' : 'scroll'} to zoom`;
+	status.appendChild(hint);
+}
+
+/** On a small screen, its title folds the panel, and the explanation waits to be opened. */
+function foldPanel(panel: HTMLElement): void {
+	const title = panel.querySelector<HTMLButtonElement>('.fold')!, about = panel.querySelector('details')!, small = matchMedia(SMALL);
+	title.addEventListener('click', () => {
+		if (small.matches) title.setAttribute('aria-expanded', String(!panel.classList.toggle('folded')));
+	});
+	const fit = (): void => void (about.open = !small.matches);
+	small.addEventListener('change', fit);
+	fit();
+}
+
 function buildUI(buttons: HTMLElement, info: HTMLElement, status: HTMLElement): DemoUI {
 	const press = (b: HTMLButtonElement, on: boolean) => b.setAttribute('aria-pressed', String(on));
 	return {
@@ -100,7 +125,24 @@ function buildUI(buttons: HTMLElement, info: HTMLElement, status: HTMLElement): 
 			info.innerHTML = html;
 		},
 		status(text) {
-			status.textContent = text;
+			status.textContent = TOUCH ? text.replace(/\b(C|c)lick\b/g, (_, c) => (c === 'C' ? 'Tap' : 'tap')) : text;
+		},
+		pad(onMove) {
+			const pad = document.createElement('div'), held = new Map<number, readonly [number, number]>();
+			pad.className = 'pad';
+			const tell = (): void => onMove(...([0, 1].map((k) => Math.max(-1, Math.min(1, [...held.values()].reduce((s, v) => s + v[k]!, 0)))) as [number, number]));
+			for (const [name, sign, x, y] of [['Forward', '▲', 0, 1], ['Left', '◀', -1, 0], ['Back', '▼', 0, -1], ['Right', '▶', 1, 0]] as const) {
+				const b = document.createElement('button');
+				b.type = 'button';
+				b.textContent = sign;
+				b.setAttribute('aria-label', name);
+				b.addEventListener('pointerdown', (e) => (e.preventDefault(), b.setPointerCapture(e.pointerId), held.set(e.pointerId, [x, y]), tell()));
+				for (const t of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) b.addEventListener(t, (e) => void (held.delete(e.pointerId) && tell()));
+				b.addEventListener('contextmenu', (e) => e.preventDefault());
+				pad.appendChild(b);
+			}
+			document.body.appendChild(pad);
+			return () => pad.remove();
 		},
 	};
 }
@@ -120,7 +162,7 @@ export interface DemoPage {
  * Enter opens it. On a narrow screen the sidebar slides in from a "Demos" button.
  */
 function buildNav(nav: HTMLElement, demos: ReadonlyArray<{ readonly id?: RouteId | null; readonly title: string; readonly blurb: string; readonly href?: string }>, route: ReturnType<typeof currentRoute>): void {
-	nav.innerHTML = `<div class="head"><h2>Demos</h2><input type="search" placeholder="Search demos  /" aria-label="Search demos" autocomplete="off" spellcheck="false"></div><ul></ul><p class="none" hidden>No demo matches.</p>`;
+	nav.innerHTML = `<div class="head"><h2>Demos</h2><input type="search" placeholder="Search demos  /" aria-label="Search demos" autocomplete="off" spellcheck="false"></div><ul></ul><p class="none" hidden>No demo matches.</p><p class="links"><a href="https://github.com/xe3110/ather3d">GitHub</a> <a href="https://www.npmjs.com/package/ather3d">npm</a></p>`;
 	const input = nav.querySelector('input')!;
 	const list = nav.querySelector('ul')!;
 	const none = nav.querySelector<HTMLElement>('.none')!;
@@ -161,7 +203,7 @@ function buildNav(nav: HTMLElement, demos: ReadonlyArray<{ readonly id?: RouteId
 	});
 	addEventListener('keydown', (e) => {
 		const t = e.target as HTMLElement | null;
-		if (e.key === '/' && !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) e.preventDefault(), nav.classList.add('open'), input.focus();
+		if (e.key === '/' && !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) e.preventDefault(), nav.classList.contains('open') || document.getElementById('nav-toggle')?.click(), input.focus();
 	});
 	// Keep the current demo in view, and the narrow-screen toggle.
 	items.find((i) => i.a.hasAttribute('aria-current'))?.li.scrollIntoView({ block: 'center' });
@@ -170,7 +212,11 @@ function buildNav(nav: HTMLElement, demos: ReadonlyArray<{ readonly id?: RouteId
 		const open = nav.classList.toggle('open');
 		toggle.setAttribute('aria-expanded', String(open));
 		toggle.textContent = open ? 'Close' : 'Demos';
-		if (open) input.focus();
+		// On a touch screen that would bring up the keyboard, over the list.
+		if (open && !TOUCH) input.focus();
+	});
+	addEventListener('pointerdown', (e) => {
+		if (nav.classList.contains('open') && !nav.contains(e.target as Node) && e.target !== toggle) toggle?.click();
 	});
 }
 
@@ -190,14 +236,15 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 	if (!route.id) {
 		page.panel.hidden = true;
 		const demo = await (await import('./browser-demo.ts')).mountBrowserDemo(page.canvas, page.preferred);
-		page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
+		greet(page.status, demo.backendKind);
 		return demo;
 	}
 	document.title = `ather3d — ${title!.title}`;
 	page.canvas.setAttribute('aria-label', title!.blurb);
 	page.panel.hidden = false;
-	page.panel.innerHTML = `<h2></h2><div class="buttons"></div><p class="readout" aria-live="polite"></p><div class="info"></div>`;
-	page.panel.querySelector('h2')!.textContent = title!.title;
+	page.panel.innerHTML = `<h2><button type="button" class="fold" aria-expanded="true"></button></h2><div class="buttons"></div><p class="readout" aria-live="polite"></p><details><summary>About this demo</summary><div class="info"></div></details>`;
+	page.panel.querySelector('.fold')!.textContent = title!.title;
+	foldPanel(page.panel);
 	const ui = buildUI(page.panel.querySelector('.buttons')!, page.panel.querySelector('.info')!, page.panel.querySelector('.readout')!);
 	page.status.textContent = 'ather3d — loading…';
 	const { canvas, preferred } = page;
@@ -213,6 +260,7 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 		letters: async () => (await import('./letters-demo.ts')).mountLettersDemo(canvas, preferred, ui),
 		splats: async () => (await import('./splats-demo.ts')).mountSplatsDemo(canvas, preferred, ui),
 		world: async () => (await import('./world-demo.ts')).mountWorldDemo(canvas, preferred, ui),
+		effects: async () => (await import('./effects-demo.ts')).mountEffectsDemo(canvas, preferred, ui),
 		editor: async () => {
 			// Its own panels take the place of the page's.
 			page.panel.hidden = page.status.parentElement!.hidden = true;
@@ -221,6 +269,6 @@ export async function startDemo(page: DemoPage): Promise<{ dispose(): void; back
 		},
 	};
 	const demo = isTop(id) ? await mounts[id]() : await (await import('./animation-demos.ts')).mountAnimationDemo(canvas, id, preferred, ui);
-	page.status.textContent = `ather3d (${demo.backendKind}) — drag to orbit, scroll to zoom`;
+	greet(page.status, demo.backendKind);
 	return demo;
 }

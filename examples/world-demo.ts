@@ -4,7 +4,7 @@ import { SceneNode, pbrMaterial, type GeometryData, type MaterialData, type Reso
 import { createListener, type Listener } from '../src/audio/index.ts';
 import { bakeLight, type Bake } from '../src/bake/index.ts';
 import { canCompute, createCompute, verticesOf } from '../src/compute/index.ts';
-import { dragNodes, panZoom, pointerRay } from '../src/controls/index.ts';
+import { dragNodes, pointerRay } from '../src/controls/index.ts';
 import { createIK } from '../src/ik/index.ts';
 import { quatFromAxisAngle, type Quat, type Vec3 } from '../src/math/index.ts';
 import { buildNavMesh } from '../src/nav/index.ts';
@@ -13,7 +13,7 @@ import { createBoxGeometry, createSphereGeometry, useOIT } from '../src/renderer
 import { createCapsuleGeometry, createPlaneGeometry } from '../src/shapes/index.ts';
 import { Raycaster, type RaycastHit } from '../src/spatial/index.ts';
 import { createStage, type DemoUI } from './stage.ts';
-import { cloths, crowds, driving, heap, liveLight, solids, type Kit } from './world-more.ts';
+import { cloths, crowds, driving, heap, jellies, liveLight, solids, type Kit } from './world-more.ts';
 
 const turned = (axis: Vec3, a: number): Quat => quatFromAxisAngle([0, 0, 0, 1], axis, a);
 /** A knock on wood: noise and a low note that die away. */
@@ -27,7 +27,7 @@ function knock(context: BaseAudioContext): AudioBuffer {
 }
 
 export async function mountWorldDemo(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', ui: DemoUI): Promise<{ dispose(): void; backendKind: string }> {
-	const stage = await createStage(canvas, preferred, { radius: 13, target: [0, 1.2, 0], theta: 0.5, phi: 1.15 }), { scene, renderer, camera, orbit } = stage, pan = panZoom(orbit, canvas);
+	const stage = await createStage(canvas, preferred, { radius: 13, target: [0, 1.2, 0], theta: 0.5, phi: 1.15 }), { scene, renderer, camera } = stage;
 	const paint = (name: string, baseColor: MaterialData['baseColor'], more: Partial<MaterialData> = {}): ResourceHandle<MaterialData> => stage.material(name, pbrMaterial({ baseColor, metallic: 0, roughness: 0.6, ...more }));
 	const cube = stage.geometry('Cube', createBoxGeometry(1)), orb = stage.geometry('Orb', createSphereGeometry(0.5, 32, 20)), pill = stage.geometry('Pill', createCapsuleGeometry(0.25, 0.7));
 	const paints = { crate: paint('Crate', [0.62, 0.38, 0.17, 1]), blue: paint('Blue', [0.1, 0.3, 0.75, 1]), iron: paint('Iron', [0.35, 0.37, 0.4, 1], { metallic: 0.9, roughness: 0.4 }), red: paint('Red', [0.75, 0.08, 0.05, 1]), green: paint('Green', [0.1, 0.55, 0.15, 1]), pale: paint('Pale', [0.78, 0.76, 0.72, 1]), gold: paint('Gold', [0.95, 0.65, 0.2, 1], { roughness: 0.35, metallic: 0.6 }) };
@@ -242,16 +242,16 @@ export async function mountWorldDemo(canvas: HTMLCanvasElement, preferred: 'webg
 	};
 
 	const more = (show: (kit: Kit) => void) => (): void => show({ stage, ui, floor, sky, cube, orb, pill, paints: paints as Kit['paints'], mesh, onFrame: (f) => (frame = f), onClick: (f) => (click = (p) => f(p)), onStop: (f) => stop.push(f) });
-	const scenes = [crates, more(heap), more(driving), more(cloths), paths, more(crowds), reach, light, more(liveLight), more(solids), glass, waves], rays = new Raycaster();
+	const scenes = [crates, more(heap), more(driving), more(cloths), more(jellies), paths, more(crowds), reach, light, more(liveLight), more(solids), glass, waves], rays = new Raycaster();
 	let current = 0;
-	ui.choice(['Physics', 'Heap', 'Car', 'Cloth', 'Paths', 'Crowd', 'Reach', 'Baked light', 'Live light', 'Solids', 'See-through', 'Compute'], (i) => (clear(), scenes[(current = i)]!()));
+	ui.choice(['Physics', 'Heap', 'Car', 'Cloth', 'Jelly', 'Paths', 'Crowd', 'Reach', 'Baked light', 'Live light', 'Solids', 'See-through', 'Compute'], (i) => (clear(), scenes[(current = i)]!()));
 	ui.button('Again', () => (clear(), scenes[current]!()));
 	let down: PointerEvent | null = null;
 	const press = (e: PointerEvent): void => void (down = e.button === 0 ? e : null);
 	const lift = (e: PointerEvent): void => {
 		const d = down, hit: RaycastHit = { node: null, triangleIndex: -1, distance: Infinity, point: [0, 0, 0], u: 0, v: 0 }, ray = pointerRay(camera, canvas, e.clientX, e.clientY);
 		down = null;
-		if (!d || !click || Math.hypot(e.clientX - d.clientX, e.clientY - d.clientY) > 6) return;
+		if (!d || !click || Math.hypot(e.clientX - d.clientX, e.clientY - d.clientY) > (e.pointerType === 'touch' ? 14 : 6)) return;
 		const found = rays.raycastNodeFirst(scene.root, ray, hit);
 		if (found || current === 0) click([...hit.point] as Vec3, hit.node ?? floor, [...ray.direction] as Vec3);
 	};
@@ -259,7 +259,7 @@ export async function mountWorldDemo(canvas: HTMLCanvasElement, preferred: 'webg
 	canvas.addEventListener('pointerup', lift);
 	stage.onFrame((dt) => frame(dt));
 	ui.info(
-		'<p>Each of these is a module of its own, and an app carries only those it calls. <b>Physics</b> (<code>ather3d/physics</code>): boxes, balls, hulls and meshes, joints, a walker, <b>cars</b> and <b>cloth</b>, and a <b>heap</b> in a worker of its own; its knocks are heard from where they happen (<code>ather3d/audio</code>). <b>Paths</b> (<code>ather3d/nav</code>): a navigation mesh built from the scene, slopes and all, and a <b>crowd</b> on it that keeps out of its own way. <b>Reach</b> (<code>ather3d/ik</code>): inverse kinematics for limbs and chains.</p>' +
+		'<p>Each of these is a module of its own, and an app carries only those it calls. <b>Physics</b> (<code>ather3d/physics</code>): boxes, balls, hulls and meshes, joints, a walker, <b>cars</b>, <b>cloth</b> and <b>jelly</b> (soft bodies), and a <b>heap</b> in a worker of its own; its knocks are heard from where they happen (<code>ather3d/audio</code>). <b>Paths</b> (<code>ather3d/nav</code>): a navigation mesh built from the scene, slopes and all, and a <b>crowd</b> on it that keeps out of its own way. <b>Reach</b> (<code>ather3d/ik</code>): inverse kinematics for limbs and chains.</p>' +
 			'<p><b>Baked light</b> (<code>ather3d/bake</code>): light that bounces, traced once into a light map and probes; <b>live light</b> follows the lamp. <b>Solids</b> (<code>ather3d/solids</code>): joined, and cut from one another. <b>See-through</b>: <code>useOIT()</code> blends in any order. <b>Compute</b> (<code>ather3d/compute</code>): WGSL of your own over a mesh’s vertices, on WebGPU.</p>',
 	);
 	return {
@@ -269,7 +269,6 @@ export async function mountWorldDemo(canvas: HTMLCanvasElement, preferred: 'webg
 			canvas.removeEventListener('pointerdown', press);
 			canvas.removeEventListener('pointerup', lift);
 			ears?.dispose();
-			pan.dispose();
 			stage.dispose();
 		},
 	};

@@ -2,7 +2,7 @@
 // orbits (OrbitController with panZoom()), slides over the ground as a map does, or walks (FlyController).
 import { SceneNode, pbrMaterial, type GeometryData, type MaterialData, type ResourceHandle } from '../src/core/index.ts';
 import { uploadTexture } from '../src/renderer/index.ts';
-import { createCapsuleGeometry, createConeGeometry, createCylinderGeometry, createDiscGeometry, createLatheGeometry, createPlaneGeometry, createTorusGeometry } from '../src/shapes/index.ts';
+import { createCapsuleGeometry, createConeGeometry, createCylinderGeometry, createDiscGeometry, createDodecahedronGeometry, createIcosahedronGeometry, createLatheGeometry, createOctahedronGeometry, createPlaneGeometry, createTetrahedronGeometry, createTorusGeometry } from '../src/shapes/index.ts';
 import { FlyController, TransformGizmo, dragNodes, panZoom, pointerRay, type GizmoMode } from '../src/controls/index.ts';
 import { buildOBJ } from '../src/obj/index.ts';
 import { parseSTL } from '../src/stl/index.ts';
@@ -28,7 +28,7 @@ function gridTexture(size = 512): { width: number; height: number; format: 'rgba
 }
 
 export async function mountShapesDemo(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', ui: DemoUI): Promise<{ dispose(): void; backendKind: string }> {
-	const stage = await createStage(canvas, preferred, { radius: 10, target: [0, 0.9, 0], theta: 0.25, phi: 1.15 });
+	const stage = await createStage(canvas, preferred, { radius: 11.5, target: [0, 0.9, 0.5], theta: 0.25, phi: 1.1 }, { pan: false });
 	const { scene, orbit } = stage;
 	const grid = uploadTexture(scene, stage.renderer, 'Grid', gridTexture());
 	stage.keep(() => grid.release());
@@ -59,6 +59,10 @@ export async function mountShapesDemo(canvas: HTMLCanvasElement, preferred: 'web
 		['Vase (a turned profile)', createLatheGeometry(vase), 'sea', -0.9, 0, 1],
 		['Wheel (a closed profile)', createLatheGeometry(wheel), 'brass', 0.9, 0.22, 1],
 		['Cut cylinder', createCylinderGeometry(0.35, 0.65, 0.9, 6), 'clay', 2.7, 0.45, 1],
+		['Tetrahedron', createTetrahedronGeometry(0.75), 'sea', -2.7, 0.75, 3.2],
+		['Octahedron', createOctahedronGeometry(0.7), 'clay', -0.9, 0.7, 3.2],
+		['Dodecahedron', createDodecahedronGeometry(0.65), 'brass', 0.9, 0.65, 3.2],
+		['Icosahedron', createIcosahedronGeometry(0.65), 'sea', 2.7, 0.65, 3.2],
 	];
 	const group = new SceneNode({ name: 'Shapes' });
 	scene.root.add(group);
@@ -86,12 +90,12 @@ export async function mountShapesDemo(canvas: HTMLCanvasElement, preferred: 'web
 		for (const n of [node, ...node.children]) if (n.attachment?.kind === 'mesh') n.attachment.geometry.value.bounds.min.forEach((v, k) => ((min[k] = Math.min(min[k]!, v)), (max[k] = Math.max(max[k]!, (n.attachment as { geometry: ResourceHandle<GeometryData> }).geometry.value.bounds.max[k]!))));
 		const s = 1.8 / (Math.max(...max.map((v, k) => v - min[k]!)) || 1);
 		// The model hangs in a group that stands on the floor, so that it turns about its middle.
-		const holder = new SceneNode({ name: file.name, position: [0, ((max[1]! - min[1]!) / 2) * s, 3.2] });
+		const holder = new SceneNode({ name: file.name, position: [0, ((max[1]! - min[1]!) / 2) * s, 5.4] });
 		node.setScale(s, s, s).setPosition(...(min.map((v, k) => (-(v + max[k]!) / 2) * s) as [number, number, number]));
 		group.add(holder.add(node));
 		ui.status(`Opened ${file.name}`);
 	};
-	const help = ['Drag a shape to move it. Right-drag or two fingers to pan, scroll or pinch to zoom.', 'Drag a shape, or the floor to slide the map. Right-drag to turn it.', 'Click a shape, then drag its handles. Esc puts it back.', 'Drag to look round. W A S D or the arrow keys walk, and Shift runs.'];
+	const help = ['Drag a shape to move it. Right-drag or two fingers to pan, scroll or pinch to zoom.', 'Drag a shape, or the floor to slide the map. Right-drag to turn it.', 'Click a shape, then drag its handles. Esc puts it back.', matchMedia('(pointer: coarse)').matches ? 'Drag to look round, and walk with the arrows.' : 'Drag to look round. W A S D or the arrow keys walk, and Shift runs.'];
 	let active: Array<{ dispose(): void }> = [], fly: FlyController | null = null, gizmo: TransformGizmo | null = null, kept = { theta: orbit.theta, phi: orbit.phi };
 	const stop = (): void => {
 		for (const c of active) c.dispose();
@@ -122,8 +126,9 @@ export async function mountShapesDemo(canvas: HTMLCanvasElement, preferred: 'web
 			active = [{ dispose: () => (canvas.removeEventListener('pointerdown', click), window.removeEventListener('keydown', key)) }, g, panZoom(orbit, canvas)];
 		} else if (mode === 3) {
 			kept = { theta: orbit.theta, phi: orbit.phi };
-			walker.setPosition(0, 1.5, 6);
-			active = [(fly = new FlyController(walker, canvas, { ground: true }))];
+			walker.setPosition(0, 1.5, 7.6);
+			const walk = (fly = new FlyController(walker, canvas, { ground: true }));
+			active = [walk, { dispose: ui.pad((x, y) => void ((walk.push[0] = x), (walk.push[2] = -y))) }];
 		} else {
 			active = [
 				dragNodes(group, stage.camera, canvas, {

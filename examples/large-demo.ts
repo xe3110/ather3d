@@ -5,12 +5,12 @@ import { createBoxGeometry, createSphereGeometry } from '../src/renderer/index.t
 import { createConeGeometry, createCylinderGeometry, createLatheGeometry } from '../src/shapes/index.ts';
 import { panZoom } from '../src/controls/index.ts';
 import { LODs, addAutoLOD, batchMeshes, type MeshBatch } from '../src/optimize/index.ts';
-import { createStage, type DemoUI } from './stage.ts';
+import { createStage, fitFov, type DemoUI } from './stage.ts';
 
 type Vec3 = [number, number, number];
 
 export async function mountLargeDemo(canvas: HTMLCanvasElement, preferred: 'webgpu' | 'webgl2', ui: DemoUI): Promise<{ dispose(): void; backendKind: string }> {
-	const stage = await createStage(canvas, preferred, { radius: 34, target: [0, 0, 0], theta: 0.6, phi: 1.12 });
+	const stage = await createStage(canvas, preferred, { radius: 34, target: [0, 0, 0], theta: 0.6, phi: 1.12 }, { pan: false });
 	const { scene, orbit, renderer } = stage;
 	const controls = panZoom(orbit, canvas, { ground: true });
 	let seed = 7;
@@ -64,6 +64,7 @@ export async function mountLargeDemo(canvas: HTMLCanvasElement, preferred: 'webg
 	stage.renderWith((_, aspect) => {
 		// The stage's camera looks as far as a room; this one, over a town.
 		far.setPosition(...(stage.camera.position as Vec3)).setQuaternion(...(stage.camera.quaternion as [number, number, number, number]));
+		(far.attachment as { fovRad: number }).fovRad = fitFov(0.8, aspect);
 		const from = performance.now();
 		if (moving) movers.forEach((n, i) => n.setPosition(n.position[0], 0.25 + 0.25 * Math.sin(time * 1.5 + i), n.position[2]).setQuaternion(0, Math.sin(time * 0.4 + i), 0, Math.cos(time * 0.4 + i)));
 		if (detail) lods.update(far);

@@ -138,7 +138,7 @@ Methodology is in [`ATHER3D_ARCHITECTURE.md`](ATHER3D_ARCHITECTURE.md) and [`IMP
 
 ## Basic shapes and controls
 
-- **Names:** `ather3d/shapes` has Three.js's `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule` and `Lathe` geometries, with the same sizes and axes; `createDiscGeometry()` is `CircleGeometry` and `RingGeometry`. `createExtrudeGeometry()`, `createTubeGeometry()` and `createTextGeometry()` (in `ather3d/text`) are `ExtrudeGeometry`, `TubeGeometry` and `TextGeometry`. It has no polyhedron geometries.
+- **Names:** `ather3d/shapes` has Three.js's `Plane`, `Cylinder`, `Cone`, `Torus`, `Capsule` and `Lathe` geometries, with the same sizes and axes; `createDiscGeometry()` is `CircleGeometry` and `RingGeometry`. `createExtrudeGeometry()`, `createTubeGeometry()` and `createTextGeometry()` (in `ather3d/text`) are `ExtrudeGeometry`, `TubeGeometry` and `TextGeometry`. The polyhedra have Three.js's names and sizes, and `createPolyhedronGeometry()` takes only the corners: `PolyhedronGeometry` takes the triangles too, and can have dents.
 - **Images:** V runs down, as in glTF, so a texture shows upright without `flipY`. Three.js's V runs up.
 - **Turned profiles:** `createLatheGeometry()` keeps sharp corners sharp, and faces outward whichever way the profile is listed. Three.js's smooths every corner, and turns inside out when it is listed downward.
 - **Controls:** `OrbitController` with `panZoom()` covers `OrbitControls` and `MapControls`; `FlyController` covers `FlyControls`, `FirstPersonControls` and `PointerLockControls`; `dragNodes()` is `DragControls`; `TransformGizmo` is `TransformControls`. There is no `TrackballControls` or `ArcballControls`, no arrow-key panning, and orthographic cameras don't zoom.
@@ -230,6 +230,10 @@ What each adds to an app, gzipped. Three.js's figures are its loader alone, with
 - `clipCaps: true` closes a cut with a lid. Three.js has no built-in caps; its clipping-stencil example draws each plane as an extra mesh, with two stencil passes per clipped object.
 - `'aces-filmic'`, `'agx'`, `'neutral'`, `'reinhard'`, `'cineon'` and `'linear'` are Three.js r188's curves, constant for constant; `'aces-filmic'` is `ACESFilmicToneMapping`. A GPU check compares their pixels with Three.js's formulas on both backends, and they match Three.js's final 8-bit pixels exactly. The default `'aces'` (Narkowicz's fit) has no Three.js counterpart.
 - The screen gets the exact sRGB curve, as Three.js does.
+
+- **Stencils:** `useStencil()` turns them on, as `stencil: true` does for `WebGLRenderer`. `stencilFunc`, `stencilRef`, `stencilZPass` and the others are fields of one `stencil` object, `colorWrite: false` is its `hidden`, and `renderOrder` is the mesh attachment's `order`.
+- **3D textures:** `createVolumeTexture()` is `Data3DTexture`; its `wrap` goes for all three axes.
+- **God rays and flares:** `volumetricPass()` marches through the lights' shadow maps, and `lensFlarePass()` needs no images, where `Lensflare` takes textures of yours.
 
 ## Importing from Three.js
 

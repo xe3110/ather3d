@@ -195,7 +195,7 @@ export function swizzle3(value: ShaderNode<'vec3f' | 'vec4f'>, components: 'xyz'
 
 /**
  * Reads the custom material's `baseColorTexture` or `alphaTexture`, which the material must have: a 2D texture at a
- * UV (`vec2f`), or a cube texture along a direction (`vec3f`, any length).
+ * UV (`vec2f`), a cube texture along a direction (`vec3f`, any length), or a 3D one (`createVolumeTexture()`) at a `vec3f` from 0 to 1.
  */
 export function sampleTexture(slot: 'baseColor' | 'alpha', at: ShaderNode<'vec2f' | 'vec3f'>): ShaderNode<'vec4f'> {
 	return { op: 'texture', type: 'vec4f', slot, value: at };
@@ -290,8 +290,8 @@ export interface MaterialTextureBinding {
 	readonly uvSet?: UVSet;
 	/** Index into `u_uvTransforms` (`0 .. uvTransformCount - 1`), or `undefined` for identity UV. */
 	readonly uvTransform?: number;
-	/** The texture is a cube (`texture_cube` / `samplerCube`), sampled by direction: `envMap`'s, or a custom material's. */
-	readonly cube?: boolean;
+	/** The texture is a cube (`texture_cube` / `samplerCube`), sampled by direction: `envMap`'s, or a custom material's. Or it is a custom material's 3D one. */
+	readonly cube?: boolean | '3d';
 }
 
 export interface MaterialGraph {
@@ -941,6 +941,12 @@ const SHADOW_HELPER_GLSL = `${SHADOW_HEAD_GLSL}  float dref = local.z - tileMeta
   }
   return mix(1.0 - tileMeta.w, 1.0, sum / n);
 }`;
+
+/** @internal For passes that light things themselves (../postprocessing/volumetric.ts): the frame block, `lightSample()`, `ambientAt()` and `shadowFactor()`. */
+export const lightCode = (wgsl: boolean, vsm?: VSMShaders): string =>
+	wgsl
+		? `${frameWGSL()}\n@group(0) @binding(0) var<uniform> frame: FrameUniforms;\n${LIGHT_TABLE_WGSL}${LIGHT_HELPERS_WGSL}\n${vsm?.wgsl ?? `@group(0) @binding(1) var shadowMap: texture_depth_2d;\n@group(0) @binding(2) var shadowSampler: sampler_comparison;\n${SHADOW_HELPER_WGSL}`}\n`
+		: `${frameGLSL()}\n${LIGHT_TABLE_GLSL}${LIGHT_HELPERS_GLSL}\n${vsm?.glsl ?? `uniform highp sampler2DShadow u_shadowMap;\n${SHADOW_HELPER_GLSL}`}\n`;
 
 /** WGSL and GLSL 300 es sources of one shader program, as `GraphicsBackend.createShader` takes them. */
 export interface ShaderSources {

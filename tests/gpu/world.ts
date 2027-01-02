@@ -6,8 +6,8 @@ import { createEditor, keyTool, playTool, solidTool, textureTool } from '../../s
 import { PostProcessor } from '../../src/postprocessing/index.ts';
 import { createSphereGeometry, uploadTexture, useOIT, useOcclusionCulling, type FrameStats, type Renderer } from '../../src/renderer/index.ts';
 
-type Vec3 = [number, number, number];
-interface Shot { rgb(x: number, y: number): Vec3 }
+export type Vec3 = [number, number, number];
+export interface Shot { rgb(x: number, y: number): Vec3 }
 type Geometry = ResourceHandle<GeometryData>;
 export interface Tools {
 	readonly kind: 'webgpu' | 'webgl2';
@@ -16,11 +16,11 @@ export interface Tools {
 	/** `renderScene()` of ./check.ts: seen from 14 above. */
 	render(build: (scene: SceneGraph, mat: (m: MaterialData) => ResourceHandle<MaterialData>, box: Geometry, upload: (name: string, g: GeometryData) => Geometry) => void, draw: (scene: SceneGraph, camera: SceneNode, renderer: Renderer) => void | Promise<void>, ortho?: number): Promise<Shot>;
 }
-const still = { castShadow: false, receiveShadow: false } as const;
-const is = (a: readonly number[], b: readonly number[], by: number): boolean => a.every((v, k) => Math.abs(v - b[k]!) <= by);
+export const still = { castShadow: false, receiveShadow: false } as const;
+export const is = (a: readonly number[], b: readonly number[], by: number): boolean => a.every((v, k) => Math.abs(v - b[k]!) <= by);
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 /** What shows at a place of the world. */
-const at = (p: Shot, x: number, y: number, z: number, ortho = 0): Vec3 => {
+export const at = (p: Shot, x: number, y: number, z: number, ortho = 0): Vec3 => {
 	const h = ortho || (14 - y) * Math.tan(Math.PI / 6) * 2;
 	return p.rgb(0.5 + x / h, 0.5 + z / h);
 };

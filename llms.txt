@@ -1,0 +1,51 @@
+# ather3d
+
+> Zero-dependency, strictly typed, tree-shakeable 3D engine for the web: WebGPU first, with WebGL 2. Version 0.14.0, MIT, `npm install ather3d`.
+
+- Import from the subpath that has the feature (`ather3d/core`, `ather3d/renderer`, `ather3d/physics`, …). Each optional feature is its own module and adds nothing to an app that does not import it.
+- Pick the backend yourself: `new WebGPUBackend(canvas)` or `new WebGL2Backend(canvas)`. There is no silent fallback; test `'gpu' in navigator` first. `HeadlessMockBackend` draws nothing and is for Node and tests.
+- `await renderer.init()` before uploading geometry or rendering. Call `useStencil()` before it.
+- A scene is made of `SceneNode`s with one `attachment` each (`kind: 'mesh'`, `'camera'`, `'directional-light'`, …). Colors are linear RGB, angles are radians, and +Y is up.
+- Set the canvas size in device pixels yourself, and pass the aspect ratio to `renderer.render(scene, camera, aspect)` every frame.
+- GPU resources are reference-counted. When done, call `.release()` on geometry and material handles and `.dispose()` on controls, the scene and the renderer, or declare them all with `using`.
+- ather3d is not Three.js: names and behavior differ. COMING_FROM_THREEJS.md maps them, and `importThreeScene()` converts a whole scene.
+
+A lit cube that turns with the pointer:
+
+```ts
+import { OrbitController } from 'ather3d/controls';
+import { SceneGraph, SceneNode } from 'ather3d/core';
+import { WebGL2Backend } from 'ather3d/hal'; // or WebGPUBackend
+import { Renderer, createBoxGeometry, registerMaterial, uploadGeometry } from 'ather3d/renderer';
+
+const canvas = document.querySelector('canvas')!;
+const renderer = new Renderer({ backend: new WebGL2Backend(canvas) });
+await renderer.init();
+const scene = new SceneGraph();
+const geometry = uploadGeometry(scene, renderer, 'Cube', createBoxGeometry(1.5));
+const material = registerMaterial(scene, 'Blue', { baseColor: [0.22, 0.56, 0.96, 1], metallic: 0.25, roughness: 0.4, castsShadow: true });
+const camera = new SceneNode({ attachment: { kind: 'camera', fovRad: 1, near: 0.1, far: 100, reverseZ: true } });
+scene.add(new SceneNode({ attachment: { kind: 'mesh', geometry, material, castShadow: true, receiveShadow: true } }));
+scene.add(new SceneNode({ position: [5, 10, 5], attachment: { kind: 'directional-light', color: [1, 1, 1], intensity: 3, castShadow: true } }));
+scene.add(camera);
+const orbit = new OrbitController(camera, canvas, { radius: 5 });
+const frame = () => {
+	orbit.update();
+	renderer.render(scene, camera, canvas.width / canvas.height);
+	requestAnimationFrame(frame);
+};
+frame();
+```
+
+## Documentation
+
+- [Features](FEATURES.md): every feature with code, what it adds to a bundle, and the list of modules
+- [Coming from Three.js](COMING_FROM_THREEJS.md): names side by side, and what behaves differently
+- [Examples](examples/recipes.ts): short, type-checked examples: physics, ray, car, walker, cloth, physics-worker, crowd, inverse-kinematics, sound, baked-light, live-light, draw-less-draw-right, cut-hole, compute, scripts, editor, host, soft-body, panel, haze, stencil
+- [Agent devtools](DEVTOOLS_MCP_CODEMODE.md): `@ather3d/mcp`, a server that lets an agent search this API and read or edit a running scene
+
+## Optional
+
+- [Everything in one file](llms-full.txt): the documentation above, whole
+- [Compared with its peers](PEER_COMPARISON.md): sizes, timings and features next to Babylon.js, PlayCanvas and Three.js
+- [Source](https://github.com/xe3110/ather3d)

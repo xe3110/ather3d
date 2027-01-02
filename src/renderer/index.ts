@@ -96,6 +96,7 @@ const VSM_BLEED = 0.3;
 interface VSMResources {
 	/** Moment atlas the moment pass draws into and the main pass samples. */
 	readonly moments: GPUTextureRef;
+	readonly shaders: VSMShaders;
 	/** Pipelines of the moment pass: back faces only, and both faces (for double-sided meshes). */
 	readonly depth: readonly [GPUPipelineRef, GPUPipelineRef, GPUPipelineRef];
 	/** Blurs the moment atlas: horizontally into a temp atlas, then vertically back. `fu` is the frame uniforms. */
@@ -127,7 +128,7 @@ export function useVSMShadows(): void {
 			return (shaders ??= createVSMShaders());
 		},
 		create(b, width, height) {
-			const { depth, blur } = this.shaders;
+			const { shaders } = this, { depth, blur } = shaders;
 			const identity = createMat4();
 			const moments = (label: string): GPUTextureRef => b.createTexture({ label, width, height, format: 'rg32uint', usage: 'render-target', magFilter: 'nearest', minFilter: 'nearest' });
 			const pipeline = (label: string, shaderId: number, isBlur: boolean, cullMode: 'none' | 'front' | 'back' = 'none'): GPUPipelineRef =>
@@ -150,6 +151,7 @@ export function useVSMShadows(): void {
 			const ib = b.createBuffer({ label: 'ather3d:fullscreenTriIdx', byteLength: 8, usage: 'index', initialData: new Uint16Array([0, 1, 2, 0]) });
 			return {
 				moments: a,
+				shaders,
 				depth: depthPipes,
 				blur(fu) {
 					for (let dir = 0; dir < 2; dir++) {
@@ -931,7 +933,7 @@ export class Renderer implements Disposable {
 		}
 
 		// The slots it samples, each texture once.
-		const entries: Array<{ readonly meta: (typeof def.textures & {})[number]; readonly texData: TextureData; readonly uvSet: UVSet; readonly xf: TextureTransform | undefined; readonly cube: boolean }> = [];
+		const entries: Array<{ readonly meta: (typeof def.textures & {})[number]; readonly texData: TextureData; readonly uvSet: UVSet; readonly xf: TextureTransform | undefined; readonly cube: TextureData['cube'] }> = [];
 		for (const meta of textureSlotsOf(def)) {
 			// A shadow caster samples only what shapes its silhouette.
 			if (caster && meta.slot !== 'displacement' && !(alphaMode === 'mask' && (meta.slot === 'baseColor' || meta.slot === 'alpha'))) continue;
@@ -941,7 +943,7 @@ export class Renderer implements Disposable {
 			if (!handle || !slotAllowedForModel(meta.slot, def)) continue;
 			const texData = handle.value;
 			// Environment maps, custom materials (not their shadows) and, with useCubeMaps(), other maps can be cube textures.
-			const cube = !!texData.cube;
+			const { cube } = texData;
 			if (cube && meta.slot !== 'envMap' && (customSpec ? caster : !effects.some((e) => e.cubes?.(meta.slot)))) continue;
 			const xf = mat.textureTransforms?.[meta.slot];
 			const tc = xf?.texCoord ?? 0;
@@ -1002,7 +1004,7 @@ export class Renderer implements Disposable {
 				...(uvTransform !== undefined ? { uvTransform } : {}),
 				...(cube ? { cube } : {}),
 			});
-			slotKeyParts.push(`${meta.index}:${existingLeader ? existingLeader.index : ''}:${uvSet}:${uvTransform ?? ''}${cube ? 'c' : ''}`);
+			slotKeyParts.push(`${meta.index}:${existingLeader ? existingLeader.index : ''}:${uvSet}:${uvTransform ?? ''}${cube || ''}`);
 		}
 
 		// Reflection probes wrap the environment lookup, so only materials with an environment can blend them.
@@ -1949,9 +1951,9 @@ export class Renderer implements Disposable {
 		}
 
 		// Minimize GPU pipeline and material switches for opaque; back-to-front for transparent
-		for (const l of [opaqueList, deferredList]) l.sort((a, b) => a.plan.pipeline.id - b.plan.pipeline.id || (a.plan.order ?? 0) - (b.plan.order ?? 0));
-		transparentList.sort((a, b) => a.viewDepth - b.viewDepth);
-		overlayList.sort((a, b) => a.viewDepth - b.viewDepth);
+		const turn = (a: DrawItem, b: DrawItem): number => (a.attachment.order ?? 0) - (b.attachment.order ?? 0);
+		for (const l of [opaqueList, deferredList]) l.sort((a, b) => turn(a, b) || a.plan.pipeline.id - b.plan.pipeline.id || (a.plan.order ?? 0) - (b.plan.order ?? 0));
+		for (const l of [transparentList, overlayList]) l.sort((a, b) => turn(a, b) || a.viewDepth - b.viewDepth);
 
 		let drawCalls = behind?.[1].drawCalls ?? 0;
 		let triangles = behind?.[1].triangles ?? 0;
@@ -2302,6 +2304,8 @@ export { useDeferredLighting } from './deferred.ts';
 import { linearOutput } from './render-target.ts';
 export { createRenderTarget, renderToTarget, type RenderTarget, type RenderTargetOptions } from './render-target.ts';
 export { createAnimatedAVIF, type AnimatedAVIF, type AnimatedAVIFOptions } from './animated-avif.ts';
+export { useStencil, type StencilOp, type StencilOptions } from './stencil.ts';
+export { createVolumeTexture, type VolumeTexture, type VolumeTextureOptions } from './volume-texture.ts';
 export { createLiveTexture, type LiveTexture, type LiveTextureOptions, type LiveTextureSource } from './live-texture.ts';
 export { additiveBlend, maxBlend, multiplyBlend, premultipliedBlend, screenBlend, subtractiveBlend } from './blend-modes.ts';
 export { decodeRGBE } from './hdr.ts';

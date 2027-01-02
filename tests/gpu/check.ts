@@ -10,7 +10,8 @@ import { createClusterBuilder } from '../../src/shading/cluster-compute.ts';
 import { createBasisTranscoder, createDracoDecoder, createKTX2Video, loadGLTF, type DracoAttributeRequest } from '../../src/gltf/index.ts';
 import { readKTX2 } from '../../src/gltf/ktx2.ts';
 import { decodeImage } from '../../src/renderer/image.ts';
-import { worldChecks } from './world.ts';
+import { extraChecks } from './extras.ts';
+import { worldChecks, type Tools } from './world.ts';
 import { edgebreakerDraco, valenceDraco } from '../fixtures/draco.ts';
 import { baselineJPEG, progressiveJPEG } from '../fixtures/jpeg.ts';
 import { uastcKTX2, videoETC1S, videoMipmaps, videoUASTC } from '../fixtures/ktx2.ts';
@@ -337,7 +338,7 @@ async function renderScene(kind: Backend, build: (scene: SceneGraph, add: AddFn,
 	let device: GPUDevice | null = null;
 	if (kind === 'webgpu') {
 		const adapter = await navigator.gpu.requestAdapter();
-		const requiredFeatures = (['texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc'] as GPUFeatureName[]).filter((f) => adapter!.features.has(f));
+		const requiredFeatures = (['depth32float-stencil8', 'texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc'] as GPUFeatureName[]).filter((f) => adapter!.features.has(f));
 		device = await adapter!.requestDevice({ requiredFeatures });
 		device.addEventListener('uncapturederror', (e) => gpuError(`${(e as GPUUncapturedErrorEvent).error.message}`));
 		const context = canvas.getContext('webgpu')!;
@@ -4807,7 +4808,7 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 		await stage(kind, 'clustered lighting', () => clusterChecks(kind));
 		await stage(kind, 'deferred lighting', () => deferredChecks(kind));
 		await stage(kind, 'cascaded shadows', () => cascadeChecks(kind));
-		await stage(kind, 'transparency, occlusion, baking, compute', () => worldChecks({
+		const tools: Tools = {
 			kind,
 			size: SIZE,
 			check(name, ok, detail) {
@@ -4816,7 +4817,9 @@ export async function runChecks(options: CheckOptions): Promise<Report> {
 				lastCheck = name;
 			},
 			render: (build, draw, ortho) => renderScene(kind, (s, _add, mat, box, upload) => build(s, mat, box, upload), undefined, { customRender: draw, ...(ortho ? { ortho: { halfHeight: ortho / 2 } } : {}) }),
-		}));
+		};
+		await stage(kind, 'transparency, occlusion, baking, compute', () => worldChecks(tools));
+		await stage(kind, 'extras: 3D textures, stencils, light in the air, flares, panels', () => extraChecks(tools));
 		if (kind === 'webgl2') await stage(kind, 'shader precision', async () => {
 			WebGL2RenderingContext.prototype.shaderSource = source;
 			const name = 'no shader leaves integers or textures at low precision', detail = { low: [...low] };

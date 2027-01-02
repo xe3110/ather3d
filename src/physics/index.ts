@@ -12,6 +12,7 @@ export { createCloth, type Cloth, type ClothOptions } from './cloth.ts';
 export { castRay, type RayTouch } from './ray.ts';
 export { createRemotePhysics, type RemoteBody, type RemoteJoint, type RemotePhysics } from './remote.ts';
 export { servePhysics, type Served } from './serve.ts';
+export { createSoftBody, type SoftBody, type SoftBodyOptions } from './soft.ts';
 export { createWalker, type Walker, type WalkerOptions } from './walker.ts';
 
 export interface BodyOptions {

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xe3110/ather3d",
+  "title": "ather3d",
+  "description": "Inspect, profile and edit a live ather3d (WebGPU/WebGL 2) scene, and search its API.",
+  "repository": {
+    "url": "https://github.com/xe3110/ather3d",
+    "source": "github",
+    "subfolder": "packages/mcp"
+  },
+  "version": "0.14.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@ather3d/mcp",
+      "version": "0.14.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

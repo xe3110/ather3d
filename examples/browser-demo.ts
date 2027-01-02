@@ -43,7 +43,8 @@ import {
 	viewDir,
 	worldNormal,
 } from '../src/shading/index.ts';
-import { OrbitController } from '../src/controls/index.ts';
+import { OrbitController, panZoom } from '../src/controls/index.ts';
+import { fitFov } from './stage.ts';
 import { composeInstanceMatrices, quatFromAxisAngle, type Quat } from '../src/math/index.ts';
 
 /** Direction toward the sun: the sun light, the sky's sun disc and its shadows all agree. */
@@ -360,6 +361,7 @@ export async function mountBrowserDemo(
 	for (const n of showcaseNodes) scene.add(n);
 
 	const orbit = new OrbitController(camera, canvas, { radius: 7.4, theta: 0.35, phi: 1.08, target: [0, 0.5, 0.5] });
+	const pan = panZoom(orbit, canvas), lens = camera.attachment as { fovRad: number };
 	const q: Quat = [0, 0, 0, 1];
 	let angle = 0;
 	let rafId = 0;
@@ -372,8 +374,10 @@ export async function mountBrowserDemo(
 		latticeNode.setQuaternion(q[0], q[1], q[2], q[3]);
 		pointLightNode.setPosition(Math.cos(angle * 0.9) * 2.6, 1.55 + Math.sin(angle * 1.8) * 0.25, 0.7 + Math.sin(angle * 0.9) * 1.9);
 		if (customMatData.customParams) customMatData.customParams[0] = angle * 2.5;
+		const aspect = (canvas.width || 1) / (canvas.height || 1);
+		lens.fovRad = fitFov((48 * Math.PI) / 180, aspect);
 		orbit.update();
-		renderer.render(scene, camera, (canvas.width || 1) / (canvas.height || 1));
+		renderer.render(scene, camera, aspect);
 		rafId = requestAnimationFrame(frame);
 	};
 	rafId = requestAnimationFrame(frame);
@@ -382,6 +386,7 @@ export async function mountBrowserDemo(
 		backendKind: backend.kind,
 		dispose(): void {
 			cancelAnimationFrame(rafId);
+			pan.dispose();
 			orbit.dispose();
 			checkerTex.release();
 			studTex.release();

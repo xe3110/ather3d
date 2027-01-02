@@ -47,7 +47,7 @@ export async function mountEditorDemo(canvas: HTMLCanvasElement, preferred: 'web
 
 	// Beside the site's list of demos.
 	const container = document.body.appendChild(document.createElement('div'));
-	container.style.cssText = 'position:fixed;inset:0 0 0 var(--side,0px);pointer-events:none';
+	container.style.cssText = 'position:fixed;inset:var(--bar,0px) 0 0 var(--side,0px);pointer-events:none';
 	const editor = createEditor(scene, renderer, camera, canvas, { container, tools: [playTool(scripts), solidTool(), textureTool(), keyTool(), shareTool(tabChannel('demo'), { name: `Visitor ${1 + Math.floor(Math.random() * 99)}` })] });
 	editor.selected = house;
 	let raf = 0;

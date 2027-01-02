@@ -22,6 +22,7 @@ import {
 	type ShadingModel,
 } from '../shading/index.ts';
 import type { BlendState, CompressedTextureFormat } from '../hal/index.ts';
+import type { StencilOptions } from '../renderer/stencil.ts';
 
 const DISPOSE_SYMBOL: typeof Symbol.dispose =
 	typeof Symbol.dispose === 'symbol' ? Symbol.dispose : (Symbol.for('Symbol.dispose') as typeof Symbol.dispose);
@@ -177,9 +178,9 @@ export interface TextureData {
 	 * each face is its top, in the usual cube-map orientation. `envMapTexture`, `scene.environment` and `scene.background` take
 	 * cube textures (`prefilterEnvironment()` makes one with blurred reflections and diffuse light), and so do a custom
 	 * material's `baseColorTexture` and `alphaTexture`, which its shader samples by direction (`sampleTexture()`). With `useCubeMaps()` (ather3d/shading), so do most maps of
-	 * the built-in materials.
+	 * the built-in materials. `'3d'`: what `createVolumeTexture()` makes.
 	 */
-	readonly cube?: boolean;
+	readonly cube?: boolean | '3d';
 	readonly magFilter?: TextureFilter;
 	readonly minFilter?: TextureFilter;
 	readonly wrapS?: TextureWrap;
@@ -379,6 +380,8 @@ export interface MaterialData {
 	 * and helpers. Such meshes draw after all others, farthest first. Default `true`.
 	 */
 	readonly depthTest?: boolean;
+	/** Draws only where the stencil buffer lets it, and changes that: needs `useStencil()`. */
+	readonly stencil?: StencilOptions;
 	/** Whether the mesh hides what draws after it behind it (Three.js `material.depthWrite`). Default: `true`, or `false` for `alphaMode: 'blend'`. */
 	readonly depthWrite?: boolean;
 	/** `false` hides every mesh using the material, and its shadow (Three.js `material.visible`). Default `true`. */
@@ -528,6 +531,7 @@ export type BaseMaterialInput = Partial<
 		MaterialData,
 		| 'baseColor'
 		| 'castsShadow'
+		| 'stencil'
 		| 'baseColorTexture'
 		| 'normalTexture'
 		| 'normalScale'
@@ -790,6 +794,8 @@ export interface MeshAttachment {
 	readonly material: ResourceHandle<MaterialData>;
 	readonly castShadow: boolean;
 	readonly receiveShadow: boolean;
+	/** Lower ones are drawn first (default 0), among the solid meshes, the transparent ones, and those without a depth test. */
+	readonly order?: number;
 	/**
 	 * Optional GPU instancing: column-major node-local `mat4` per instance (16 floats each).
 	 * One draw call renders every instance (`drawIndexed(indexCount, instanceCount)`).

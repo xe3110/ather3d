@@ -3,9 +3,9 @@ import { SceneNode, pbrMaterial, type GeometryData, type MaterialData, type Reso
 import { createLiveLight, type LiveLight } from '../src/bake/live.ts';
 import { quatFromAxisAngle, type Quat, type Vec3 } from '../src/math/index.ts';
 import { buildNavMesh, createCrowd } from '../src/nav/index.ts';
-import { around, ball, box, createCar, createCloth, createPhysics, createRemotePhysics, mesh as triangles } from '../src/physics/index.ts';
+import { around, ball, box, createCar, createCloth, createPhysics, createRemotePhysics, createSoftBody, mesh as triangles } from '../src/physics/index.ts';
 import { createBoxGeometry, createSphereGeometry } from '../src/renderer/index.ts';
-import { createCylinderGeometry, createTorusGeometry } from '../src/shapes/index.ts';
+import { createCylinderGeometry, createDodecahedronGeometry, createIcosahedronGeometry, createOctahedronGeometry, createTorusGeometry } from '../src/shapes/index.ts';
 import { cutSolid, halves, joinSolids } from '../src/solids/index.ts';
 import type { createStage, DemoUI } from './stage.ts';
 
@@ -63,7 +63,8 @@ export function driving({ stage, ui, floor, cube, paints, mesh, onFrame, onStop 
 		else keys.delete(e.code);
 	};
 	for (const t of ['keydown', 'keyup'] as const) window.addEventListener(t, press);
-	const home = [...orbit.target] as Vec3;
+	const home = [...orbit.target] as Vec3, arrows = [['ArrowLeft', 'ArrowRight'], ['ArrowDown', 'ArrowUp']] as const;
+	onStop(ui.pad((...to) => to.forEach((v, k) => arrows[k]!.forEach((key, i) => (v === (i ? 1 : -1) ? keys.add(key) : keys.delete(key))))));
 	onStop(() => {
 		for (const t of ['keydown', 'keyup'] as const) window.removeEventListener(t, press);
 		for (let k = 0; k < 3; k++) orbit.target[k] = home[k]!;
@@ -82,7 +83,7 @@ export function driving({ stage, ui, floor, cube, paints, mesh, onFrame, onStop 
 		const q = body.quaternion;
 		over = 1 - 2 * (q[0] ** 2 + q[2] ** 2) < 0.3 ? over + dt : 0;
 		if (over > 2 || body.position[1] < -5) (over = 0), car.body.place([0, 1, 3], turned([0, 1, 0], Math.PI));
-		ui.status(`Drive with the arrow keys or WASD, brake with the space bar. ${Math.abs(car.speed * 3.6).toFixed(0)} km/h`);
+		ui.status(`${matchMedia('(pointer: coarse)').matches ? 'Drive with the arrows on the scene.' : 'Drive with the arrow keys or WASD, brake with the space bar.'} ${Math.abs(car.speed * 3.6).toFixed(0)} km/h`);
 	});
 }
 
@@ -109,6 +110,36 @@ export function cloths({ stage: { scene, renderer, material, geometry }, ui, flo
 		world.update(dt), drape.update(dt), flag.update(dt);
 	});
 	ui.status('Cloth over a ball and a ring of triangles, which keeps out of its own folds, and a flag. Click to drop a ball.');
+}
+
+export function jellies({ stage: { scene, renderer, material }, ui, floor, cube, paints, mesh, onFrame, onStop, onClick }: Kit): void {
+	const world = createPhysics();
+	world.add(floor, { shape: around(floor), kind: 'fixed' });
+	for (let i = 0; i < 4; i++) {
+		const s: Vec3 = [1.2, 0.5 * (4 - i), 3.6];
+		world.add(mesh(cube, paints.pale, [3.4 - i * 1.2, s[1] / 2, 0], s), { shape: box(s), kind: 'fixed' });
+	}
+	const mass = 5, soft = ([[createIcosahedronGeometry(0.62, 5), [0.85, 0.08, 0.15, 1], 0], [createOctahedronGeometry(0.75, 5), [0.1, 0.55, 0.2, 1], 1.1], [createDodecahedronGeometry(0.66, 3), [0.95, 0.55, 0.05, 1], -1.1]] as const).map(([geometry, baseColor, z], i) => {
+		const from = new SceneNode({ position: [3.2, 3.4 + i * 0.7, z], quaternion: turned([0.5, 0.2, 0.84], i) });
+		from.updateWorldMatrices();
+		const body = createSoftBody(scene, renderer, { geometry, matrix: from.worldMatrix, world, mass, stiffness: 0.06 });
+		mesh(body.geometry, material(`Jelly ${i}`, pbrMaterial({ baseColor: [...baseColor], metallic: 0, roughness: 0.18 })), [0, 0, 0]);
+		onStop(() => body.dispose());
+		body.push([-mass * 1.6, 0, 0]);
+		return body;
+	});
+	onClick((p) => {
+		// What is near is thrown up, and away from there.
+		for (const b of soft) {
+			const x = b.center[0] - p[0], z = b.center[2] - p[2], near = Math.max(0, 1 - Math.hypot(x, z) / 3);
+			if (near) b.push([mass * x * near * 2, mass * 6 * near, mass * z * near * 2]);
+		}
+	});
+	onFrame((dt) => {
+		world.update(dt);
+		for (const b of soft) b.update(dt);
+	});
+	ui.status('Soft bodies roll down the steps. Click near one to throw it up.');
 }
 
 export function crowds({ stage: { scene }, ui, cube, pill, paints, mesh, onFrame, onClick }: Kit): void {

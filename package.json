@@ -1,7 +1,7 @@
 {
   "name": "ather3d",
-  "version": "0.13.0",
-  "description": "Clean-slate, zero-dependency, strictly typed, tree-shakeable WebGPU-first TypeScript 3D engine prototype",
+  "version": "0.14.0",
+  "description": "Zero-dependency, strictly typed, tree-shakeable 3D engine for the web: WebGPU first, with WebGL 2",
   "type": "module",
   "sideEffects": false,
   "license": "MIT",
@@ -18,7 +18,20 @@
     "gltf",
     "typescript",
     "tree-shakeable",
-    "zero-dependency"
+    "zero-dependency",
+    "gaussian-splatting",
+    "splat",
+    "cad",
+    "step",
+    "ifc",
+    "usdz",
+    "fbx",
+    "model-viewer",
+    "3d-viewer",
+    "physics",
+    "webxr",
+    "mcp",
+    "threejs"
   ],
   "main": "./dist/lib/index.js",
   "types": "./dist/lib/index.d.ts",
@@ -99,6 +112,10 @@
       "types": "./dist/lib/text/index.d.ts",
       "import": "./dist/lib/text/index.js"
     },
+    "./ui": {
+      "types": "./dist/lib/ui/index.d.ts",
+      "import": "./dist/lib/ui/index.js"
+    },
     "./postprocessing": {
       "types": "./dist/lib/postprocessing/index.d.ts",
       "import": "./dist/lib/postprocessing/index.js"
@@ -165,7 +182,7 @@
     "check:gpu": "node scripts/check-gpu.mjs",
     "check:gpu:software": "node scripts/check-gpu.mjs --software",
     "test": "npm run test:core && npm run test:companions && node scripts/check-independence.mjs && node scripts/check-isolation.mjs",
-    "test:core": "esbuild tests/ather3d.test.ts tests/world.test.ts tests/more.test.ts tests/share.test.ts --bundle --platform=node --format=esm --outdir=dist --out-extension:.js=.mjs && node --test dist/ather3d.test.mjs dist/world.test.mjs dist/more.test.mjs dist/share.test.mjs",
+    "test:core": "esbuild tests/ather3d.test.ts tests/world.test.ts tests/more.test.ts tests/share.test.ts tests/extras.test.ts --bundle --platform=node --format=esm --outdir=dist --out-extension:.js=.mjs && node --test dist/ather3d.test.mjs dist/world.test.mjs dist/more.test.mjs dist/share.test.mjs dist/extras.test.mjs",
     "test:companions": "npm run build:mcp && esbuild packages/mcp/test/companions.test.ts packages/mcp/test/abilities.test.ts --bundle --platform=node --format=esm --target=node22 --tsconfig=packages/tsconfig.json --outdir=dist --out-extension:.js=.mjs --log-level=warning && node --test dist/companions.test.mjs dist/abilities.test.mjs",
     "bundle:cube": "esbuild examples/minimal-pbr-cube.ts --bundle --minify --splitting --format=esm --target=es2022 --outdir=dist/cube --entry-names=[name].min",
     "build:demo": "esbuild browser-demo=examples/demo-site.ts device-test=examples/device-test.ts physics-worker=examples/physics-worker.ts --bundle --minify --splitting --format=esm --target=es2022 --outdir=dist",
@@ -176,7 +193,7 @@
     "audit:bench-vs-three": "node benchmarks/ather3d_vs_three.mjs",
     "audit:sizes": "node benchmarks/feature_sizes.mjs",
     "prepublishOnly": "npm run build && npm test",
-    "version": "node scripts/generate.mjs && git add packages/mcp/generated packages/codemode/generated"
+    "version": "node scripts/generate.mjs && git add packages/mcp/generated packages/codemode/generated packages/mcp/server.json llms.txt llms-full.txt"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

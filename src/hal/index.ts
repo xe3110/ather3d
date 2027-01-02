@@ -43,7 +43,7 @@ export interface TextureDescriptor {
 	 * Six square faces, +X, −X, +Y, −Y, +Z, −Z, one after another in `initialData` and in each of `mipLevels`,
 	 * sampled by direction (`texture_cube` / `samplerCube`). Cube textures don't generate their own mips.
 	 */
-	readonly cube?: boolean;
+	readonly cube?: boolean | '3d';
 	/** Mip levels to allocate for a `render-target` without data (default 1); a pass picks one with `colorMip`. */
 	readonly mipLevelCount?: number;
 	/**
@@ -87,8 +87,8 @@ export interface PipelineTextureSlot {
 	readonly glslName: string;
 	/** Default 1x1 fallback texture when unbound (`'normal'` for normal maps, `'white'` otherwise). */
 	readonly fallback?: 'white' | 'normal';
-	/** Declared as a cube texture (`texture_cube<f32>` / `samplerCube`). */
-	readonly cube?: boolean;
+	/** Declared as a cube texture (`texture_cube<f32>` / `samplerCube`), or a 3D one. */
+	readonly cube?: boolean | '3d';
 }
 
 export interface PipelineDescriptor {
@@ -402,7 +402,8 @@ const GPU_TEX_BINDING = 0x0004;
 const GPU_TEX_RENDER_ATTACHMENT = 0x0010;
 
 /** WebGPU feature that enables each pair (unorm, srgb) of compressed formats. */
-const GPU_COMPRESSION_FEATURES: ReadonlyArray<readonly [string, readonly CompressedTextureFormat[]]> = [
+/** @internal */
+export const GPU_COMPRESSION_FEATURES: Array<readonly [string, readonly CompressedTextureFormat[]]> = [
 	['texture-compression-bc', ['bc7-rgba-unorm', 'bc7-rgba-unorm-srgb']],
 	['texture-compression-etc2', ['etc2-rgba8unorm', 'etc2-rgba8unorm-srgb']],
 	['texture-compression-astc', ['astc-4x4-unorm', 'astc-4x4-unorm-srgb']],
@@ -418,6 +419,11 @@ interface GPUAdapterLike {
  * Requests every compressed-texture feature the adapter has, so compressed textures can be sampled, and its own
  * texture and sampler limits per shader stage (16 by default), so materials with many maps fit.
  */
+/** What `useStencil()` installs: called with a backend whose device or context is new. */
+let _stencil: ((backend: object) => void) | undefined;
+/** @internal */
+export const setStencilSupport = (f: typeof _stencil): void => void (_stencil = f);
+
 function requestDeviceWithCompression(adapter: GPUAdapterLike): Promise<GPUDeviceLike> {
 	const requiredFeatures = GPU_COMPRESSION_FEATURES.map(([f]) => f).filter((f) => adapter.features?.has(f));
 	const requiredLimits: Record<string, number> = {};
@@ -455,7 +461,7 @@ function bytesPerPixel(format: TextureDescriptor['format']): number {
 }
 
 /** Bytes in one level of `w` x `h` texels (compressed formats hold 16 bytes per 4x4 block). */
-function textureBytes(format: TextureDescriptor['format'], w: number, h: number, cube?: boolean): number {
+function textureBytes(format: TextureDescriptor['format'], w: number, h: number, cube?: boolean | '3d'): number {
 	return (cube ? 6 : 1) * (isCompressedFormat(format) ? Math.ceil(w / 4) * Math.ceil(h / 4) * 16 : w * h * bytesPerPixel(format));
 }
 
@@ -1049,6 +1055,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 	private _initInternalResources(): void {
 		const device = this._device;
 		if (!device) return;
+		_stencil?.(this);
 		this._frameRing.drop();
 		this._frameSlot = null;
 		this._objRing.drop();
@@ -1122,6 +1129,7 @@ export class WebGPUBackend extends HeadlessMockBackend {
 				mipmapFilter: mip,
 				addressModeU: wrapS,
 				addressModeV: wrapT,
+				addressModeW: wrapT,
 				maxAnisotropy: aniso,
 			});
 			this._samplerCache.set(key, sampler);
@@ -1851,7 +1859,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 	override async init(): Promise<void> {
 		const gl =
 			this._options.gl ??
-			(this.canvas.getContext('webgl2', { antialias: true, alpha: false, depth: true }) as WebGL2RenderingContext | null);
+			(this.canvas.getContext('webgl2', { antialias: true, alpha: false, depth: true, stencil: !!_stencil }) as WebGL2RenderingContext | null);
 		if (!gl) {
 			throw new Error('ather3d: Failed to acquire WebGL 2 context.');
 		}
@@ -1871,6 +1879,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 	private _initInternalResources(): void {
 		const gl = this._gl;
 		if (!gl) return;
+		_stencil?.(this);
 		this._glCompressed = new Map();
 		const exts: ReadonlyArray<readonly [string, CompressedTextureFormat, number, CompressedTextureFormat, number]> = [
 			['EXT_texture_compression_bptc', 'bc7-rgba-unorm', 0x8e8c, 'bc7-rgba-unorm-srgb', 0x8e8d],
@@ -2462,7 +2471,7 @@ export class WebGL2Backend extends HeadlessMockBackend {
 					const tex = (ref ? this._glTextures.get(ref.id) : null) ?? fallback;
 					if (loc && tex) {
 						gl.activeTexture(gl.TEXTURE0 + unit);
-						gl.bindTexture(s.cube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D, tex);
+						gl.bindTexture(s.cube === '3d' ? gl.TEXTURE_3D : s.cube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D, tex);
 						gl.uniform1i(loc, unit);
 						unit++;
 					}

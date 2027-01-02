@@ -5,6 +5,7 @@ import type { GeometryData } from '../core/index.ts';
 import { finish } from './finish.ts';
 
 export { bevelEdges, createExtrudeGeometry, type ExtrudeLayer, type ExtrudeOptions } from './extrude.ts';
+export { createDodecahedronGeometry, createIcosahedronGeometry, createOctahedronGeometry, createPolyhedronGeometry, createTetrahedronGeometry } from './polyhedron.ts';
 export { createTubeGeometry, smoothPath } from './tube.ts';
 
 /** One circle of a surface of revolution: radius, height, the normal's outward and upward parts, and the V coordinate. */

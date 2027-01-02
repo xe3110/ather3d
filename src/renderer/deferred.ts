@@ -287,7 +287,7 @@ export function useDeferredLighting(on = true): void {
 		return {
 			mesh(mat, shadows, topology) {
 				const model = mat.shading ?? 'pbr';
-				if (!LIT.includes(model) || mat.clipCaps || mat.depthTest === false || mat.depthWrite === false) return undefined;
+				if (!LIT.includes(model) || mat.clipCaps || mat.stencil || mat.depthTest === false || mat.depthWrite === false) return undefined;
 				const own = model !== 'pbr' || topology || mat.fog === false || mat.toneMapped === false;
 				return [own ? marked : meshes[shadows ? 1 : 0], ...(aa || (own && gl) ? [visible(!!own, aa)] : own ? [undefined] : [])];
 			},
