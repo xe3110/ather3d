@@ -2,15 +2,13 @@
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "ather3d",
   "description": "Zero-dependency, tree-shakeable TypeScript 3D engine for the web: WebGPU and WebGL 2, glTF, CAD and Gaussian splat files, physics, post-processing and WebXR.",
-  "folders": [
-    "packages"
-  ],
   "excludeFolders": [
     "node_modules",
     "dist",
     "upstream",
     "benchmarks",
-    "tests"
+    "tests",
+    "assets"
   ],
   "excludeFiles": [
     "ATHER3D_ARCHITECTURE.md",
